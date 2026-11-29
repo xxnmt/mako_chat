@@ -24,3 +24,37 @@ realModelActualToolRecall 的验收依据改为带真实调用 ID 的 memory_rec
 用户提供的约 10 小时 27 分钟日志属于改动前基线。14 轮均暴露工具、零次实际调用，属于自然使用观测。主动联系核验、上下文重复、重复提醒和活动主题单一继续保留为使用观察项。
 
 最终隔离构建 build/stage-b/Windows_AI.exe 的 SHA-256 为 F4C9DF6B2640DB8CE88818D30AAED7C0FD6CFDD15FB3B5385816CEAC1B70AB19。全量 CTest 24/24 通过，日志位于 build/stage-b/c2-complete-ctest.log。生产配置两份文件的 SHA-256 与 C1 校验值一致。
+
+## 最终评审补验
+
+真实验收使用独立临时库，将每次随机产生的八位编号存入合成的长期摘要。用例限制自动证据准备为聊天记录，同时保留真实工具访问摘要的权限。它检查实际构建的首个模型请求采用 auto 且不含编号，核对模型发起的 memory_recall 调用 ID 和返回摘要正文，并要求最终中文答复准确给出编号。任何 replyAbnormal 都使验收失败。
+
+双协议验收分别保存昨天的集合点和今天的备用地点。模拟模型分两轮指定对应时间范围。测试从后继 HTTP 请求的工具结果对象读取 items[].text，确认第一轮只有第一条目标事实，最后的请求同时携带先前结果和新增证据。
+
+### 本机 PowerShell 实机验收
+
+打开新的本地 PowerShell，执行下列命令。在安全输入框里输入 DeepSeek API Key。地址使用应用的完整聊天端点。密钥仅在当前进程及实机用例子进程的环境中使用。
+
+```powershell
+Set-Location D:/QtProject/Windows_AI
+$secret = Read-Host 'DeepSeek API Key' -AsSecureString
+try {
+    $env:MAKO_R12_ACCEPTANCE_KEY = [System.Net.NetworkCredential]::new('', $secret).Password
+    $env:MAKO_R12_ACCEPTANCE_URL = 'https://api.deepseek.com/chat/completions'
+    & ./tests/run-c2-review.ps1
+} finally {
+    Remove-Item Env:MAKO_R12_ACCEPTANCE_KEY,Env:MAKO_R12_ACCEPTANCE_URL -ErrorAction SilentlyContinue
+    $secret.Dispose()
+}
+```
+
+脚本复制 build/stage-b/tests/memory-agent/tst_memoryagent.exe 到新的 build/stage-b/c2-acceptance/<运行标识>/，以该目录为工作目录执行 realModelActualToolRecall -o real.log,txt。结束后清理环境变量，再执行隔离构建的全量 CTest。real.log 和 ctest.log 保存在该次运行目录。只有实机用例明确 PASS 且全量回归通过，脚本才成功。请仅提供运行目录或 PASS/FAIL 结果，无需提供密钥。
+
+补验版隔离全量回归于 2026-11-29 重新执行，24/24 通过，用时 134.88 秒。日志为 build/stage-b/c2-resumed-ctest.log。手动实机验收仍待运行。
+
+实机运行 3e9f61dfe9d94587bf506f2d5c0c9735 已发起原生补查，返回 complete 和一条记录。两次最终表达均因 zh_text 缺失或不含中文被拒，实机未通过，同次隔离回归 24/24。原用例要求仅输出八位十六进制字符串，与中文表达校验冲突。修订用例使用含中文前缀的随机编号，仍逐字比对。脚本使用仓库默认角色提示词初始化隔离目录。
+
+第二次实机 a96dde3b342c4df4841978900b46613e 同样取得一条结果。应用解析出一句回复，两次均因 ja_text 缺失或不含假名而拒绝表达。CTest 24/24，用时 101.63 秒。只答编号的夹具仍与桌宠双语句子契约不协调。本次改为请模型复述完整历史中文句子，严格比对整句原文（含随机编号），日文仍走原应用校验。此变更需新实机结果。
+
+第三次实机 a34c40a74adb42b39c4308a2c07ca7b4：自动调用、关联工具结果的来源正文、首次请求无编号、最终正常表达均通过断言。唯一失败为整段答复与历史句子的全等比较。QtTest 输出虽截去尾部，但完整展示了引号内的原句及随机编号。验收要求原文准确进入回答，允许称呼和引语，因此测试现逐字匹配整条历史句子在答复中的出现。原实机记录保持 FAIL，同次 CTest 24/24（105.07 秒）。修订断言的真实 provider 用例尚无新的 PASS 日志。
+从上述实机日志解码 QtTest 的 Actual 与 Expected，对已保存的答复前缀执行完整原句匹配，结果为 true。修订后重新构建的隔离全量 CTest 24/24，用时 102.32 秒，见 build/stage-b/c2-quote-ctest.log。

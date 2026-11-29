@@ -1,3 +1,4 @@
+#include <QUuid>
 #include "actionoutboxdispatcher.h"
 #include <QtTest>
 #include <QDateTime>
@@ -1973,8 +1974,6 @@ private slots:
         qInfo() << "[R12-3a] real review projection:" << reviewProjection;
     }
 
-    // R12-3b：真实模型 tool 模式 + 实际投影（memory_recall 工具轮）。只验证真实 provider
-    // 能接受投影后的消息并完成工具轮/回答；不要求模型每次都调用工具（模型行为不可强制）。
     void realModelActualToolRecall()
     {
         const auto key = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_KEY");
@@ -1984,51 +1983,56 @@ private slots:
         QVERIFY(guard.enable());
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        MemoryManager db(dir.filePath(QStringLiteral("real-tool.db")));
+        MemoryManager db(dir.filePath("real-tool.db"));
+        const auto code = QStringLiteral("星档-") + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8).toUpper();
+        const QString fact = QStringLiteral("星图观测的归档编号是 %1。").arg(code);
+        QVERIFY(db.addLongTermSummary(fact, 1, "[]", Channel::kPet, Channel::kDefaultSession));
         RequestMeta meta;
         meta.channel = Channel::kPet;
         meta.sessionId = Channel::kDefaultSession;
-        meta.subject = QStringLiteral("user");
-        meta.speaker = QStringLiteral("欧尼酱");
-        meta.eventId = QStringLiteral("real-tool-history");
-        meta.runId = meta.eventId;
-        meta.receivedAtUtc = QDateTime::currentDateTimeUtc().addSecs(-600);
-        meta.occurredAtUtc = meta.receivedAtUtc;
-        const QString earlier = QStringLiteral("上周一起去海边看了日落");
-        const auto turn = db.recordInput(earlier, meta, true);
-        QVERIFY(turn > 0);
-        SentenceText sentence;
-        sentence.zhText = QStringLiteral("那天的海很好看");
-        sentence.jaText = QStringLiteral("きれいだった");
-        QVERIFY(db.saveQATurn(earlier,
-                              QStringLiteral(R"({"sentences":[{"zh_text":"那天的海很好看","ja_text":"きれいだった"}]})"),
-                              {sentence}, meta, turn));
-        const auto history = db.getHistoryTurn(10, meta.channel, meta.sessionId, 0);
-        QVERIFY(!history.isEmpty());
+        meta.subject = "user";
+        meta.runId = meta.eventId = "real-lookup";
         LLMService model(key, nullptr, QUrl(url));
         model.setMemoryManager(&db);
         model.setCognitiveContextActualEnabled(true);
-        QSignalSpy spoken(&model, &LLMService::sentencesReady);
-        QSignalSpy failed(&model, &LLMService::replyAbnormal);
-        model.askDeepSeek(QStringLiteral("可以把我上周那次出游的原话找出来吗？我想核对自己当时的说法。"), {}, meta);
-        QTRY_VERIFY_WITH_TIMEOUT(spoken.size() + failed.size() > 0, 90000);
-        const auto report = model.lastCognitiveShadowReport();
-        QCOMPARE(report.value(QStringLiteral("actual_mode")).toBool(), true);
-        QVERIFY(report.value(QStringLiteral("projection")).toObject()
-                    .value(QStringLiteral("prompt_tokens")).toInt() > 0);
-        int toolResults = 0;
-        for (const auto &value : model.lastRequestMessages()) {
+        // Limit automatic preparation to chat. The authorized summary remains available to tools.
+        model.setBenchmarkChatOnly(true);
+        QSignalSpy requests(&model,&LLMService::chatRequestPrepared);
+        QSignalSpy spoken(&model,&LLMService::sentencesReady);
+        QSignalSpy failed(&model,&LLMService::replyAbnormal);
+        model.askDeepSeek("我想核对一条旧记录。请把长期摘要里写星图观测归档编号的那句完整中文原话复述给我。",{},meta);
+        QTRY_VERIFY_WITH_TIMEOUT(!spoken.isEmpty() || !failed.isEmpty(),120000);
+        QCOMPARE(failed.size(),0);
+        QCOMPARE(spoken.size(),1);
+        QVERIFY(requests.size() >= 2);
+        const auto first = requests.first().first().toJsonObject();
+        QCOMPARE(first["tool_choice"].toString(),QString("auto"));
+        QVERIFY(!QJsonDocument(first).toJson().contains(code.toUtf8()));
+        QSet<QString> calls;
+        bool supported = false;
+        for (const auto &value : requests.last().first().toJsonObject()["messages"].toArray()) {
             const auto msg = value.toObject();
-            if (msg["role"] == "tool" && msg["name"] == "memory_recall"
-                && !msg["tool_call_id"].toString().isEmpty())
-                ++toolResults;
+            if (msg["role"] == "assistant") {
+                for (const auto &v : msg["tool_calls"].toArray()) {
+                    const auto call = v.toObject();
+                    const auto id = call["id"].toString();
+                    if (!id.isEmpty() && call["function"].toObject()["name"] == "memory_recall")
+                        calls.insert(id);
+                }
+            }
+            if (msg["role"] != "tool" || msg["name"] != "memory_recall"
+                || !calls.contains(msg["tool_call_id"].toString())) continue;
+            const auto payload = QJsonDocument::fromJson(msg["content"].toString().toUtf8()).object();
+            if (payload.contains("error") || (payload["status"] != "complete" && payload["status"] != "partial")) continue;
+            for (const auto &item : payload["items"].toArray())
+                supported |= item.toObject()["kind"] == "long_term_summary" && item.toObject()["text"] == fact;
         }
-        qInfo() << "[C2] actual native recall results:" << toolResults;
-        QVERIFY2(toolResults > 0, "No native recall result was observed for this historical lookup.");
-        if (!failed.isEmpty()) {
-            QVERIFY2(failed.first().at(0).toString() != QStringLiteral("network_error"),
-                     "real tool path must not fail on network");
-        }
+        QVERIFY2(supported,"No successful correlated recall returned the expected source text.");
+        QString answer;
+        for (const auto &sentence : spoken.first().first().value<QList<SentenceText>>())
+            answer += sentence.zhText;
+        // The requested historical sentence must be reproduced verbatim within the reply.
+        QVERIFY2(answer.contains(fact), qPrintable(answer));
     }
 
     void privateBackgroundIsAvailableButReplyStaysPublic_data()
@@ -6735,14 +6739,24 @@ private slots:
         meta.sessionId = Channel::kDefaultSession;
         meta.subject = "user";
         meta.eventId = meta.runId = "synthetic";
-        QVERIFY(db.saveQATurn("野餐集合点叫蓝桥，备用地点叫白塔。","{}",{},meta));
+        const QString meeting = QStringLiteral("野餐集合点叫蓝桥。");
+        const QString backup = QStringLiteral("备用地点叫白塔。");
+        const auto now = QDateTime::currentDateTime();
+        meta.receivedAtUtc = now.addDays(-1).toUTC();
+        QVERIFY(db.saveQATurn(meeting,"{}",{},meta));
+        meta.eventId = meta.runId = "synthetic-backup";
+        meta.receivedAtUtc = now.toUTC();
+        QVERIFY(db.saveQATurn(backup,"{}",{},meta));
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost));
         QList<QByteArray> bodies;
         const bool native = protocol == "native";
         serveCompletions(server,bodies,[native](int n) {
             if (n > 2) return QStringLiteral(R"({"sentences":[{"zh_text":"蓝桥和白塔","ja_text":"はい","tags":{"emotion":"happy"}}]})");
-            QJsonObject args{{"needs",QJsonArray{QJsonObject{{"id","place"},
+            const QJsonObject anchor{{"type","relative_day"},{"offset", n == 1 ? -1 : 0}};
+            const QJsonObject time{{"expression",n == 1 ? "昨天" : "今天"},{"target","message_time"},
+                                   {"frame",QJsonObject{{"anchor",anchor}}}};
+            QJsonObject args{{"needs",QJsonArray{QJsonObject{{"id","place"},{"time",time},
                 {"query",n == 1 ? "集合点" : "备用地点"},{"kinds",QJsonArray{"chat_history"}}}}}};
             if (!native) args["action"] = "recall";
             return QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
@@ -6762,7 +6776,14 @@ private slots:
                 const auto msg = value.toObject();
                 const auto content = msg["content"].toString();
                 if (native ? msg["role"] == "tool" : content.startsWith("【MEMORY_AGENT_DATA】")) {
-                    QVERIFY2(content.contains("蓝桥"),qPrintable(content));
+                    const auto json = native ? content : content.sliced(QStringLiteral("【MEMORY_AGENT_DATA】").size()).trimmed();
+                    const auto payload = QJsonDocument::fromJson(json.toUtf8()).object();
+                    QVERIFY(!payload.contains("error"));
+                    QStringList texts;
+                    for (const auto &item : payload["items"].toArray())
+                        texts.append(item.toObject()["text"].toString());
+                    QVERIFY2(texts.contains(results == 0 ? meeting : backup),qPrintable(content));
+                    if (results == 0) QVERIFY(!texts.contains(backup));
                     ++results;
                 }
             }

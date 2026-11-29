@@ -1670,6 +1670,7 @@ void LLMService::sendChatRequest(const QJsonArray &messages,
         qDebug().noquote() << "[LLM][debug] messages:"
                            << QString::fromUtf8(QJsonDocument(requestMessages).toJson(QJsonDocument::Indented));
     }
+    emit chatRequestPrepared(rootObj);
     auto *reply = m_networkManager->post(request, QJsonDocument(rootObj).toJson());
     ++m_modelRequestCount;
     if (!m_run.consultedKeys.isEmpty()) m_consultationReply = reply;
