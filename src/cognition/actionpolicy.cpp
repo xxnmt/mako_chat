@@ -1148,6 +1148,17 @@ QString ActionPolicy::refExcerpt(const QString &ref, int maxChars) const
         row.addBindValue(id);
         return row.exec() && row.next() ? truncate(row.value(0).toString()) : QString();
     }
+    if (ref.startsWith(QStringLiteral("activity/"))) {
+        const QJsonObject view = m_memory->activityByRef(ref);
+        if (view.isEmpty()
+            || view.value(QStringLiteral("status")).toString()
+                   != QStringLiteral("completed"))
+            return {};
+        QString text = view.value(QStringLiteral("draft")).toString().trimmed();
+        if (text.isEmpty())
+            text = view.value(QStringLiteral("reflection")).toString().trimmed();
+        return truncate(text);
+    }
     if (ref.startsWith(QStringLiteral("delivery/"))) {
         const auto key = ref.mid(QStringLiteral("delivery/").size());
         QSqlQuery row(m_memory->m_db);
@@ -1170,7 +1181,12 @@ QString ActionPolicy::proposalEvidenceDigest(const QJsonArray &claims) const
 bool ActionPolicy::proposalEvidence(const QJsonArray &claims, QJsonArray *sources) const
 {
     QMap<QString, bool> references;
-    for (const auto &claim : factualClaimsForVerification(claims)) {
+    QJsonArray evidenceClaims = factualClaimsForVerification(claims);
+    for (const auto &value : claims)
+        if (value.toObject().value(QStringLiteral("type")).toString().trimmed()
+            == kArtifactResult)
+            evidenceClaims.append(value);
+    for (const auto &claim : evidenceClaims) {
         const auto fields = claim.toObject();
         const bool execution = fields.value(QStringLiteral("type")).toString().trimmed() == kExecutionResult;
         for (const auto &value : fields.value(QStringLiteral("refs")).toArray()) {

@@ -302,7 +302,10 @@ static QJsonObject internalShareProposal(qlonglong activityId, int artifactVersi
          QJsonObject{{QStringLiteral("channel"), Channel::kPet},
                      {QStringLiteral("session_id"), Channel::kDefaultSession}}},
         {QStringLiteral("payload"),
-         QJsonObject{{QStringLiteral("draft"), draft}}},
+         QJsonObject{{QStringLiteral("message"),
+                      QStringLiteral("我想分享刚写完的文字：") + draft},
+                     {QStringLiteral("reason"), QStringLiteral("分享已完成成果")},
+                     {QStringLiteral("draft"), draft}}},
         {QStringLiteral("claims"), QJsonArray{}},
         {QStringLiteral("expires_at"), 0}};
 }

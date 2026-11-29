@@ -35,6 +35,7 @@
 #include "evidenceaudit.h"
 #include "expressioncontract.h"
 #include "memoryresultjson.h"
+#include "debuglog.h"
 #include <QImage>
 
 namespace {
@@ -69,6 +70,18 @@ private:
     QSqlDatabase m_db;
 };
 
+QString defaultProactiveExpressionReply()
+{
+    return QStringLiteral(
+        R"({"conversation_action":"reply","evidence_decision":{)"
+        R"("question":"是否开口","question_type":"fact","used_evidence":[],)"
+        R"("evidence_status":"sufficient","basis":"自发动机",)"
+        R"("unresolved_conflicts":[],"consult_required":false,"claims":[]},)"
+        R"("sentences":[{"zh_text":"在吗？","ja_text":"いる？",)"
+        R"("tags":{"emotion":"neutral","blush":"none","distance":"normal","clothing":"default"}}],)"
+        R"("action_claims":[]})");
+}
+
 void serveCompletions(QTcpServer &server,QList<QByteArray> &bodies,std::function<QString(int)> respond,
                       std::function<QString(int)> finish=[](int){return QString("stop");},
                       std::function<QJsonObject(int)> usage=[](int){return QJsonObject{};},
@@ -87,7 +100,11 @@ void serveCompletions(QTcpServer &server,QList<QByteArray> &bodies,std::function
                 return;
             socket->readAll();
             bodies.append(bytes.mid(header+4));
-            const QString answer = respond(bodies.size());
+            QString answer = respond(bodies.size());
+            if (bodies.last().contains(QString::fromUtf8("【主动交谈表达】").toUtf8())
+                && !answer.contains(QStringLiteral("conversation_action"))) {
+                answer = defaultProactiveExpressionReply();
+            }
             QJsonObject msg{{"finish_reason",finish(bodies.size())},{"message",QJsonObject{{"content",answer}}}};
             if (nativeRecall && finish(bodies.size()) == "tool_calls") {
                 const QJsonObject call{{"id",QString("call_%1").arg(bodies.size())},{"type","function"},
@@ -2904,6 +2921,33 @@ private slots:
                                       QStringLiteral("entailed"),
                                       QStringLiteral("pure_self_desire"));
             }
+            if (body.contains(QString::fromUtf8("【主动交谈表达】").toUtf8())) {
+                if (reviewRound == 1) {
+                    return QString(R"({"conversation_action":"reply","evidence_decision":{)"
+                                   R"("question":"确认约定","question_type":"fact",)"
+                                   R"("used_evidence":["chat/%1"],"evidence_status":"sufficient",)"
+                                   R"("basis":"引用历史","unresolved_conflicts":[],"consult_required":false,)"
+                                   R"("claims":[]},"sentences":[{"zh_text":"你答应过今晚早点睡吗？",)"
+                                   R"("ja_text":"今夜早く寝る約束だっけ？",)"
+                                   R"("tags":{"emotion":"neutral","blush":"none","distance":"normal",)"
+                                   R"("clothing":"default"}}],"action_claims":[{"id":"c1",)"
+                                   R"("type":"user_commitment","text":"主人答应过今晚早点睡",)"
+                                   R"("refs":["chat/%1"],"core":true}]})").arg(proactiveTurn);
+                }
+                if (reviewRound == 2) {
+                    return QString(R"({"conversation_action":"reply","evidence_decision":{)"
+                                   R"("question":"海边进展","question_type":"fact",)"
+                                   R"("used_evidence":["chat/%1"],"evidence_status":"sufficient",)"
+                                   R"("basis":"引用历史","unresolved_conflicts":[],"consult_required":false,)"
+                                   R"("claims":[]},"sentences":[{"zh_text":"你后来去成海边了吗？",)"
+                                   R"("ja_text":"海には行けたの？",)"
+                                   R"("tags":{"emotion":"neutral","blush":"none","distance":"normal",)"
+                                   R"("clothing":"default"}}],"action_claims":[{"id":"c1",)"
+                                   R"("type":"reported_fact","text":"主人说后天可以去",)"
+                                   R"("refs":["chat/%1"],"core":true}]})").arg(evidence);
+                }
+                return defaultProactiveExpressionReply();
+            }
             ++reviewRound;
             if (reviewRound == 1) {
                 // 编造的承诺：refs 指向主动消息（assistant 表达），确定性校验必须先拒绝。
@@ -3065,6 +3109,17 @@ private slots:
                                       QJsonArray{QJsonObject{
                                           {QStringLiteral("type"), QStringLiteral("user_commitment")},
                                           {QStringLiteral("text"), QStringLiteral("主人答应过要去睡觉")}}});
+            }
+            if (body.contains(QString::fromUtf8("【主动交谈表达】").toUtf8())) {
+                return QStringLiteral(
+                    R"({"conversation_action":"reply","intent_reason":"到点了",)"
+                    R"("evidence_decision":{"question":"是否提醒休息","question_type":"fact",)"
+                    R"("used_evidence":[],"evidence_status":"insufficient","basis":"自主提醒",)"
+                    R"("unresolved_conflicts":[],"consult_required":false,"claims":[]},)"
+                    R"("sentences":[{"zh_text":"半个小时到了，你答应过我要去睡觉",)"
+                    R"("ja_text":"三十分経ったよ。寝る約束だよね。",)"
+                    R"("tags":{"emotion":"neutral","blush":"none","distance":"normal","clothing":"default"}}],)"
+                    R"("action_claims":[]})");
             }
             return QString(R"({"choice":"consider","concern_action":"contact","note":"想提醒睡觉",)"
                            R"("contact":{"timing":"now","reason":"到点了",)"
@@ -3355,6 +3410,33 @@ private slots:
                 return verifierAnswer(bodies.last(), QStringLiteral("complete"),
                                       QStringLiteral("entailed"), QStringLiteral("ok"));
             }
+            if (bodies.last().contains(QString::fromUtf8("【主动交谈表达】").toUtf8())) {
+                const QJsonObject decision{
+                    {QStringLiteral("conversation_action"), QStringLiteral("reply")},
+                    {QStringLiteral("intent_reason"), QStringLiteral("接着聊看海")},
+                    {QStringLiteral("evidence_decision"),
+                     QJsonObject{{QStringLiteral("question"), QStringLiteral("海边计划")},
+                                 {QStringLiteral("question_type"), QStringLiteral("fact")},
+                                 {QStringLiteral("used_evidence"), QJsonArray{}},
+                                 {QStringLiteral("evidence_status"),
+                                  QStringLiteral("sufficient")},
+                                 {QStringLiteral("basis"), QStringLiteral("历史计划")},
+                                 {QStringLiteral("unresolved_conflicts"), QJsonArray{}},
+                                 {QStringLiteral("consult_required"), false},
+                                 {QStringLiteral("claims"), QJsonArray{}}}},
+                    {QStringLiteral("sentences"),
+                     QJsonArray{QJsonObject{
+                         {QStringLiteral("zh_text"), QStringLiteral("海边的事后来怎么样？")},
+                         {QStringLiteral("ja_text"), QStringLiteral("海の話、その後どう？")},
+                         {QStringLiteral("tags"),
+                          QJsonObject{{QStringLiteral("emotion"), QStringLiteral("neutral")},
+                                      {QStringLiteral("blush"), QStringLiteral("none")},
+                                      {QStringLiteral("distance"), QStringLiteral("normal")},
+                                      {QStringLiteral("clothing"), QStringLiteral("default")}}}}}},
+                    {QStringLiteral("action_claims"), claims}};
+                return QString::fromUtf8(
+                    QJsonDocument(decision).toJson(QJsonDocument::Compact));
+            }
             return QString::fromUtf8(
                 QJsonDocument(reviewProposal).toJson(QJsonDocument::Compact));
         });
@@ -3368,7 +3450,7 @@ private slots:
         const auto proposal = finished.takeFirst().at(2).toJsonObject();
         const auto contact = proposal.value(QStringLiteral("contact")).toObject();
         QCOMPARE(verifierCalls, 0);  // 核心证据放不进预算：不发送核验请求
-        QCOMPARE(bodies.size(), 1);  // 只有回顾请求，没有 verifier 请求
+        QCOMPARE(bodies.size(), 2);  // 回顾 + 主动表达，均未进入 verifier 请求
         QCOMPARE(contact.value(QStringLiteral("withhold_reason")).toString(),
                  QStringLiteral("evidence_budget_exceeded"));
         QVERIFY(db.finishConcernReview(turn, version, proposal));
@@ -3420,6 +3502,18 @@ private slots:
                 return QStringLiteral(R"({"contact":{"reason":"想起看海的事","message":)"
                                       R"("你后来去成海边了吗","claims":[]}})");
             }
+            if (body.contains(QString::fromUtf8("【主动交谈表达】").toUtf8())) {
+                return QString(R"({"conversation_action":"reply","intent_reason":"想起看海的事",)"
+                               R"("evidence_decision":{"question":"海边进展","question_type":"fact",)"
+                               R"("used_evidence":["chat/%1"],"evidence_status":"sufficient",)"
+                               R"("basis":"历史计划","unresolved_conflicts":[],"consult_required":false,)"
+                               R"("claims":[]},"sentences":[{"zh_text":"你后来去成海边了吗？",)"
+                               R"("ja_text":"海には行けたの？",)"
+                               R"("tags":{"emotion":"neutral","blush":"none","distance":"normal",)"
+                               R"("clothing":"default"}}],"action_claims":[{"id":"c2",)"
+                               R"("type":"reported_fact","text":"主人说后天可以去",)"
+                               R"("refs":["chat/%1"],"core":false}]})").arg(evidence);
+            }
             return QString(R"({"choice":"consider","concern_action":"contact","note":"想确认",)"
                            R"("contact":{"timing":"now","reason":"想起看海的事",)"
                            R"("message":"你后来去成海边了吗",)"
@@ -3439,7 +3533,7 @@ private slots:
         const auto contact = proposal.value(QStringLiteral("contact")).toObject();
         QCOMPARE(verifierCalls, 1);
         QCOMPARE(repairCalls, 0);   // fail closed：第二次自由生成请求从不发出
-        QCOMPARE(bodies.size(), 2); // 只有回顾 + 一次 verifier
+        QCOMPARE(bodies.size(), 3); // 回顾 + 主动表达 + 一次 verifier
         QCOMPARE(contact.value(QStringLiteral("semantic_status")).toString(),
                  QStringLiteral("withheld"));
         QCOMPARE(contact.value(QStringLiteral("withhold_reason")).toString(),
@@ -3568,36 +3662,43 @@ private slots:
                 R"("motivation":{"type":"self_desire","summary":"想问候主人"},)"
                 R"("claims":[]}})");
         };
+        const auto expressionProposal = [] {
+            return defaultProactiveExpressionReply();
+        };
 
-        // 第一轮回顾：回顾请求 index0 → verifier index1。
+        // 第一轮回顾：回顾 index0 → 主动表达 index1 → verifier index2。
         model.requestPrivateReview(turnA, versionA,
                                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("concern")}});
         QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), 1, 8000);
         server.respond(0, greetingProposal());
         QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), 2, 8000);
-        const QString requestA = verifierUserInput(server.bodies.at(1))
+        server.respond(1, expressionProposal());
+        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), 3, 8000);
+        const QString requestA = verifierUserInput(server.bodies.at(2))
                                      .value(QStringLiteral("request_id")).toString();
         QVERIFY(!requestA.isEmpty());
         // generation 变化：取消第一轮（在途 verifier 被丢弃/中止）。
         model.cancelPrivateReview();
-        // 第二轮回顾（不同来源轮次）：回顾请求 index2 → verifier index3。
+        // 第二轮回顾（不同来源轮次）：回顾 index3 → 表达 index4 → verifier index5。
         model.requestPrivateReview(turnB, versionB,
                                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("concern")}});
-        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), 3, 8000);
-        server.respond(2, greetingProposal());
         QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), 4, 8000);
-        const QString requestB = verifierUserInput(server.bodies.at(3))
+        server.respond(3, greetingProposal());
+        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), 5, 8000);
+        server.respond(4, expressionProposal());
+        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), 6, 8000);
+        const QString requestB = verifierUserInput(server.bodies.at(5))
                                      .value(QStringLiteral("request_id")).toString();
         QVERIFY(!requestB.isEmpty());
         QVERIFY(requestA != requestB);
         // 旧 A 的 verifier 晚到（此时 B 仍在途）：必须被丢弃，不能产生终态。
-        server.respond(1, verifierAnswer(server.bodies.at(1), QStringLiteral("complete"),
+        server.respond(2, verifierAnswer(server.bodies.at(2), QStringLiteral("complete"),
                                          QStringLiteral("entailed"),
                                          QStringLiteral("late")));
         QTest::qWait(50);
         QCOMPARE(finished.count(), 0);
         // B 正常通过，且只产生一次终态。
-        server.respond(3, verifierAnswer(server.bodies.at(3), QStringLiteral("complete"),
+        server.respond(5, verifierAnswer(server.bodies.at(5), QStringLiteral("complete"),
                                          QStringLiteral("entailed"),
                                          QStringLiteral("ok")));
         QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 8000);
@@ -3927,6 +4028,10 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(bodies.size(), 1, 8000);
         QTRY_VERIFY_WITH_TIMEOUT(finished.count() >= 1, 8000);
         const QByteArray body = bodies.first();
+        const QJsonObject reviewRequest = QJsonDocument::fromJson(body).object();
+        QCOMPARE(reviewRequest.value(QStringLiteral("max_tokens")).toInt(), 4096);
+        QCOMPARE(reviewRequest.value(QStringLiteral("reasoning_effort")).toString(),
+                 QStringLiteral("minimal"));
         // 共享规则：自己的意愿可成为动机、外部事实必须走 claims、询问不施压。
         QVERIFY(body.contains(QStringLiteral("不需要新的主人证据").toUtf8()));
         QVERIFY(body.contains(QStringLiteral("claims").toUtf8()));
@@ -3951,6 +4056,291 @@ private slots:
         QVERIFY(body.contains(QStringLiteral("仅用于兼容旧数据").toUtf8()));
         QVERIFY(body.contains(QStringLiteral("contact.motivation+claims").toUtf8()));
         QVERIFY(body.contains(QStringLiteral("self_desire 不需要主人有任何新证据").toUtf8()));
+    }
+
+    void proactiveExpressionUsesConversationContinuityAndAllowsSilence()
+    {
+        SemanticReviewConfigGuard config;
+        QVERIFY(config.enable());
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        MemoryManager db(dir.filePath("proactive-expression-continuity.db"));
+        RequestMeta meta;
+        meta.channel = Channel::kPet;
+        meta.sessionId = Channel::kDefaultSession;
+        meta.subject = QStringLiteral("user");
+        meta.actorId = QStringLiteral("owner");
+        meta.personId = QStringLiteral("owner");
+        meta.turnKind = QStringLiteral("reply");
+        meta.eventId = meta.runId = QStringLiteral("continuity-user");
+        meta.receivedAtUtc = QDateTime::currentDateTimeUtc();
+        const auto turn = db.recordInput(QStringLiteral("我最近睡得早"), meta, false);
+        QVERIFY(turn > 0);
+        SentenceText sentence;
+        sentence.zhText = QStringLiteral("那就好，继续保持");
+        sentence.jaText = QStringLiteral("よかった、その調子");
+        QCOMPARE(db.saveQATurn(
+                     QStringLiteral("我最近睡得早"),
+                     R"({"conversation_action":"reply","sentences":[]})",
+                     QList<SentenceText>{sentence}, meta, turn),
+                 true);
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server, bodies, [&](int) -> QString {
+            if (bodies.size() == 1) {
+                return QStringLiteral(
+                    R"({"conversation_action":"reply","evidence_decision":{)"
+                    R"("question":"是否开口","question_type":"fact","used_evidence":[],)"
+                    R"("evidence_status":"sufficient","basis":"自发动机",)"
+                    R"("unresolved_conflicts":[],"consult_required":false,"claims":[]},)"
+                    R"("sentences":[{"zh_text":"在吗？","ja_text":"いる？"}],)"
+                    R"("action_claims":[]})");
+            }
+            return QStringLiteral(
+                R"({"conversation_action":"defer","evidence_decision":{)"
+                R"("question":"现在是否开口","question_type":"fact","used_evidence":[],)"
+                R"("evidence_status":"sufficient","basis":"此刻不必打扰",)"
+                R"("unresolved_conflicts":[],"consult_required":false,"claims":[]},)"
+                R"("sentences":[]})");
+        });
+        LLMService model(QStringLiteral("test"), nullptr,
+                         QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy finished(&model, &LLMService::proactiveExpressionFinished);
+        const auto intent = [&db](const QString &ref) {
+            return QJsonObject{
+                {QStringLiteral("source_kind"), QStringLiteral("reflection")},
+                {QStringLiteral("origin"),
+                 QJsonObject{{QStringLiteral("kind"), QStringLiteral("reflection")},
+                             {QStringLiteral("ref"), ref},
+                             {QStringLiteral("id"), 1},
+                             {QStringLiteral("version"), 1},
+                             {QStringLiteral("run_id"), QStringLiteral("run-expression")},
+                             {QStringLiteral("scope"), QStringLiteral("owner")},
+                             {QStringLiteral("epoch"), 0}}},
+                {QStringLiteral("target"),
+                 QJsonObject{{QStringLiteral("found"), true},
+                             {QStringLiteral("channel"), Channel::kPet},
+                             {QStringLiteral("session_id"), Channel::kDefaultSession}}},
+                {QStringLiteral("topic"), QStringLiteral("自然接住最近的状态")},
+                {QStringLiteral("motivation"),
+                 QJsonObject{{QStringLiteral("type"), QStringLiteral("self_desire")},
+                             {QStringLiteral("summary"),
+                              QStringLiteral("想起主人最近说在调整作息")}}},
+                {QStringLiteral("evidence_claims"), QJsonArray{}},
+                {QStringLiteral("action_context_epoch"), db.actionContextEpoch()},
+                {QStringLiteral("expires_at"),
+                 QDateTime::currentSecsSinceEpoch() + 300}};
+        };
+        model.requestProactiveExpression(intent(QStringLiteral("reflection/1")));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 8000);
+        const QJsonObject first = finished.takeFirst().at(0).toJsonObject();
+        QCOMPARE(first.value(QStringLiteral("state")).toString(),
+                 QStringLiteral("expressed"));
+        QVERIFY(!first.value(QStringLiteral("message")).toString().isEmpty());
+        QVERIFY(db.recordProactiveMessage(
+                    Channel::kPet, Channel::kDefaultSession,
+                    first.value(QStringLiteral("message")).toString(),
+                    QStringLiteral("contact"), QStringLiteral("reflection/1")) > 0);
+
+        model.requestProactiveExpression(intent(QStringLiteral("reflection/2")));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 8000);
+        const QJsonObject second = finished.takeFirst().at(0).toJsonObject();
+        QCOMPARE(second.value(QStringLiteral("state")).toString(),
+                 QStringLiteral("declined"));
+        QCOMPARE(second.value(QStringLiteral("conversation_action")).toString(),
+                 QStringLiteral("defer"));
+        QCOMPARE(bodies.size(), 2);
+        QVERIFY(bodies.at(1).contains(QString::fromUtf8("我最近睡得早").toUtf8()));
+        QVERIFY(bodies.at(1).contains(
+            first.value(QStringLiteral("message")).toString().toUtf8()));
+        QVERIFY(bodies.at(1).contains(QString::fromUtf8("【主动交谈表达】").toUtf8()));
+        QVERIFY(bodies.at(1).contains(
+            QString::fromUtf8("【服务端交谈输出契约 v1】").toUtf8()));
+    }
+
+    void legacyContactBasisIsRetiredForNewProduction()
+    {
+        SemanticReviewConfigGuard config;
+        QVERIFY(config.enable());
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("legacy-contact-retired.db");
+        MemoryManager db(path);
+        int version = 0;
+        const qlonglong turn = seedDueConcernForSemanticReview(
+            db, path, QStringLiteral("legacy-contact-retired"), &version);
+        QVERIFY(turn > 0 && version > 0);
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server, bodies, [](int) -> QString {
+            return QStringLiteral(
+                R"({"concern_action":"contact","note":"旧路径",)"
+                R"("contact":{"timing":"now","reason":"旧依据",)"
+                R"("message":"这条旧正文不得直通",)"
+                R"("basis":{"type":"new_owner_evidence","refs":["chat/1"]}}})");
+        });
+        LLMService model(QStringLiteral("test"), nullptr,
+                         QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy finished(&model, &LLMService::privateReviewFinished);
+        model.requestPrivateReview(
+            turn, version,
+            QJsonObject{{QStringLiteral("kind"), QStringLiteral("concern")}});
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 8000);
+        const QJsonObject proposal = finished.takeFirst().at(2).toJsonObject();
+        const QJsonObject contact = proposal.value(QStringLiteral("contact")).toObject();
+        QCOMPARE(contact.value(QStringLiteral("semantic_status")).toString(),
+                 QStringLiteral("withheld"));
+        QCOMPARE(contact.value(QStringLiteral("withhold_reason")).toString(),
+                 QStringLiteral("legacy_contact_contract_retired"));
+        QCOMPARE(bodies.size(), 1);
+        QVERIFY(!proposal.contains(QStringLiteral("_action")));
+    }
+
+    void activityShareUsesSharedExpressionAndArtifactBinding()
+    {
+        OpenWakeConfigGuard config;
+        QVERIFY(config.write(
+            openWakeTestJson(true, 12, 3),
+            QJsonObject{{QStringLiteral("enabled"), true},
+                        {QStringLiteral("private_writing"), true},
+                        {QStringLiteral("cooldown_seconds"), 0},
+                        {QStringLiteral("targets"),
+                         QJsonArray{QJsonObject{
+                             {QStringLiteral("channel"), Channel::kPet},
+                             {QStringLiteral("session_id"), Channel::kDefaultSession}}}}},
+            0));
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        MemoryManager db(dir.filePath("activity-share-expression.db"));
+        QString activityError;
+        const QJsonObject created = db.createActivity(
+            QStringLiteral("owner"), Channel::kPet, Channel::kDefaultSession,
+            QStringLiteral("写完一段雨声短文并决定是否给主人看"),
+            QStringLiteral("写两句关于雨声的短文"),
+            QStringLiteral("foreground"), QStringLiteral("chat/1"),
+            QStringLiteral("activity-expression-run"), &activityError);
+        QVERIFY2(!created.isEmpty(), qPrintable(activityError));
+        QVERIFY(execMemorySql(
+            QStringLiteral("UPDATE internal_activity SET review_after=unixepoch()-1")));
+        const QString activityRef = created.value(QStringLiteral("ref")).toString();
+        const QString draft = QStringLiteral("雨落在窗沿上，像很轻的鼓点。");
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server, bodies, [&](int) -> QString {
+            const QByteArray body = bodies.last();
+            if (body.contains(QString::fromUtf8("【语义核验】").toUtf8())) {
+                return verifierAnswer(body, QStringLiteral("complete"),
+                                      QStringLiteral("entailed"),
+                                      QStringLiteral("artifact_supported"));
+            }
+            if (body.contains(QString::fromUtf8("【主动交谈表达】").toUtf8())) {
+                const QJsonObject decision{
+                    {QStringLiteral("conversation_action"), QStringLiteral("reply")},
+                    {QStringLiteral("intent_reason"), QStringLiteral("刚写完想分享")},
+                    {QStringLiteral("evidence_decision"),
+                     QJsonObject{{QStringLiteral("question"), QStringLiteral("是否分享成果")},
+                                 {QStringLiteral("question_type"), QStringLiteral("fact")},
+                                 {QStringLiteral("used_evidence"),
+                                  QJsonArray{activityRef}},
+                                 {QStringLiteral("evidence_status"),
+                                  QStringLiteral("sufficient")},
+                                 {QStringLiteral("basis"), QStringLiteral("完成的正文")},
+                                 {QStringLiteral("unresolved_conflicts"), QJsonArray{}},
+                                 {QStringLiteral("consult_required"), false},
+                                 {QStringLiteral("claims"), QJsonArray{}}}},
+                    {QStringLiteral("sentences"),
+                     QJsonArray{QJsonObject{
+                         {QStringLiteral("zh_text"),
+                          QStringLiteral("我刚才写完一小段雨声，想给你看看。")},
+                         {QStringLiteral("ja_text"), QStringLiteral("雨音の短い話、見てくれる？")},
+                         {QStringLiteral("tags"),
+                          QJsonObject{{QStringLiteral("emotion"), QStringLiteral("neutral")},
+                                      {QStringLiteral("blush"), QStringLiteral("none")},
+                                      {QStringLiteral("distance"), QStringLiteral("normal")},
+                                      {QStringLiteral("clothing"), QStringLiteral("default")}}}}}},
+                    {QStringLiteral("action_claims"),
+                     QJsonArray{QJsonObject{
+                         {QStringLiteral("id"), QStringLiteral("artifact")},
+                         {QStringLiteral("type"), QStringLiteral("artifact_result")},
+                         {QStringLiteral("text"), QStringLiteral("活动已经完成并保存了正文成果")},
+                         {QStringLiteral("refs"), QJsonArray{activityRef}},
+                         {QStringLiteral("core"), true}}}}};
+                return QString::fromUtf8(
+                    QJsonDocument(decision).toJson(QJsonDocument::Compact));
+            }
+            const QJsonObject review{
+                {QStringLiteral("status"), QStringLiteral("completed")},
+                {QStringLiteral("activity_kind"), QStringLiteral("writing")},
+                {QStringLiteral("reflection"), QStringLiteral("写完了")},
+                {QStringLiteral("draft"), draft},
+                {QStringLiteral("share_with_owner"), true},
+                {QStringLiteral("review_hours"), 1}};
+            return QString::fromUtf8(
+                QJsonDocument(review).toJson(QJsonDocument::Compact));
+        });
+        LLMService model(QStringLiteral("test"), nullptr,
+                         QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        PrivateReview review(db);
+        QObject::connect(&review, &PrivateReview::requested,
+                         &model, &LLMService::requestPrivateReview);
+        QObject::connect(&model, &LLMService::privateReviewFinished,
+                         &review, &PrivateReview::receive);
+        QObject::connect(&review, &PrivateReview::proactiveExpressionRequested,
+                         &model, [&model](const QJsonObject &intent) {
+            model.requestProactiveExpression(intent);
+        });
+        QObject::connect(&model, &LLMService::proactiveExpressionFinished,
+                         &review, &PrivateReview::receiveProactiveExpressionResult);
+        QObject::connect(&review, &PrivateReview::internalShareProposalReady,
+                         &model, &LLMService::requestActionProposalVerification);
+        QObject::connect(&model, &LLMService::actionProposalVerificationFinished,
+                         &review, &PrivateReview::receiveShareProposalResult);
+        QSignalSpy verification(&model, &LLMService::actionProposalVerificationFinished);
+        QSignalSpy expression(&model, &LLMService::proactiveExpressionFinished);
+        const auto wake = review.wake(
+            12, 60, ConfigManager::instance().getOpenWakeConfig());
+        QVERIFY2(wake.started, qPrintable(wake.reason));
+        QCOMPARE(wake.kind, QStringLiteral("activity"));
+        QTRY_COMPARE_WITH_TIMEOUT(expression.count(), 1, 8000);
+        QCOMPARE(expression.first().at(0).toJsonObject()
+                     .value(QStringLiteral("state")).toString(),
+                 QStringLiteral("expressed"));
+        QTRY_COMPARE_WITH_TIMEOUT(verification.count(), 1, 8000);
+        const auto verified = verification.first().at(0).toJsonObject();
+        QCOMPARE(verified.value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("activity_share"));
+        QCOMPARE(verified.value(QStringLiteral("state")).toString(),
+                 QStringLiteral("verified"));
+        QCOMPARE(bodies.size(), 3);
+        QVERIFY(bodies.at(1).contains(QString::fromUtf8("【主动交谈表达】").toUtf8()));
+        QVERIFY(bodies.at(1).contains(draft.toUtf8()));
+        const QJsonObject verifierInput = verifierUserInput(bodies.at(2));
+        QCOMPARE(verifierInput.value(QStringLiteral("draft")).toString(), draft);
+        QVERIFY(verifierInput.value(QStringLiteral("message")).toString()
+                    .contains(QStringLiteral("雨声")));
+        bool artifactClaim = false;
+        for (const auto &value : verifierInput.value(QStringLiteral("declared_claims")).toArray()) {
+            const QJsonObject claim = value.toObject();
+            if (claim.value(QStringLiteral("type")).toString()
+                    == QStringLiteral("artifact_result")
+                && claim.value(QStringLiteral("refs")).toArray().contains(activityRef))
+                artifactClaim = true;
+        }
+        QVERIFY(artifactClaim);
+        QCOMPARE(textMemorySql(QStringLiteral(
+                     "SELECT state FROM action_proposal WHERE kind='activity_share' "
+                     "AND origin_ref='")
+                     + activityRef + QStringLiteral("' ORDER BY id DESC LIMIT 1")),
+                 QStringLiteral("committed"));
+        QCOMPARE(scalarMemorySql(QStringLiteral("SELECT count(*) FROM action_outbox")), qint64(1));
     }
 
     // ===== R12-1a OpenWake 运行时（rest/reflect + 类型化 origin + 持久失败）=====
@@ -4271,7 +4661,7 @@ private slots:
             return QStringLiteral(
                 R"({"schema_version":1,"decision":"contact","note":"想问候一下",)"
                 R"("next_wake":{"mode":"after","after_minutes":30},)"
-                R"("contact":{"reason":"突然想到你","message":"在忙吗？",)"
+                R"("contact":{"reason":"突然想到你","topic":"问候主人今天的状态",)"
                 R"("motivation":{"type":"self_desire","summary":"想问候主人"},)"
                 R"("claims":[],"core_claim_ids":[]}})");
         });
@@ -4293,6 +4683,11 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 8000);
         const auto proposal = finished.takeFirst().at(2).toJsonObject();
         QCOMPARE(proposal.value(QStringLiteral("decision")).toString(), QStringLiteral("contact"));
+        QVERIFY(!bodies.first().contains(QStringLiteral("没有 contact 能力").toUtf8()));
+        QVERIFY(bodies.first().contains("allow_contact=true"));
+        QVERIFY(bodies.size() >= 2);
+        QVERIFY(bodies.at(1).contains(QString::fromUtf8("【主动交谈表达】").toUtf8()));
+        QVERIFY(bodies.at(1).contains(QString::fromUtf8("问候主人今天的状态").toUtf8()));
         QCOMPARE(verifierCalls, 1);
         // R12-2c-1：action 核验请求带 request_id/来源身份/payload_digest，终态结果回带同一 id。
         QJsonObject actionVerifierInput;
@@ -4411,6 +4806,8 @@ private slots:
 
     void realActionAcceptance()
     {
+        setDebugFullLogsEnabled(
+            qEnvironmentVariableIsSet("MAKO_C3_DEBUG_EXPRESSION"));
         const auto key = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_KEY");
         const auto url = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_URL");
         if (key.isEmpty() || url.isEmpty()) QSKIP("Opt-in real model acceptance.");
@@ -4459,6 +4856,12 @@ private slots:
                          &model, &LLMService::requestActionProposalVerification);
         QObject::connect(&model, &LLMService::actionProposalVerificationFinished,
                          &review, &PrivateReview::receiveShareProposalResult);
+        QObject::connect(&review, &PrivateReview::proactiveExpressionRequested,
+                         &model, [&model](const QJsonObject &intent) {
+            model.requestProactiveExpression(intent);
+        });
+        QObject::connect(&model, &LLMService::proactiveExpressionFinished,
+                         &review, &PrivateReview::receiveProactiveExpressionResult);
         QSignalSpy requested(&review, &PrivateReview::requested);
         QSignalSpy completed(&model, &LLMService::privateReviewFinished);
         const auto wake = review.wake(12, 60, ConfigManager::instance().getOpenWakeConfig());
@@ -4471,6 +4874,8 @@ private slots:
                 {"note", QStringLiteral("突然想到一个有趣的小话题，想问主人下雨天会读什么书。")},
                 {"decision", QStringLiteral("reflect")}}});
         }
+        setDebugFullLogsEnabled(
+            qEnvironmentVariableIsSet("MAKO_C3_DEBUG_EXPRESSION"));
         model.requestPrivateReview(job.at(0).toLongLong(), job.at(1).toInt(), context);
         QTRY_COMPARE_WITH_TIMEOUT(completed.size(), 1, 65000);
         const auto completion = completed.first();
@@ -4678,10 +5083,9 @@ private slots:
 
     // ===== R12-2c-final-1：verifier 输出预算/完整诊断/内容绑定 =====
 
-    // V01：verifier 请求输出预算提高到 1024（真实 provider 默认 thinking 下 reasoning 也占
-    // 输出预算；256 时生产日志 9 次核验 8 次 truncated），且绝不发送 thinking:{disabled}
-    // （真实 provider 会连接重置）。每个动作仍只有 1 次 verifier 请求。
-    void verifierOutputBudgetIs2048WithoutThinkingParam()
+    // C3：verifier 使用 deepseek-chat 非思考路由，仍限制 2048 输出；
+    // deepseek-chat 下 thinking:{disabled} 已通过真实接口验证。每个动作仍只有一次。
+    void verifierUsesNonReasoningRouteWithinBudget()
     {
         SemanticReviewConfigGuard config;
         QVERIFY(config.enable());
@@ -4743,12 +5147,14 @@ private slots:
                  LLMService::kVerifierMaxTokens);
         QCOMPARE(requestBody.value(QStringLiteral("max_tokens")).toInt(), 2048);
         QCOMPARE(requestBody.value(QStringLiteral("model")).toString(),
-                 QStringLiteral("deepseek-v4-flash"));
+                 QStringLiteral("deepseek-chat"));
         QCOMPARE(requestBody.value(QStringLiteral("response_format")).toObject()
                      .value(QStringLiteral("type")).toString(),
                  QStringLiteral("json_object"));
-        // 默认 thinking 保留；绝不能发送会导致连接重置的 thinking:{type:disabled}。
-        QVERIFY(!requestBody.contains(QStringLiteral("thinking")));
+        QCOMPARE(requestBody.value(QStringLiteral("temperature")).toDouble(), 0.0);
+        QCOMPARE(requestBody.value(QStringLiteral("thinking")).toObject()
+                     .value(QStringLiteral("type")).toString(),
+                 QStringLiteral("disabled"));
     }
 
     // V02：verifier 完成日志记录 finish_reason/usage（prompt/completion/reasoning）/
@@ -4783,7 +5189,7 @@ private slots:
                     {QStringLiteral("prompt_tokens"), 812},
                     {QStringLiteral("completion_tokens"), 173},
                     {QStringLiteral("completion_tokens_details"),
-                     QJsonObject{{QStringLiteral("reasoning_tokens"), 124}}}};
+                     QJsonObject{{QStringLiteral("reasoning_tokens"), 0}}}};
             });
         LLMService model(QStringLiteral("test"), nullptr,
                          QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort())));
@@ -4812,13 +5218,13 @@ private slots:
                     QVERIFY(line.message.contains(QStringLiteral("finish_reason=stop")));
                     QVERIFY(line.message.contains(QStringLiteral("prompt_tokens=812")));
                     QVERIFY(line.message.contains(QStringLiteral("completion_tokens=173")));
-                    QVERIFY(line.message.contains(QStringLiteral("reasoning_tokens=124")));
+                    QVERIFY(line.message.contains(QStringLiteral("reasoning_tokens=0")));
                     QVERIFY(line.message.contains(QStringLiteral("input_chars=")));
                     QVERIFY(line.message.contains(QStringLiteral("output_chars=")));
                     QVERIFY(line.message.contains(QStringLiteral("max_tokens=2048")));
                     QVERIFY(line.message.contains(QStringLiteral("latency_ms=")));
                     QVERIFY(line.message.contains(QStringLiteral("provider=deepseek")));
-                    QVERIFY(line.message.contains(QStringLiteral("model=deepseek-v4-flash")));
+                    QVERIFY(line.message.contains(QStringLiteral("model=deepseek-chat")));
                     QVERIFY(line.message.contains(QStringLiteral("diagnostic=ok")));
                 }
                 if (line.message.contains(distinctiveMessage)

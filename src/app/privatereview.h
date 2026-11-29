@@ -3,6 +3,7 @@
 #include "cognitiveorigin.h"
 
 #include <QDateTime>
+#include <QHash>
 #include <QJsonObject>
 #include <QObject>
 #include <optional>
@@ -53,6 +54,7 @@ public:
     // 结果已经过 LLMService 的确定性+coverage+一次语义核验/至多一次修复；这里负责
     // persistActionProposal → proposed→verified(CAS) → ActionCommitter::commitInternalActivityShare。
     void receiveShareProposalResult(const QJsonObject &result);
+    void receiveProactiveExpressionResult(const QJsonObject &result);
     // R12-2c-3：启动/定时恢复已完成活动的未处理分享意愿（崩溃窗口：finish 保存 share_intent 后
     // 未发信号、verifier 执行中进程退出）。只处理 saved + 成果 ref/版本/哈希仍匹配 + 未撤回 +
     // 无同成果版本提案的意图；同一 artifact_version 幂等，不重复自动分享。返回发起核验条数。
@@ -66,6 +68,7 @@ signals:
     // R12-2b：内部活动（internal activity）完成且 share_intent=requested 时，请求 LLMService
     // 做一次统一提案核验。request 里的 origin/target/payload 全部由服务端组装，模型不可伪造。
     void internalShareProposalReady(const QJsonObject &request);
+    void proactiveExpressionRequested(const QJsonObject &intent);
 
 private:
     // Activity=自己的文字活动；Reflection=新来源回顾；Concern=到期关注；OpenWake=内部唤醒。
@@ -102,7 +105,21 @@ private:
     // countsAsFailure=false 时按原语义立即 defer（用户让出/策略拦截不计失败）。
     void recordFailure(const Attempt &attempt, const QString &reason,
                        const QString &stage, bool countsAsFailure);
+    bool requestShareExpression(const QString &ref, int artifactVersion,
+                                const QJsonObject &intent, const QString &draft,
+                                const QJsonObject &target,
+                                bool recoveryAlreadyReserved = false);
 
     MemoryManager &store;
     std::optional<Attempt> active;
+    struct PendingShareExpression
+    {
+        QString ref;
+        int artifactVersion = 0;
+        QJsonObject intent;
+        QString draft;
+        QJsonObject target;
+        bool recoveryAlreadyReserved = false;
+    };
+    QHash<QString, PendingShareExpression> pendingShareExpressions;
 };

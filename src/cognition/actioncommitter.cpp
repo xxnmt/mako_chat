@@ -87,7 +87,8 @@ QJsonObject ActionCommitter::commitInternalActivityShare(const QString &actionKe
     const auto result=m_memory->commitVerifiedInternalActivityShare(actionKey,&error);
     if (result.contains(QStringLiteral("error")))
         qInfo()<<"[ActionCommitter] internal share rejected key="<<actionKey
-               <<"error="<<error;
+               <<"error="<<error
+               <<"detail="<<result.value(QStringLiteral("detail")).toString();
     return result;
 }
 

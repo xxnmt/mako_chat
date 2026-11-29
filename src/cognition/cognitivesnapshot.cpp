@@ -547,8 +547,8 @@ QJsonObject CognitiveSnapshotBuilder::toPromptJson(const CognitiveSnapshot &snap
     const QStringList trimPriority{
         QStringLiteral("inferences"), QStringLiteral("recent_activity_results"),
         QStringLiteral("activities"), QStringLiteral("motivations"),
-        QStringLiteral("self_expressions"),
         QStringLiteral("internal_wakes"), QStringLiteral("commitments"),
+        QStringLiteral("self_expressions"),
         QStringLiteral("observations")};
     QStringList trimmedDomains;
     QStringList overflowDomains;

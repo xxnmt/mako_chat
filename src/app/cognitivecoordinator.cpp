@@ -68,6 +68,12 @@ CognitiveCoordinator::CognitiveCoordinator(MemoryManager &memory, LLMService &mo
             &LLMService::requestActionProposalVerification);
     connect(&service, &LLMService::actionProposalVerificationFinished, &review,
             &PrivateReview::receiveShareProposalResult);
+    connect(&review, &PrivateReview::proactiveExpressionRequested, this,
+            [this](const QJsonObject &intent) {
+        service.requestProactiveExpression(intent);
+    });
+    connect(&service, &LLMService::proactiveExpressionFinished, &review,
+            &PrivateReview::receiveProactiveExpressionResult);
     auto *reviewTimer = new QTimer(this);
     connect(reviewTimer, &QTimer::timeout, this, &CognitiveCoordinator::reviewIfDue);
     reviewTimer->start(60000);
@@ -285,6 +291,7 @@ void CognitiveCoordinator::submit(const QString &input, const RequestMeta &meta)
 {
     idle.restart();
     review.yieldAttention(QStringLiteral("incoming_message"));
+    service.cancelProactiveExpression(QStringLiteral("incoming_message"));
     auto &config = ConfigManager::instance();
     const bool observe = config.getMemoryPolicyConfig().longTermMemoryEnabled &&
                          !config.isBlindZone(meta.channel, meta.sessionId);

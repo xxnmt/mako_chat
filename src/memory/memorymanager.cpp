@@ -9994,9 +9994,9 @@ OutboxSendBlock outboxSendGuard(MemoryManager &memory,const QSqlDatabase &db,
         || actionPayload.value(QStringLiteral("origin_version")).toInt()
                != proposal.value(QStringLiteral("origin_version")).toInt())
         return stop(true, QStringLiteral("payload_mismatch"));
-    const QString expectedText = proposalKind == QStringLiteral("contact")
-        ? payload.value(QStringLiteral("message")).toString().trimmed()
-        : payload.value(QStringLiteral("draft")).toString().trimmed();
+    QString expectedText = payload.value(QStringLiteral("message")).toString().trimmed();
+    if (expectedText.isEmpty())
+        expectedText = payload.value(QStringLiteral("draft")).toString().trimmed();
     const auto payloadText = [](const QJsonObject &value) {
         const QString message = value.value(QStringLiteral("message")).toString().trimmed();
         return message.isEmpty() ? value.value(QStringLiteral("draft")).toString().trimmed()
@@ -11811,8 +11811,11 @@ QJsonObject MemoryManager::commitVerifiedActionProposal(const QString &actionKey
             {QStringLiteral("message"), message}};
     } else {
         const QString draft = payloadIn.value(QStringLiteral("draft")).toString().trimmed();
+        const QString message = payloadIn.value(QStringLiteral("message")).toString().trimmed();
         if (draft.isEmpty())
             return fail(QStringLiteral("policy_rejected"), QStringLiteral("missing_artifact_draft"));
+        if (message.isEmpty())
+            return fail(QStringLiteral("policy_rejected"), QStringLiteral("missing_message"));
         artifactId = origin.value(QStringLiteral("id")).toInteger();
         const QJsonObject view = activityByRef(origin.value(QStringLiteral("ref")).toString());
         if (view.isEmpty()) {
@@ -11880,7 +11883,7 @@ QJsonObject MemoryManager::commitVerifiedActionProposal(const QString &actionKey
         }
         actionKind = kActionKindInternalShare;
         ledgerKind = QStringLiteral("share");
-        text = draft;
+        text = message;
         triggerRef = QStringLiteral("%1:%2").arg(origin.value(QStringLiteral("ref")).toString())
                          .arg(artifactVersion);
         payload = QJsonObject{
@@ -11899,14 +11902,17 @@ QJsonObject MemoryManager::commitVerifiedActionProposal(const QString &actionKey
             {QStringLiteral("channel"), targetChannel},
             {QStringLiteral("session"), targetSession},
             {QStringLiteral("sentences"),
-             QJsonArray{QJsonObject{{QStringLiteral("zh_text"), draft}}}},
+             QJsonArray{QJsonObject{{QStringLiteral("zh_text"), message}}}},
+            {QStringLiteral("message"), message},
+            {QStringLiteral("reason"), payloadIn.value(QStringLiteral("reason"))},
             {QStringLiteral("draft"), draft},
             {QStringLiteral("claims"), claims}};
         outboxPayload = QJsonObject{
             {QStringLiteral("sentences"),
-             QJsonArray{QJsonObject{{QStringLiteral("zh_text"), draft}}}},
+             QJsonArray{QJsonObject{{QStringLiteral("zh_text"), message}}}},
             {QStringLiteral("channel"), targetChannel},
             {QStringLiteral("session"), targetSession},
+            {QStringLiteral("message"), message},
             {QStringLiteral("draft"), draft}};
     }
 
@@ -11917,6 +11923,13 @@ QJsonObject MemoryManager::commitVerifiedActionProposal(const QString &actionKey
     const QString commitClaimsDigest = policy.proposalEvidenceDigest(claims);
     if (ActionPolicy::canonicalProposalPayloadDigest(payload, claims) != verifiedPayloadHash
         || commitClaimsDigest != verifiedClaimsHash) {
+        qWarning().noquote()
+            << QStringLiteral("[Proposal] verified_content_mismatch key=%1"
+                              " payload_expected=%2 payload_actual=%3"
+                              " claims_expected=%4 claims_actual=%5")
+                   .arg(key, verifiedPayloadHash,
+                        ActionPolicy::canonicalProposalPayloadDigest(payload, claims),
+                        verifiedClaimsHash, commitClaimsDigest);
         updateActionProposalState(key, QStringLiteral("verified"), QStringLiteral("withheld"),
                                   QStringLiteral("withheld"),
                                   QStringLiteral("verified_content_mismatch"));

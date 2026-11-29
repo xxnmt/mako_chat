@@ -219,15 +219,28 @@ bool wakeContactShapeValid(const QJsonObject &contact)
 // R12-2b：internal 活动分享的服务端提案请求。origin/target/payload 全部由服务端组装：
 // 模型只提供 draft（已持久化成果），不提供版本/哈希/目标/元数据。
 QJsonObject buildInternalShareRequest(MemoryManager &store, const QString &activityRef,
-                                      const QJsonObject &intent, const QString &draft)
+                                      const QJsonObject &intent, const QString &draft,
+                                      const QString &message, const QJsonArray &claims,
+                                      const QJsonObject &selectedTarget)
 {
     if (!activityRef.startsWith(QStringLiteral("activity/"))) return {};
     bool ok = false;
     const qlonglong activityId =
         activityRef.mid(QStringLiteral("activity/").size()).toLongLong(&ok);
     const int artifactVersion = intent.value(QStringLiteral("artifact_version")).toInt();
-    if (!ok || activityId <= 0 || artifactVersion <= 0 || draft.trimmed().isEmpty()) return {};
-    QJsonObject target = store.chooseProactiveTarget(draft, true);
+    if (!ok || activityId <= 0 || artifactVersion <= 0 || draft.trimmed().isEmpty()) {
+        qWarning().noquote()
+            << QStringLiteral("[Activity] share_request_invalid ref=%1 id=%2"
+                              " artifact_version=%3 draft=%4")
+                   .arg(activityRef)
+                   .arg(activityId)
+                   .arg(artifactVersion)
+                   .arg(draft.isEmpty() ? 0 : 1);
+        return {};
+    }
+    QJsonObject target = selectedTarget;
+    if (!target.value(QStringLiteral("found")).toBool())
+        target = store.chooseProactiveTarget(message.isEmpty() ? draft : message, true);
     QString channel = target.value(QStringLiteral("channel")).toString();
     QString session = target.value(QStringLiteral("session")).toString();
     if (!target.value(QStringLiteral("found")).toBool()) {
@@ -239,9 +252,20 @@ QJsonObject buildInternalShareRequest(MemoryManager &store, const QString &activ
     const ActionOrigin origin = ActionOrigin::forActivity(activityId, artifactVersion,
                                                           QStringLiteral("owner"),
                                                           channel, session);
-    if (!origin.isValid()) return {};
+    if (!origin.isValid()) {
+        qWarning().noquote()
+            << QStringLiteral("[Activity] share_origin_invalid ref=%1 artifact_version=%2"
+                              " target=%3/%4")
+                   .arg(activityRef)
+                   .arg(artifactVersion)
+                   .arg(channel, session);
+        return {};
+    }
     const QJsonObject payload{
+        {QStringLiteral("message"), message},
+        {QStringLiteral("reason"), QStringLiteral("分享已完成的活动成果")},
         {QStringLiteral("draft"), draft},
+        {QStringLiteral("core_claim_ids"), QJsonArray{}},
         {QStringLiteral("artifact_ref"), activityRef},
         {QStringLiteral("artifact_version"), artifactVersion},
         {QStringLiteral("artifact_hash"), intent.value(QStringLiteral("content_hash"))}};
@@ -253,7 +277,7 @@ QJsonObject buildInternalShareRequest(MemoryManager &store, const QString &activ
          QJsonObject{{QStringLiteral("channel"), channel},
                      {QStringLiteral("session_id"), session}}},
         {QStringLiteral("payload"), payload},
-        {QStringLiteral("claims"), QJsonArray{}},
+        {QStringLiteral("claims"), claims},
         // R12-2c-2：把发起核验时的 Action Context Fence epoch 随请求带走，核验结果回来时
         // 再与当前 epoch 比较：期间主人私聊插话/成果撤回则丢弃这份晚到的核验结果，
         // 不允许用旧语境的 verified 结果创建新提案（LLMService 会原样透传本字段）。
@@ -1013,34 +1037,25 @@ void PrivateReview::receive(qlonglong id, int version, const QJsonObject &propos
         // 一次语义 verifier/repair → Outbox），不再有第二条发送路径；legacy thought 分享
         // 仍走下面的 shareRequested 旧链，语义不变。
         if (ref.startsWith(QStringLiteral("activity/"))) {
-            const auto intent = finished.value(QStringLiteral("share_intent")).toObject();
+            QJsonObject intent = finished.value(QStringLiteral("share_intent")).toObject();
+            if (intent.value(QStringLiteral("artifact_version")).toInt() <= 0)
+                intent.insert(QStringLiteral("artifact_version"),
+                              finished.value(QStringLiteral("artifact_version")));
+            if (intent.value(QStringLiteral("content_hash")).toString().isEmpty())
+                intent.insert(QStringLiteral("content_hash"),
+                              finished.value(QStringLiteral("artifact_hash")));
             QString draft = proposal.value(QStringLiteral("draft")).toString().trimmed();
             if (draft.isEmpty()) {
                 draft = store.activityByRef(ref).value(QStringLiteral("draft")).toString().trimmed();
             }
-            const auto request = buildInternalShareRequest(store, ref, intent, draft);
-            if (request.isEmpty()) {
-                qInfo().noquote()
-                    << QStringLiteral("[Activity] share_proposal_skipped ref=%1 reason=invalid")
-                           .arg(ref);
-                return;
-            }
-            const QString shareKey = request.value(QStringLiteral("action_key")).toString();
-            const auto existing = store.actionProposal(shareKey);
-            if (!existing.isEmpty()) {
-                // 同一个成果版本只发一次：已提交/已核验的提案不重复生成，等待 drain/回执即可。
-                qInfo().noquote()
-                    << QStringLiteral("[Activity] share_proposal_exists ref=%1 state=%2")
-                           .arg(ref, existing.value(QStringLiteral("state")).toString());
-                return;
-            }
-            qInfo().noquote()
-                << QStringLiteral("[Activity] share_proposal_requested ref=%1 key=%2")
-                       .arg(ref, shareKey);
-            if (!store.markActivityShareIntentRequested(
-                    ref, intent.value(QStringLiteral("artifact_version")).toInt()))
-                return;
-            emit internalShareProposalReady(request);
+            const int artifactVersion =
+                intent.value(QStringLiteral("artifact_version")).toInt();
+            const QJsonObject target = store.chooseProactiveTarget(draft, true);
+            if (!requestShareExpression(
+                    ref, artifactVersion, intent, draft, target))
+                store.markActivityShareIntentWithheld(
+                    ref, artifactVersion,
+                    QStringLiteral("expression_request_invalid"));
         }
         return;
     }
@@ -1208,6 +1223,168 @@ void PrivateReview::receiveShareProposalResult(const QJsonObject &result)
                .arg(actionKey, committed.value(QStringLiteral("action_key")).toString());
 }
 
+bool PrivateReview::requestShareExpression(const QString &ref, int artifactVersion,
+                                           const QJsonObject &intent,
+                                           const QString &draft,
+                                           const QJsonObject &target,
+                                           bool recoveryAlreadyReserved)
+{
+    if (!target.value(QStringLiteral("found")).toBool()
+        || !ref.startsWith(QStringLiteral("activity/"))
+        || artifactVersion <= 0 || draft.trimmed().isEmpty())
+        return false;
+    const QString originKind = intent.value(QStringLiteral("origin_kind")).toString(
+        QStringLiteral("activity"));
+    const qlonglong activityId =
+        ref.mid(QStringLiteral("activity/").size()).toLongLong();
+    const QString channel = target.value(QStringLiteral("channel")).toString();
+    const QString session = target.value(QStringLiteral("session")).toString();
+    const ActionOrigin origin = ActionOrigin::forActivity(
+        activityId, artifactVersion,
+        originKind == QStringLiteral("internal")
+            ? QStringLiteral("owner") : intent.value(QStringLiteral("scope")).toString(
+                  QStringLiteral("owner")),
+        channel, session);
+    if (!origin.isValid()) return false;
+    const QString key = QStringLiteral("%1:%2").arg(ref).arg(artifactVersion);
+    QJsonObject requestIntent{
+        {QStringLiteral("source_kind"), QStringLiteral("activity_share")},
+        {QStringLiteral("origin"), origin.toJson()},
+        {QStringLiteral("target"),
+         QJsonObject{{QStringLiteral("found"), true},
+                     {QStringLiteral("channel"), channel},
+                     {QStringLiteral("session_id"), session}}},
+        {QStringLiteral("topic"), QStringLiteral("与主人分享刚完成的活动成果")},
+        {QStringLiteral("artifact_version"), artifactVersion},
+        {QStringLiteral("content_hash"), intent.value(QStringLiteral("content_hash"))},
+        {QStringLiteral("motivation"),
+         QJsonObject{{QStringLiteral("type"), QStringLiteral("activity_share")},
+                     {QStringLiteral("ref"), ref},
+                     {QStringLiteral("summary"),
+                      QStringLiteral("完成了一件自己的活动，想决定是否自然地分享")}}},
+        {QStringLiteral("evidence"),
+         QJsonObject{{QStringLiteral("activity_ref"), ref},
+                     {QStringLiteral("artifact_version"), artifactVersion},
+                     {QStringLiteral("artifact_hash"),
+                      intent.value(QStringLiteral("content_hash"))},
+                     {QStringLiteral("draft"), draft}}},
+        {QStringLiteral("evidence_claims"),
+         QJsonArray{QJsonObject{
+             {QStringLiteral("id"), QStringLiteral("artifact")},
+             {QStringLiteral("type"), QStringLiteral("artifact_result")},
+             {QStringLiteral("text"),
+              QStringLiteral("活动已经完成并保存了正文成果")},
+             {QStringLiteral("refs"), QJsonArray{ref}},
+             {QStringLiteral("core"), true}}}},
+        {QStringLiteral("action_context_epoch"), store.actionContextEpoch()},
+        {QStringLiteral("expires_at"),
+         QDateTime::currentSecsSinceEpoch() + 3600}};
+    pendingShareExpressions.insert(
+        key,
+        PendingShareExpression{ref, artifactVersion, requestIntent, draft, target,
+                               recoveryAlreadyReserved});
+    emit proactiveExpressionRequested(requestIntent);
+    qInfo().noquote()
+        << QStringLiteral("[Activity] share_expression_requested ref=%1"
+                          " artifact_version=%2 target=%3/%4")
+               .arg(ref)
+               .arg(artifactVersion)
+               .arg(channel, session);
+    return true;
+}
+
+void PrivateReview::receiveProactiveExpressionResult(const QJsonObject &result)
+{
+    if (result.value(QStringLiteral("source_kind")).toString()
+        != QStringLiteral("activity_share"))
+        return;
+    const QJsonObject origin = result.value(QStringLiteral("origin")).toObject();
+    const QString ref = origin.value(QStringLiteral("ref")).toString();
+    const int artifactVersion = origin.value(QStringLiteral("version")).toInt();
+    const QString key = QStringLiteral("%1:%2").arg(ref).arg(artifactVersion);
+    if (!pendingShareExpressions.contains(key)) return;
+    const PendingShareExpression pending = pendingShareExpressions.take(key);
+    const QString state = result.value(QStringLiteral("state")).toString();
+    if (state == QStringLiteral("cancelled")) {
+        qInfo().noquote()
+            << QStringLiteral("[Activity] share_expression_cancelled ref=%1"
+                              " version=%2 reason=%3")
+                   .arg(pending.ref)
+                   .arg(pending.artifactVersion)
+                   .arg(result.value(QStringLiteral("error")).toString());
+        return;
+    }
+    if (state != QStringLiteral("expressed")) {
+        const QString reason = state == QStringLiteral("declined")
+            ? QStringLiteral("expression_declined")
+            : QStringLiteral("expression_failed:%1").arg(
+                  result.value(QStringLiteral("error")).toString(
+                      QStringLiteral("unknown")));
+        store.markActivityShareIntentWithheld(pending.ref, pending.artifactVersion, reason);
+        qInfo().noquote()
+            << QStringLiteral("[Activity] share_expression_finished ref=%1"
+                              " version=%2 state=%3 reason=%4")
+                   .arg(pending.ref)
+                   .arg(pending.artifactVersion)
+                   .arg(state, reason);
+        return;
+    }
+    if (result.value(QStringLiteral("action_context_epoch")).toInteger()
+        != store.actionContextEpoch()) {
+        store.markActivityShareIntentWithheld(
+            pending.ref, pending.artifactVersion,
+            QStringLiteral("expression_context_changed"));
+        return;
+    }
+    QJsonArray claims = result.value(QStringLiteral("claims")).toArray();
+    bool hasArtifactClaim = false;
+    for (const auto &value : claims) {
+        const QJsonObject claim = value.toObject();
+        if (claim.value(QStringLiteral("type")).toString()
+                == QStringLiteral("artifact_result")
+            && claim.value(QStringLiteral("refs")).toArray().contains(ref))
+            hasArtifactClaim = true;
+    }
+    if (!hasArtifactClaim) {
+        claims.append(QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("artifact")},
+            {QStringLiteral("type"), QStringLiteral("artifact_result")},
+            {QStringLiteral("text"), QStringLiteral("活动已经完成并保存了正文成果")},
+            {QStringLiteral("refs"), QJsonArray{ref}},
+            {QStringLiteral("core"), true}});
+    }
+    const QJsonObject request = buildInternalShareRequest(
+        store, pending.ref, pending.intent, pending.draft,
+        result.value(QStringLiteral("message")).toString(),
+        claims, pending.target);
+    if (request.isEmpty()) {
+        store.markActivityShareIntentWithheld(
+            pending.ref, pending.artifactVersion,
+            QStringLiteral("expression_invalid_request"));
+        return;
+    }
+    const QString actionKey = request.value(QStringLiteral("action_key")).toString();
+    const QJsonObject existing = store.actionProposal(actionKey);
+    if (!existing.isEmpty()) {
+        qInfo().noquote()
+            << QStringLiteral("[Activity] share_expression_existing ref=%1 key=%2 state=%3")
+                   .arg(pending.ref, actionKey,
+                        existing.value(QStringLiteral("state")).toString());
+        return;
+    }
+    if (!pending.recoveryAlreadyReserved
+        && !store.markActivityShareIntentRequested(
+               pending.ref, pending.artifactVersion)) {
+        qInfo().noquote()
+            << QStringLiteral("[Activity] share_expression_not_claimable ref=%1"
+                              " artifact_version=%2")
+                   .arg(pending.ref)
+                   .arg(pending.artifactVersion);
+        return;
+    }
+    emit internalShareProposalReady(request);
+}
+
 // R12-2c-3：分享恢复入口。ActivityReview 在 finishActivity 原子保存 share_intent 后、发出
 // internalShareProposalReady 前崩溃，或 verifier 执行中进程退出，都会留下"已完成 + saved 意图 +
 // 无提案"的窗口。这里只恢复这类有效意图，重新走现有 verifier→verified→commit 链；同一成果
@@ -1229,38 +1406,13 @@ int PrivateReview::recoverPendingShareIntents(bool force, int limit)
         const QString draft = row.value(QStringLiteral("draft")).toString();
         const int artifactVersion = row.value(QStringLiteral("artifact_version")).toInt();
         if (ref.isEmpty() || intent.isEmpty() || draft.trimmed().isEmpty()) continue;
-        const QJsonObject request = buildInternalShareRequest(store, ref, intent, draft);
-        if (request.isEmpty()) {
-            // 构建失败（无可见目标/结构不合法）：标记为 withheld 审计，不反复重试、不发送。
-            store.markActivityShareIntentWithheld(ref, artifactVersion,
-                                                  QStringLiteral("recovery_invalid_request"));
-            qInfo().noquote()
-                << QStringLiteral("[Activity] share_recovery_skipped ref=%1"
-                                  " artifact_version=%2 reason=invalid_request")
-                       .arg(ref)
-                       .arg(artifactVersion);
-            continue;
-        }
-        const QString actionKey = request.value(QStringLiteral("action_key")).toString();
-        const QJsonObject existingProposal = store.actionProposal(actionKey);
-        if (!existingProposal.isEmpty()
-            && existingProposal.value(QStringLiteral("state")).toString()
-                   != QStringLiteral("proposed")) {
-            // 已有同成果版本提案（verified/committed/withheld/expired 等）：已处理，不重复自动分享。
-            qInfo().noquote()
-                << QStringLiteral("[Activity] share_recovery_exists ref=%1 key=%2 state=%3")
-                       .arg(ref, actionKey,
-                            existingProposal.value(QStringLiteral("state")).toString());
-            continue;
-        }
-        qInfo().noquote()
-            << QStringLiteral("[Activity] share_recovery_requested ref=%1 key=%2"
-                              " artifact_version=%3 force=%4")
-                   .arg(ref, actionKey)
-                   .arg(artifactVersion)
-                   .arg(force ? 1 : 0);
-        emit internalShareProposalReady(request);
-        ++emitted;
+        const QJsonObject target = store.chooseProactiveTarget(draft, true);
+        if (requestShareExpression(ref, artifactVersion, intent, draft, target, true))
+            ++emitted;
+        else
+            store.markActivityShareIntentWithheld(
+                ref, artifactVersion,
+                QStringLiteral("recovery_expression_request_invalid"));
     }
     if (emitted > 0) qInfo() << "[Activity] share_recovered=" << emitted;
     return emitted;

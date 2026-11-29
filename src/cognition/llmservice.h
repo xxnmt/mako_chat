@@ -74,6 +74,11 @@ public:
     // repair 默认关闭（fail closed）。终态通过 actionProposalVerificationFinished 发出；
     // 不写库、不发送。
     void requestActionProposalVerification(const QJsonObject &request);
+    // C3: turn a server-owned proactive communication intent into the same
+    // expression contract used by foreground conversation. The intent is not
+    // user input and carries no permission to send by itself.
+    QString requestProactiveExpression(const QJsonObject &intent);
+    void cancelProactiveExpression(const QString &reason = {});
     void cancelPrivateReview();
     bool hasWritingProvider() const { return !m_apiKey.isEmpty(); }
     void processObservation();
@@ -99,11 +104,8 @@ public:
         int omittedSourceCount = 0;
     };
     static constexpr int kVerifierInputBudget = 3000;
-    // R12-2c-final-1：单次 verifier 输出预算。真实 provider（deepseek-v4-flash，默认 thinking）
-    // 实测：max_tokens=256 时 completion_tokens 约 156（其中 reasoning_tokens 约 106），
-    // 长证据下 reasoning+输出会超过 256 → finish_reason=length（生产日志 9 次核验中 8 次
-    // truncated）。提高到 1024 并保留默认 thinking（不支持 thinking:disabled：该参数会导致
-    // 连接重置），每个动作仍最多 1 次请求，不通过削减证据来"解决"截断。
+    // C3 uses the non-thinking deepseek-chat verifier route. The 2048 output
+    // cap remains fixed; no verifier evidence or repair call is removed.
     static constexpr int kVerifierMaxTokens = 2048;
     static VerifierInputBudget allocateVerifierInput(const QJsonObject &identity,
                                                      const QJsonObject &core,
@@ -134,6 +136,7 @@ signals:
     // R12-2b：通用 action proposal 核验终态（state=verified|withheld + semantic_status/
     // withhold_reason）。订阅方（PrivateReview）负责 persist/state CAS/commit。
     void actionProposalVerificationFinished(const QJsonObject &result);
+    void proactiveExpressionFinished(const QJsonObject &result);
     void internetErrorSignal(const QString &errorMessage);
     //chat 回复内容异常（空/乱码/缺中文/缺日文/缺标签），不入库不走TTS
     void replyAbnormal(const QString &reason);
@@ -197,6 +200,18 @@ private:
     // OpenWake contact：构建服务端 ActionOrigin/计划，走统一核验链后把 _action 附到 proposal。
     void verifyOpenWakeContactProposal(qlonglong id, int version, const QJsonObject &thread,
                                        const QJsonObject &proposal);
+    using ProactiveExpressionCallback = std::function<void(const QJsonObject &result)>;
+    QString startProactiveExpression(QJsonObject intent, bool privateReview,
+                                     ProactiveExpressionCallback done);
+    void sendProactiveExpressionRequest();
+    void handleProactiveExpressionReply(QNetworkReply *reply, quint64 generation);
+    void handleProactiveExpressionToolCall(const QJsonObject &message,
+                                           const QJsonArray &toolCalls);
+    void handleProactiveExpressionEnvelope(const QJsonObject &content);
+    void finishProactiveExpression(QJsonObject result);
+    QJsonArray proactiveExpressionMessages(const QString &requestId,
+                                           const QJsonObject &intent,
+                                           const RequestMeta &meta);
     void verifyActionProposal(const QJsonObject &request, ActionVerificationCallback done);
     void verifyActionProposalSemantics(const QJsonObject &request,
                                        const QJsonObject &deterministic,
@@ -219,6 +234,26 @@ private:
     void discardPrivateReviewVerifiers();
     QHash<QString, InFlightVerifier> m_verifierRequests;     // request_id -> 在途请求
     QHash<QString, QString> m_latestVerifierRequestByAction;  // action_key -> 最新 request_id
+    struct ProactiveExpressionRun
+    {
+        QString requestId;
+        quint64 generation = 0;
+        QJsonObject intent;
+        RequestMeta meta;
+        MemoryAgentScope scope;
+        QJsonArray messages;
+        QScopedPointer<MemoryRecallTool> recallTool;
+        QSet<QByteArray> lookups;
+        int round = 0;
+        bool toolActive = false;
+        bool nativeProtocol = true;
+        bool fallbackUsed = false;
+        bool privateReview = false;
+        ProactiveExpressionCallback done;
+    };
+    QScopedPointer<ProactiveExpressionRun> m_proactiveExpression;
+    QPointer<QNetworkReply> m_proactiveExpressionReply;
+    quint64 m_proactiveExpressionGeneration = 0;
     void retrieveMemory(const RetrievalRequest &request, std::function<void(const RetrievalResult &)> done);
     ImagePerception m_imagePerception;
     void finishRetrieval(const RetrievalResult &result);
