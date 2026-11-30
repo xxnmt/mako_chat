@@ -3,8 +3,9 @@
 ## 1. 基线与目标
 
 - 开发基线：`6e27dbd2030bcc6b1724ea89cd7b75aea4dbbee3`
-- 本轮评审基线：`cb1068f2b8998616a6d9b171a240553ea7cb7150`
+- 本轮评审基线：`7edcdaa60e04670313be19a96d253603d5edb46d`
 - C3 主体代码提交：`0a9a5fa`
+- 最终权限与投影补丁：`8636f65`
 - 阶段目标：退役旧生产联系正文契约，将 Reflection、Concern、OpenWake 和活动分享收归统一认知与交谈生成路径。
 - 保持约束：单一主模型人格、共享记忆、串行认知、确定性权限、证据核验、CAS、Outbox 和 at-most-once 投递。
 
@@ -74,7 +75,10 @@ Reflection、Concern 和 OpenWake 不再直接产生最终正文。后台联系�
 表达目标，但不会获得主人私聊记忆工具。
 
 跨渠道近期对话在权限允许时合并读取 Pet、主人 QQ 私聊与当前会话；关闭
-跨渠道权限后只读取当前会话。
+跨渠道权限后只读取当前会话。每个来源会话在查询前同时经过
+`MemorySourcePolicy::canReadChatHistory()` 和 `MemoryReadPolicy` 校验；
+盲区会话不会读取，敏感记录在历史查询与内容检查两层排除。授权 QQ 群只读取
+当前群历史，不读取任何主人私聊或 Pet 历史。
 
 主动入口不会伪造用户输入或用户委托。模型可以在读取上下文后选择：
 
@@ -151,6 +155,9 @@ Reflection、Concern 和 OpenWake 不再直接产生最终正文。后台联系�
 
 - 最近自身表达在快照裁剪顺序中提升，优先于内部调度和推断等派生信息。
 - 主动表达会从近期历史和认知快照读取已发送主动消息正文，而不是只依赖外发时间。
+- `currentUnderstanding(localOnly=true)` 先在授权来源集合内选出每个事项的
+  本渠道最新修订，再生成 `understanding`、`semantics`、`origin` 和
+  `self_report`。其他渠道更新的全局版本不会挤掉本渠道原本合法的认识。
 - 私下回顾单独使用：
   - `reasoning_effort=minimal`
   - `max_tokens=4096`
@@ -177,11 +184,12 @@ Reflection、Concern 和 OpenWake 不再直接产生最终正文。后台联系�
 
 最终隔离构建结果：
 
-- CTest：`24/24` 套件通过，耗时 `151.04s`
-- `tst_memoryagent`：`134 passed, 0 failed, 13 skipped`
+- CTest：`24/24` 套件通过，耗时 `107.10s`
+- `tst_memoryagent`：`135 passed, 0 failed, 13 skipped`
+- `tst_memorymanager`：`169 passed, 0 failed, 1 skipped`
 - `tst_actionoutbox`：`43 passed, 0 failed`
 - 候选应用：`build/stage-b/Windows_AI.exe`
-- 应用 SHA-256：`6733FFFB4540A49C7F6D81BC69EE972D782DC1DCC7AFCD186FF9A1683E4E162A`
+- 应用 SHA-256：`1510B3AD9BE10CFF59569278AB42032ECA88660F0309CBF7F8393C2627295D3C`
 
 `tst_memoryagent` 的 13 个 skip 是未注入真实凭据时的 opt-in 模型用例；
 真实模型验收随后由 `tests/run-c3-review.ps1` 独立执行。
@@ -196,7 +204,13 @@ C3-F 新增或补强的确定性覆盖：
 - 主动表达进行中，用户输入能取消过时生成。
 - 跨渠道权限开启时，Pet 主动表达能看到 QQ 私聊中的状态更正。
 - 跨渠道权限关闭时，同一 QQ 私聊正文不会进入 Pet 主动表达。
+- 跨渠道开启但来源稍后进入盲区时，盲区正文不会进入实际请求。
+- `chat_history.sensitive=1` 的记录不会经主动历史路径读取。
 - 授权 QQ 群仍可作为主动表达目标，但不暴露主人私聊记忆工具。
+- 授权 QQ 群只读取当前群历史，不读取 Pet 或主人 QQ 私聊正文。
+- `localOnly` 在同一事项存在 Pet/QQ 不同修订时保留本渠道最新的
+  `understanding`、`semantics`、`origin` 和 `self_report`。
+- `localOnly` 输出不包含其他渠道的原话、派生事实或完成状态。
 - `close`/`defer` 是合法静默终态。
 - 核验截断、错误、覆盖不足和迟到结果 fail closed。
 - Reflection/Concern 失败退避、CAS 和内外结果隔离。
@@ -207,19 +221,21 @@ C3-F 新增或补强的确定性覆盖：
 真实模型测试只使用合成记录、临时数据库和 mock sender。QtTest 的 `Totals`
 包含 `initTestCase`/`cleanupTestCase`，下表同时区分框架通过项和业务用例。
 
-| 验收组 | QtTest 合计 | 实际业务用例 | 结果 |
-|---|---:|---:|---|
-| 前台与主动交流真实补查 | 4 | 2 | 全通过 |
-| 主动行动完整链 | 5 | 3 | 全通过 |
-| 语义核验准确性 | 9 | 7 | 全通过 |
+`8636f65` 权限与投影补丁只改变了主动上下文读取，因此本轮只复验受影响的
+主动补查和 D-share；语义核验矩阵沿用未受影响的上一轮全量结果。
 
-#### A. 前台与主动交流真实补查
+| 验收组 | QtTest 结果 | 业务结论 | 结果 |
+|---|---|---|---|
+| 主动交流真实补查 | 3/3 | 1/1 | 通过 |
+| 完整行动首轮 | 4/5 | A/B 通过，D 被 verifier 拒绝 | 保留失败 |
+| D-share 定向复验 | 3/3 | 1/1 | 通过 |
+| 语义核验准确性（上一轮） | 9/9 | 7/7 | 通过 |
 
-- `foreground`：`tool_choice=auto` 下自主调用 `memory_recall`，工具结果包含
-  随机生成的归档原文；最终前台回答使用该事实。
+#### A. 主动交流真实补查
+
 - `proactive`：2 次真实请求；首请求不包含目标编码，模型自主调用工具；
   最终主动表达包含工具返回的编码。
-- 两行都检查了实际 `chatRequestPrepared` 请求、带 `tool_call_id` 的工具结果、
+- 检查了实际 `chatRequestPrepared` 请求、带 `tool_call_id` 的工具结果、
   最终回复和证据正文，不是只检查统计字段。
 
 #### B. 主动行动完整链
@@ -227,7 +243,8 @@ C3-F 新增或补强的确定性覆盖：
 - `A-contact`：OpenWake 真实模型选择 `contact`，完成统一交谈生成；第二次
   主动表达的实际请求同时包含第一次已发送正文、用户状态更正和行动回执。
 - `B-quiet`：主动联系在配置允许时由模型自主选择 `rest`，发送数为零。
-- `D-share`：已完成活动的成果经统一交谈生成、核验和 Outbox 提交一次。
+- `D-share` 首次复验被模型产生的 `current_state` 声明以 `origin_not_found`
+  拒绝；原始日志已保留。对该唯一场景定向复验后通过，并完成一次 Outbox 提交。
 - 用户抢占后旧表达进入 `cancelled`，mock sender 不增加发送次数。
 
 #### C. 语义核验
@@ -250,6 +267,12 @@ C3-F 新增或补强的确定性覆盖：
 - `build/stage-b/c3f-final-verified-realModelActualToolRecall.txt`
 - `build/stage-b/c3f-final-verified-realActionAcceptance.txt`
 - `build/stage-b/c3f-final-verified-realVerifier.txt`
+- `build/stage-b/c3f-final-review-realToolRecall-proactive.txt`
+- `build/stage-b/c3f-final-review-realActionAcceptance.txt`
+- `build/stage-b/c3f-final-review-realActionAcceptance-D-retry1.txt`
+- `build/stage-b/c3f-final-review-ctest.txt`
+- `build/stage-b/c3f-final-review-memoryagent.txt`
+- `build/stage-b/c3f-final-review-memorymanager.txt`
 - `build/stage-b/c3f-ctest-final-4.txt`
 - `build/stage-b/c3f-final-memoryagent-deterministic-2.txt`
 - `build/stage-b/c3f-final-actionoutbox.txt`
