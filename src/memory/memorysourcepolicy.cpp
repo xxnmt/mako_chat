@@ -91,11 +91,17 @@ bool MemorySourcePolicy::canReadChatHistory(const MemoryAgentScope &scope,
                                             const QString &sessionId)
 {
     if (isOwnerPrivate(scope)) {
+        if (channel == scope.channel && sessionId == scope.sessionId) {
+            return true;
+        }
         if (channel == Channel::kPet
             && sessionId == Channel::kDefaultSession) {
-            return scope.channel == Channel::kPet || scope.ownerCrossChannelPrivate;
+            return scope.ownerCrossChannelPrivate;
         }
-        return channel == scope.channel && sessionId == scope.sessionId;
+        if (channel == Channel::kQQPrivate && scope.ownerCrossChannelPrivate) {
+            return scope.recentQueryTemplate.viewerIds.contains(sessionId);
+        }
+        return false;
     }
     if (scope.channel == Channel::kQQGroup) {
         return channel == Channel::kQQGroup && sessionId == scope.sessionId;

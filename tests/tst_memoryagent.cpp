@@ -7549,6 +7549,109 @@ private slots:
         QVERIFY(!bodies.first().contains(correction.toUtf8()));
     }
 
+    void proactiveHistoryHonorsSourcePolicy()
+    {
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        const QString visibleMaster = QStringLiteral("2014366825");
+        const QString blindMaster = QStringLiteral("2014366826");
+        const QString sensitiveMaster = QStringLiteral("2014366827");
+        const QJsonObject enabledSetting{
+            {"qq",QJsonObject{
+                {"group_memory_enabled",true},
+                {"group_memory_allow",QJsonArray{30001}}}},
+            {"memory",QJsonObject{
+                {"long_term_memory_enabled",true},
+                {"short_context_enabled",true},
+                {"owner_cross_channel_private",true}}}};
+        QVERIFY(ConfigManager::instance().writeConfigDocument(
+            "setting.json",QJsonDocument(enabledSetting).toJson(),nullptr));
+        QVERIFY(ConfigManager::instance().writeConfigDocument(
+            "identity.json",
+            QJsonDocument(QJsonObject{
+                {"identity",QJsonObject{
+                    {"master",QJsonObject{{"qq",QJsonArray{
+                        visibleMaster,blindMaster,sensitiveMaster}}}}}},
+                {"memory",QJsonObject{
+                    {"blind_zones",QJsonArray{QJsonObject{
+                        {"channel",Channel::kQQPrivate},
+                        {"session_id",blindMaster}}}}}}}).toJson(),
+            nullptr));
+
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("proactive-history-policy.db"));
+        const QString petVisible = QStringLiteral("当前目标授权可见：今天在整理房间");
+        const QString crossVisible = QStringLiteral("跨渠道授权可见：今晚想去散步");
+        const QString blindForbidden = QStringLiteral("盲区禁止读取：秘密计划甲");
+        const QString sensitiveForbidden = QStringLiteral("敏感禁止读取：秘密计划乙");
+        const QString groupVisible = QStringLiteral("当前授权群可见：群里的普通话题");
+        auto saveTurn = [&](const QString &channel,const QString &session,
+                            const QString &subject,const QString &text,
+                            const QString &event,bool sensitive) {
+            RequestMeta turn;
+            turn.channel = channel;
+            turn.sessionId = session;
+            turn.actorId = channel == Channel::kQQPrivate ? session : QString();
+            turn.subject = subject;
+            turn.eventId = turn.runId = event;
+            turn.sensitive = sensitive;
+            return db.saveQATurn(text, "{}", {}, turn);
+        };
+        QVERIFY(saveTurn(Channel::kPet,Channel::kDefaultSession,
+                         QStringLiteral("user"),petVisible,"history-pet",false));
+        QVERIFY(saveTurn(Channel::kQQPrivate,visibleMaster,
+                         QStringLiteral("user"),crossVisible,"history-cross",false));
+        QVERIFY(saveTurn(Channel::kQQPrivate,blindMaster,
+                         QStringLiteral("user"),blindForbidden,"history-blind",false));
+        QVERIFY(saveTurn(Channel::kQQPrivate,sensitiveMaster,
+                         QStringLiteral("user"),sensitiveForbidden,"history-sensitive",true));
+        QVERIFY(saveTurn(Channel::kQQGroup,QStringLiteral("30001"),
+                         QStringLiteral("group:30001"),groupVisible,"history-group",false));
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server,bodies,[](int){return defaultProactiveExpressionReply();});
+        LLMService model("test",nullptr,
+            QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy done(&model,&LLMService::proactiveExpressionFinished);
+
+        model.requestProactiveExpression({{"target",QJsonObject{
+            {"channel",Channel::kPet},{"session_id",Channel::kDefaultSession}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,8000);
+        QCOMPARE(bodies.size(),1);
+        QVERIFY(bodies.at(0).contains(petVisible.toUtf8()));
+        QVERIFY(bodies.at(0).contains(crossVisible.toUtf8()));
+        QVERIFY(!bodies.at(0).contains(blindForbidden.toUtf8()));
+        QVERIFY(!bodies.at(0).contains(sensitiveForbidden.toUtf8()));
+
+        model.requestProactiveExpression({{"target",QJsonObject{
+            {"channel",Channel::kQQGroup},{"session_id","30001"}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),2,8000);
+        QCOMPARE(bodies.size(),2);
+        QVERIFY(bodies.at(1).contains(groupVisible.toUtf8()));
+        QVERIFY(!bodies.at(1).contains(petVisible.toUtf8()));
+        QVERIFY(!bodies.at(1).contains(crossVisible.toUtf8()));
+        QVERIFY(!bodies.at(1).contains(blindForbidden.toUtf8()));
+        QVERIFY(!bodies.at(1).contains(sensitiveForbidden.toUtf8()));
+
+        QJsonObject disabledSetting = enabledSetting;
+        QJsonObject memory = disabledSetting["memory"].toObject();
+        memory["owner_cross_channel_private"] = false;
+        disabledSetting["memory"] = memory;
+        QVERIFY(ConfigManager::instance().writeConfigDocument(
+            "setting.json",QJsonDocument(disabledSetting).toJson(),nullptr));
+        model.requestProactiveExpression({{"target",QJsonObject{
+            {"channel",Channel::kPet},{"session_id",Channel::kDefaultSession}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),3,8000);
+        QCOMPARE(bodies.size(),3);
+        QVERIFY(bodies.at(2).contains(petVisible.toUtf8()));
+        QVERIFY(!bodies.at(2).contains(crossVisible.toUtf8()));
+        QVERIFY(!bodies.at(2).contains(blindForbidden.toUtf8()));
+        QVERIFY(!bodies.at(2).contains(sensitiveForbidden.toUtf8()));
+    }
+
     void toolGateDoesNotReadUserText()
     {
         MemoryAgentConfig config;

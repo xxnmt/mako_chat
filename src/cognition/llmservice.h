@@ -211,7 +211,8 @@ private:
     void finishProactiveExpression(QJsonObject result);
     QJsonArray proactiveExpressionMessages(const QString &requestId,
                                            const QJsonObject &intent,
-                                           const RequestMeta &meta);
+                                           const RequestMeta &meta,
+                                           const MemoryAgentScope &scope);
     void verifyActionProposal(const QJsonObject &request, ActionVerificationCallback done);
     void verifyActionProposalSemantics(const QJsonObject &request,
                                        const QJsonObject &deterministic,

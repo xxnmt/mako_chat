@@ -29,6 +29,7 @@
 #include "recentcontext.h"
 #include "memorytextutils.h"
 #include "memoryaccesspolicy.h"
+#include "memoryreadpolicy.h"
 #include "memorysourcepolicy.h"
 #include "memoryagent.h"
 #include "memoryrecalltool.h"
@@ -1941,7 +1942,7 @@ QString LLMService::startProactiveExpression(QJsonObject intent, bool privateRev
                                          memoryPolicy, QDateTime::currentDateTime(), requestId);
     run->toolActive = memoryPolicy.longTermMemoryEnabled
         && MemoryAgentTools::canExposeTools(meta, agent);
-    run->messages = proactiveExpressionMessages(requestId, intent, meta);
+    run->messages = proactiveExpressionMessages(requestId, intent, meta, run->scope);
     if (!run->nativeProtocol && run->toolActive) {
         run->messages.insert(qMax(0, int(run->messages.size()) - 1),
                              QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
@@ -1999,7 +2000,8 @@ void LLMService::cancelProactiveExpression(const QString &reason)
 
 QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
                                                     const QJsonObject &intent,
-                                                    const RequestMeta &meta)
+                                                    const RequestMeta &meta,
+                                                    const MemoryAgentScope &scope)
 {
     QJsonArray messages;
     PromptAssembler::MemoryContext context;
@@ -2064,13 +2066,25 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
             messages.append(QJsonObject{{"role","system"},{"content",QStringLiteral("【行动回执】\n")
                 + QString::fromUtf8(QJsonDocument(receipts).toJson(QJsonDocument::Compact))}});
     }
-    if (ownerSurface && config.getMemoryPolicyConfig().shortContextEnabled && !config.isBlindZone(meta.channel, meta.sessionId) && config.getShortMemoryLength() > 0) {
+    const bool currentHistoryAllowed =
+        ownerSurface || (meta.channel == Channel::kQQGroup && scope.viewerIsOwner);
+    if (currentHistoryAllowed && config.getMemoryPolicyConfig().shortContextEnabled
+        && !config.isBlindZone(meta.channel, meta.sessionId)
+        && config.getShortMemoryLength() > 0) {
         const int historyLimit = config.getShortMemoryLength();
         QList<HistoryTurn> history;
         QSet<qlonglong> seenTurnIds;
+        const MemoryReadPolicy readPolicy;
         const auto appendHistory = [&](const QString &channel, const QString &session) {
+            if (!MemorySourcePolicy::canReadChatHistory(scope, channel, session)
+                || !readPolicy.allowsSession(channel, session)) return;
             for (const HistoryTurn &turn : m_memoryManager->getHistoryTurn(
                      historyLimit, channel, session, 0)) {
+                if (turn.userInput.isEmpty() && turn.rawReply.isEmpty()) continue;
+                if (!turn.userInput.isEmpty()
+                    && !readPolicy.allows(channel, session, turn.userInput)) continue;
+                if (!turn.rawReply.isEmpty()
+                    && !readPolicy.allows(channel, session, turn.rawReply)) continue;
                 if (seenTurnIds.contains(turn.id)) continue;
                 seenTurnIds.insert(turn.id);
                 history.append(turn);

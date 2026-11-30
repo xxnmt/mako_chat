@@ -2184,6 +2184,89 @@ private slots:
                  QStringLiteral("脚踝已经好了"));
     }
 
+    void currentUnderstandingLocalOnlyRanksWithinAuthorizedSources()
+    {
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("local-understanding.db"));
+
+        RequestMeta pet;
+        pet.channel = Channel::kPet;
+        pet.sessionId = Channel::kDefaultSession;
+        pet.subject = QStringLiteral("user");
+        pet.eventId = QStringLiteral("local-pet");
+        QVERIFY(db.enqueueObservation(pet, QStringLiteral("Pet 侧脚踝仍有点疼")));
+        const auto petSource = db.pendingObservation()["source"].toInteger();
+        const QJsonObject petSemantics{
+            {"lifecycle",QStringLiteral("active")},
+            {"certainty",QStringLiteral("tentative")},
+            {"temporal_scope",QStringLiteral("ongoing")},
+            {"completion_condition",""},{"time_expression",""}};
+        const QJsonObject petChange{
+            {"matter",""},{"version",0},{"topic",QStringLiteral("脚踝")},
+            {"quote",QStringLiteral("Pet 侧脚踝仍有点疼")},
+            {"status",QStringLiteral("tentative")},
+            {"understanding",QStringLiteral("Pet 当前认识：仍未完全恢复")},
+            {"kind",QStringLiteral("self_report")},
+            {"semantics",petSemantics}};
+        QString failure;
+        QVERIFY2(db.commitObservation(petSource,
+            QJsonObject{{"outcome","updated"},{"changes",QJsonArray{petChange}}},
+            &failure),qPrintable(failure));
+        const auto petHead = db.matterHeads(QStringLiteral("user")).first().toObject();
+
+        RequestMeta qq;
+        qq.channel = Channel::kQQPrivate;
+        qq.sessionId = qq.actorId = QStringLiteral("2014366825");
+        qq.subject = QStringLiteral("user");
+        qq.eventId = QStringLiteral("cross-qq");
+        QVERIFY(db.enqueueObservation(qq, QStringLiteral("QQ 私聊后来确认脚踝已恢复")));
+        const auto qqSource = db.pendingObservation()["source"].toInteger();
+        const QJsonObject qqSemantics{
+            {"lifecycle",QStringLiteral("completed")},
+            {"certainty",QStringLiteral("confirmed")},
+            {"temporal_scope",QStringLiteral("ongoing")},
+            {"completion_condition",""},{"time_expression",""}};
+        const QJsonObject qqChange{
+            {"matter",petHead["matter"]},{"version",petHead["version"]},
+            {"topic",QStringLiteral("脚踝")},
+            {"quote",QStringLiteral("QQ 私聊后来确认脚踝已恢复")},
+            {"status",QStringLiteral("confirmed")},
+            {"understanding",QStringLiteral("跨渠道最新认识：脚踝已经完全好了")},
+            {"kind",QStringLiteral("self_report")},
+            {"semantics",qqSemantics}};
+        QVERIFY2(db.commitObservation(qqSource,
+            QJsonObject{{"outcome","updated"},{"changes",QJsonArray{qqChange}}},
+            &failure),qPrintable(failure));
+
+        const auto local = db.currentUnderstanding(
+            pet, QStringLiteral("脚踝"), nullptr, {}, true, true);
+        QCOMPARE(local.size(), 1);
+        const auto localRow = local.first().toObject();
+        QCOMPARE(localRow["understanding"].toString(),
+                 QStringLiteral("Pet 当前认识：仍未完全恢复"));
+        QCOMPARE(localRow["origin"].toObject()["quote"].toString(),
+                 QStringLiteral("Pet 侧脚踝仍有点疼"));
+        QCOMPARE(localRow["self_report"].toObject()["quote"].toString(),
+                 QStringLiteral("Pet 侧脚踝仍有点疼"));
+        QCOMPARE(localRow["semantics"].toObject()["lifecycle"].toString(),
+                 QStringLiteral("active"));
+        const auto localWire = QJsonDocument(local).toJson();
+        QVERIFY(!localWire.contains("QQ 私聊"));
+        QVERIFY(!localWire.contains("跨渠道最新认识"));
+        QVERIFY(!localWire.contains("completed"));
+
+        const auto cross = db.currentUnderstanding(
+            pet, QStringLiteral("脚踝"), nullptr, {}, true, false);
+        QCOMPARE(cross.size(), 1);
+        const auto crossRow = cross.first().toObject();
+        QCOMPARE(crossRow["understanding"].toString(),
+                 QStringLiteral("跨渠道最新认识：脚踝已经完全好了"));
+        QCOMPARE(crossRow["self_report"].toObject()["quote"].toString(),
+                 QStringLiteral("QQ 私聊后来确认脚踝已恢复"));
+        QCOMPARE(crossRow["semantics"].toObject()["lifecycle"].toString(),
+                 QStringLiteral("completed"));
+    }
+
     void evidenceOwnershipComparesViewerIdentity()
     {
         const QJsonObject row{{"id", 7},
