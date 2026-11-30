@@ -148,12 +148,6 @@ CognitiveCoordinator::CognitiveCoordinator(MemoryManager &memory, LLMService &mo
         qInfo().noquote()
             << QStringLiteral("[Proposal] startup_drain=")
                    + QString::fromUtf8(QJsonDocument(startupDrain).toJson(QJsonDocument::Compact));
-    // R12-2c-3：崩溃窗口恢复——ActivityReview 已原子保存 share_intent 但未发出核验请求，
-    // 或 verifier 执行中进程退出。只恢复"有效未处理意图"，重新走 verifier→verified→commit；
-    // 同一成果版本幂等，不会重复自动分享。启动时 force=true 立即重试。
-    const int recoveredShareIntents = review.recoverPendingShareIntents(true, 4);
-    if (recoveredShareIntents > 0)
-        qInfo() << "[Activity] startup_share_intents_recovered=" << recoveredShareIntents;
     store.setAttentionState(QStringLiteral("last_start_at"),
                             QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
 }
@@ -183,8 +177,6 @@ void CognitiveCoordinator::reviewIfDue()
                    .arg(proposalDrain.value(QStringLiteral("withheld")).toInt())
                    .arg(proposalDrain.value(QStringLiteral("failed")).toInt());
     }
-    // R12-2c-3：定时恢复未处理的分享意愿（非 force，按 recovery_at 节流，避免每 tick 重复核验）。
-    review.recoverPendingShareIntents(false, 2);
     // 每轮打一次 backlog，用于区分"没东西可回顾"和"回顾被事件挡住"。
     // R12-0 降噪：只有 pending 非空、或最老 pending 已等待>0 秒时才 INFO；
     // 仅剩 by_state.done 的历史终态属于正常，用 DEBUG（此前 by_state 非空导致每分钟 INFO）。
@@ -257,6 +249,8 @@ void CognitiveCoordinator::reviewIfDue()
         logWakeTick(skipped);
         return;
     }
+    if (review.hasPendingCognition()) return;
+    if (review.recoverPendingShareIntents()) return;
     // 空闲：登记一次"唤醒请求"事件（同一分钟幂等），按实际是否真的启动了回顾落 done。
     store.setAttentionState(QStringLiteral("last_wake_at"),
                             QDateTime::currentDateTimeUtc().toString(Qt::ISODate));

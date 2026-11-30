@@ -517,6 +517,12 @@ WakeResult PrivateReview::wakeInternal(int dailyLimit, int cooldownSeconds,
         return result;
     }
 
+    if (!pendingShareExpressions.isEmpty()) {
+        result.kind = QStringLiteral("activity_share");
+        result.reason = QStringLiteral("busy");
+        return result;
+    }
+
     // OpenWake 本地到期检查：只读状态，不调用模型、不消耗预算。
     const qint64 now = QDateTime::currentSecsSinceEpoch();
     bool openWakeDue = false;
@@ -1248,6 +1254,7 @@ bool PrivateReview::requestShareExpression(const QString &ref, int artifactVersi
     if (!origin.isValid()) return false;
     const QString key = QStringLiteral("%1:%2").arg(ref).arg(artifactVersion);
     QJsonObject requestIntent{
+        {QStringLiteral("request_id"), QUuid::createUuid().toString(QUuid::WithoutBraces)},
         {QStringLiteral("source_kind"), QStringLiteral("activity_share")},
         {QStringLiteral("origin"), origin.toJson()},
         {QStringLiteral("target"),
@@ -1303,6 +1310,7 @@ void PrivateReview::receiveProactiveExpressionResult(const QJsonObject &result)
     const int artifactVersion = origin.value(QStringLiteral("version")).toInt();
     const QString key = QStringLiteral("%1:%2").arg(ref).arg(artifactVersion);
     if (!pendingShareExpressions.contains(key)) return;
+    if (pendingShareExpressions.value(key).intent.value("request_id") != result.value("request_id")) return;
     const PendingShareExpression pending = pendingShareExpressions.take(key);
     const QString state = result.value(QStringLiteral("state")).toString();
     if (state == QStringLiteral("cancelled")) {
@@ -1389,15 +1397,15 @@ void PrivateReview::receiveProactiveExpressionResult(const QJsonObject &result)
 // internalShareProposalReady 前崩溃，或 verifier 执行中进程退出，都会留下"已完成 + saved 意图 +
 // 无提案"的窗口。这里只恢复这类有效意图，重新走现有 verifier→verified→commit 链；同一成果
 // 版本由 action_key/提案唯一约束幂等，不会重复自动分享。失败/拒绝不改活动完成状态。
-int PrivateReview::recoverPendingShareIntents(bool force, int limit)
+int PrivateReview::recoverPendingShareIntents(bool force)
 {
     // 分享功能/长期记忆关闭时不发起恢复核验：保持意图 saved 原样，等授权恢复后再处理
     // （避免启动时对历史意图产生无意义的 verifier 请求；也不改变活动完成状态）。
     if (!ConfigManager::instance().getProactiveConfig().enabled
         || !ConfigManager::instance().getMemoryPolicyConfig().longTermMemoryEnabled)
         return 0;
-    const int capped = qBound(1, limit, 8);
-    const auto rows = store.claimPendingActivityShareIntents(capped, force);
+    if (hasPendingCognition()) return 0;
+    const auto rows = store.claimPendingActivityShareIntents(1, force);
     int emitted = 0;
     for (const auto &value : rows) {
         const QJsonObject row = value.toObject();

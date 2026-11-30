@@ -95,7 +95,7 @@ public:
                                const QStringList &historyOf = {}) const;
     QJsonArray currentUnderstanding(const RequestMeta &audience, const QString &input,
                                     QStringList *keys = nullptr, const QStringList &only = {},
-                                    bool includeAudiencePrivate = false) const;
+                                    bool includeAudiencePrivate = false, bool localOnly = false) const;
     QJsonArray matterEvidence(const RequestMeta &audience, const QString &matter) const;
     QString conversationPhase(const RequestMeta &audience) const;
     QJsonArray structuredMemoryRows(const QStringList &kinds, const QString &subject,

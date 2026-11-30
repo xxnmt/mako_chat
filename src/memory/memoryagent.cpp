@@ -881,5 +881,12 @@ bool MemoryAgentTools::canExposeTools(const RequestMeta &meta,
         && meta.channel != Channel::kQQPrivate) {
         return false;
     }
-    return meta.turnKind == QStringLiteral("reply");
+    if (meta.turnKind == QStringLiteral("reply")) return true;
+    if (meta.turnKind != QStringLiteral("proactive_expression")
+        || meta.personId != QStringLiteral("owner") || meta.sensitive
+        || !meta.longTermMemoryEnabled) return false;
+    auto &configManager = ConfigManager::instance();
+    if (configManager.isBlindZone(meta.channel, meta.sessionId)) return false;
+    return (meta.channel == Channel::kPet && meta.sessionId == Channel::kDefaultSession)
+        || (meta.channel == Channel::kQQPrivate && configManager.isMasterQQ(meta.sessionId));
 }

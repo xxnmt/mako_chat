@@ -21,7 +21,10 @@ inline QString expressionOutputContract()
         "建议本身不证明用户需要它；建议附带的用户状态、原因或后果仍须分别作为事实或推断处理。"
         "引用只用已提供的编号，不编造。"
         "used_evidence 汇总实际使用的引用；每句的 refs 仍须分别填写，不能只填写总表。"
-        "sentences 沿用 zh_text、ja_text、tags 字段，每个元素就是一个输出单元。"
+        "sentences 沿用 zh_text、ja_text、tags 字段，每个元素就是一个输出单元；"
+        "每条 sentence 的 tags 必须是非空对象，并同时包含 emotion、blush、distance、clothing。"
+        "无法判断表现时使用 emotion=happyIdle、blush=unblushing、distance=far、"
+        "clothing=schoolUniform。"
         "历史助手的建议、提醒和措辞不自动构成本轮事实或用户承诺；资料支持过去，不必然支持现在。"
         "缺少依据时可自然表达不确定、询问或省去未经证实的细节，不要为填写字段虚构证据。");
 }

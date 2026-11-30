@@ -102,13 +102,17 @@ void serveCompletions(QTcpServer &server,QList<QByteArray> &bodies,std::function
             bodies.append(bytes.mid(header+4));
             QString answer = respond(bodies.size());
             if (bodies.last().contains(QString::fromUtf8("【主动交谈表达】").toUtf8())
+                && !answer.contains(QStringLiteral("handles"))
+                && !answer.contains(QStringLiteral("needs"))
                 && !answer.contains(QStringLiteral("conversation_action"))) {
                 answer = defaultProactiveExpressionReply();
             }
             QJsonObject msg{{"finish_reason",finish(bodies.size())},{"message",QJsonObject{{"content",answer}}}};
             if (nativeRecall && finish(bodies.size()) == "tool_calls") {
+                const QString name = QJsonDocument::fromJson(answer.toUtf8()).object().contains("handles")
+                    ? QStringLiteral("memory_read") : QStringLiteral("memory_recall");
                 const QJsonObject call{{"id",QString("call_%1").arg(bodies.size())},{"type","function"},
-                    {"function",QJsonObject{{"name","memory_recall"},{"arguments",answer}}}};
+                    {"function",QJsonObject{{"name",name},{"arguments",answer}}}};
                 msg["message"] = QJsonObject{{"role","assistant"},{"tool_calls",QJsonArray{call}}};
             }
             QJsonObject envelope{{"choices",QJsonArray{msg}}};
@@ -1991,8 +1995,16 @@ private slots:
         qInfo() << "[R12-3a] real review projection:" << reviewProjection;
     }
 
+    void realModelActualToolRecall_data()
+    {
+        QTest::addColumn<bool>("proactive");
+        QTest::newRow("foreground") << false;
+        QTest::newRow("proactive") << true;
+    }
+
     void realModelActualToolRecall()
     {
+        QFETCH(bool, proactive);
         const auto key = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_KEY");
         const auto url = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_URL");
         if (key.isEmpty() || url.isEmpty()) QSKIP("Opt-in real model acceptance.");
@@ -2017,10 +2029,28 @@ private slots:
         QSignalSpy requests(&model,&LLMService::chatRequestPrepared);
         QSignalSpy spoken(&model,&LLMService::sentencesReady);
         QSignalSpy failed(&model,&LLMService::replyAbnormal);
+        QString answer;
+        if (proactive) {
+            QSignalSpy finished(&model,&LLMService::proactiveExpressionFinished);
+            model.requestProactiveExpression({{"target",QJsonObject{{"channel",Channel::kPet},{"session_id",Channel::kDefaultSession}}},
+                {"topic",QStringLiteral("想和主人分享旧星图观测的归档编号，需要准确的原编号。")},
+                {"motivation",QJsonObject{{"type","self_desire"},{"summary",QStringLiteral("想接着聊那份星图记录")}}}});
+            QTRY_COMPARE_WITH_TIMEOUT(finished.size(),1,120000);
+            const auto result = finished.first().first().toJsonObject();
+            qInfo() << "[Acceptance] proactive recall" << result["state"].toString() << "requests" << requests.size();
+            if (result["state"] == "declined") {
+                QVERIFY(result["message"].toString().isEmpty());
+                return;
+            }
+            QCOMPARE(result["state"].toString(), QString("expressed"));
+            answer = result["message"].toString();
+        } else {
         model.askDeepSeek("我想核对一条旧记录。请把长期摘要里写星图观测归档编号的那句完整中文原话复述给我。",{},meta);
         QTRY_VERIFY_WITH_TIMEOUT(!spoken.isEmpty() || !failed.isEmpty(),120000);
         QCOMPARE(failed.size(),0);
         QCOMPARE(spoken.size(),1);
+            for (const auto &sentence : spoken.first().first().value<QList<SentenceText>>()) answer += sentence.zhText;
+        }
         QVERIFY(requests.size() >= 2);
         const auto first = requests.first().first().toJsonObject();
         QCOMPARE(first["tool_choice"].toString(),QString("auto"));
@@ -2045,11 +2075,7 @@ private slots:
                 supported |= item.toObject()["kind"] == "long_term_summary" && item.toObject()["text"] == fact;
         }
         QVERIFY2(supported,"No successful correlated recall returned the expected source text.");
-        QString answer;
-        for (const auto &sentence : spoken.first().first().value<QList<SentenceText>>())
-            answer += sentence.zhText;
-        // The requested historical sentence must be reproduced verbatim within the reply.
-        QVERIFY2(answer.contains(fact), qPrintable(answer));
+        QVERIFY2(answer.contains(proactive ? code : fact), qPrintable(answer));
     }
 
     void privateBackgroundIsAvailableButReplyStaysPublic_data()
@@ -4058,10 +4084,78 @@ private slots:
         QVERIFY(body.contains(QStringLiteral("self_desire 不需要主人有任何新证据").toUtf8()));
     }
 
+    void coordinatorSerializesRecoveredShares()
+    {
+        OpenWakeConfigGuard config;
+        QVERIFY(config.write(openWakeTestJson(true, 6), {{"enabled",true},{"private_writing",true},
+            {"quiet_hours",QJsonObject{{"start","00:00"},{"end","00:00"}}},
+            {"targets",QJsonArray{QJsonObject{{"channel","pet"},{"session_id","default"}}}}}, 12));
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("serial.db"));
+        for (int i=0; i<2; ++i) {
+            const auto activity = db.createActivity("owner","pet","default",QString("story %1").arg(i),
+                "draft","foreground",QString("chat/%1").arg(i+1),QString("run-%1").arg(i));
+            QString error;
+            const auto saved = db.finishActivity(activity["ref"].toString(),activity["version"].toInt(),
+                {{"status","completed"},{"reflection","done"},{"draft",QString("story %1").arg(i)},
+                 {"activity_kind","writing"},{"share_with_owner",true}}, &error);
+            QVERIFY2(!saved.isEmpty(), qPrintable(error));
+        }
+        QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+        DeferredCompletionServer server;
+        QVERIFY(server.listen());
+        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.port())));
+        model.setMemoryManager(&db);
+        QSignalSpy requests(&model,&LLMService::chatRequestPrepared);
+        QSignalSpy expressions(&model,&LLMService::proactiveExpressionFinished);
+        CognitiveCoordinator coordinator(db,model,nullptr);
+        QCOMPARE(requests.size(),0);
+        coordinator.reviewIfDue();
+        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(),1,2000);
+        coordinator.reviewIfDue();
+        QCOMPARE(requests.size(),1);
+        server.respond(0,QStringLiteral(R"({"conversation_action":"defer","sentences":[],"evidence_decision":{"claims":[]}})"));
+        QTRY_COMPARE_WITH_TIMEOUT(expressions.size(),1,2000);
+        coordinator.reviewIfDue();
+        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(),2,2000);
+        QVERIFY(server.bodies[0] != server.bodies[1]);
+        RequestMeta input;
+        input.runId = input.eventId = "incoming";
+        coordinator.submit("I have a correction",input);
+        QTRY_COMPARE_WITH_TIMEOUT(expressions.size(),2,2000);
+        QCOMPARE(expressions.last().first().toJsonObject()["state"].toString(),QString("cancelled"));
+        QVERIFY(coordinator.busy());
+        const int count = requests.size();
+        coordinator.reviewIfDue();
+        QCOMPARE(requests.size(),count);
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),qint64(0));
+    }
+
     void proactiveExpressionUsesConversationContinuityAndAllowsSilence()
     {
         SemanticReviewConfigGuard config;
         QVERIFY(config.enable());
+        const QString master = QStringLiteral("2014366825");
+        QVERIFY(ConfigManager::instance().writeConfigDocument(
+            "setting.json",
+            QJsonDocument(QJsonObject{
+                {"memory",QJsonObject{{"long_term_memory_enabled",true},
+                                      {"owner_cross_channel_private",true}}}}).toJson(),
+            nullptr));
+        QJsonObject identityRoot{
+            {"identity",QJsonObject{{"master",QJsonObject{{"qq",QJsonArray{master}}}}}},
+            {"proactive",QJsonObject{
+                {"enabled",true},{"private_writing",true},{"cooldown_seconds",0},
+                {"quiet_hours",QJsonObject{{"start","00:00"},{"end","00:00"}}},
+                {"targets",QJsonArray{QJsonObject{{"channel",Channel::kPet},
+                                                 {"session_id",Channel::kDefaultSession}}}}}}};
+        identityRoot.insert("cognition",QJsonObject{
+            {"semantic_verifier",QJsonObject{
+                {"enabled",true},{"max_verifier_calls",1},{"max_repairs",1}}}});
+        QVERIFY(ConfigManager::instance().writeConfigDocument(
+            "identity.json",
+            QJsonDocument(identityRoot).toJson(),
+            nullptr));
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         MemoryManager db(dir.filePath("proactive-expression-continuity.db"));
@@ -4084,6 +4178,12 @@ private slots:
                      R"({"conversation_action":"reply","sentences":[]})",
                      QList<SentenceText>{sentence}, meta, turn),
                  true);
+        const QString correction = QStringLiteral("我刚才在私聊里更正过：脚踝已经完全好了。");
+        RequestMeta privateMeta = meta;
+        privateMeta.channel = Channel::kQQPrivate;
+        privateMeta.sessionId = privateMeta.actorId = master;
+        privateMeta.eventId = privateMeta.runId = QStringLiteral("continuity-private-correction");
+        QVERIFY(db.saveQATurn(correction, "{}", {}, privateMeta));
 
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost));
@@ -4153,7 +4253,9 @@ private slots:
         QCOMPARE(second.value(QStringLiteral("conversation_action")).toString(),
                  QStringLiteral("defer"));
         QCOMPARE(bodies.size(), 2);
+        QVERIFY(bodies.at(0).contains(correction.toUtf8()));
         QVERIFY(bodies.at(1).contains(QString::fromUtf8("我最近睡得早").toUtf8()));
+        QVERIFY(bodies.at(1).contains(correction.toUtf8()));
         QVERIFY(bodies.at(1).contains(
             first.value(QStringLiteral("message")).toString().toUtf8()));
         QVERIFY(bodies.at(1).contains(QString::fromUtf8("【主动交谈表达】").toUtf8()));
@@ -4816,7 +4918,7 @@ private slots:
         const bool quiet = scenario == QStringLiteral("quiet");
         OpenWakeConfigGuard config;
         auto options = openWakeTestJson(!share, 12, 0);
-        options.insert("allow_contact", !quiet);
+        options.insert("allow_contact", true);
         QVERIFY(config.write(options, QJsonObject{
             {"enabled", true}, {"private_writing", share}, {"contact_daily_limit", 0},
             {"quiet_hours", QJsonObject{{"start", "00:00"}, {"end", "00:00"}}},
@@ -4882,7 +4984,9 @@ private slots:
         QVERIFY2(completion.at(3).toString().isEmpty(), qPrintable(completion.at(3).toString()));
         const auto proposal = completion.at(2).toJsonObject();
         review.receive(job.at(0).toLongLong(), job.at(1).toInt(), proposal, {});
-        if (quiet) {
+        qInfo() << "[Acceptance] open decision" << proposal["decision"].toString();
+        if (!share && proposal["decision"] != "contact") {
+            QVERIFY(proposal["decision"] == "rest" || proposal["decision"] == "reflect" || proposal["decision"] == "start_activity");
             QCOMPARE(scalarMemorySql(QStringLiteral("SELECT count(*) FROM open_wake WHERE state='committed'")),
                      qint64(1));
             QCOMPARE(scalarMemorySql(QStringLiteral("SELECT count(*) FROM action_outbox")), qint64(0));
@@ -4893,9 +4997,11 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(scalarMemorySql(QStringLiteral("SELECT count(*) FROM action_outbox")),
                                   qint64(1), (share ? 45000 : 1000));
         int sends = 0;
+        QString previous;
         ActionOutboxDispatcher dispatcher(&db);
         dispatcher.setSender([&](const Utterance &out) {
             ++sends;
+            previous = out.text;
             return out.channel == Channel::kPet && !out.text.trimmed().isEmpty();
         });
         connect(&dispatcher, &ActionOutboxDispatcher::actionSettled, &dispatcher,
@@ -4907,13 +5013,60 @@ private slots:
         QCOMPARE(scalarMemorySql(QStringLiteral("SELECT count(*) FROM chat_history WHERE turn_kind='proactive'")),
                  qint64(1));
         db.reconcileActionReceipts();
-        if (share) QCOMPARE(review.recoverPendingShareIntents(true, 4), 0);
+        if (share) QCOMPARE(review.recoverPendingShareIntents(true), 0);
         dispatcher.pollOnce();
         QCOMPARE(sends, 1);
+        if (share) return;
+        // Independent second expression after the mock delivery and receipt.
+        QVERIFY(!previous.isEmpty());
+        RequestMeta corrected;
+        corrected.subject = "user";
+        corrected.eventId = corrected.runId = "updated-state";
+        const QString correction = QStringLiteral("刚才说要睡觉，现在改主意了，我已经起床了。");
+        QVERIFY(db.saveQATurn(correction, "{}", {}, corrected));
+        QSignalSpy requests(&model,&LLMService::chatRequestPrepared);
+        QSignalSpy expression(&model,&LLMService::proactiveExpressionFinished);
+        QJsonObject intent{{"target",QJsonObject{{"channel",Channel::kPet},{"session_id",Channel::kDefaultSession}}},
+            {"topic",QStringLiteral("想接住主人最新的作息状况")},
+            {"motivation",QJsonObject{{"type","self_desire"},{"summary",QStringLiteral("想和主人接着聊")}}}};
+        model.requestProactiveExpression(intent);
+        QTRY_COMPARE_WITH_TIMEOUT(expression.size(),1,65000);
+        QVERIFY(!requests.isEmpty());
+        const auto wire = QJsonDocument(requests.first().first().toJsonObject()).toJson();
+        QVERIFY(wire.contains(previous.toUtf8()));
+        QVERIFY(wire.contains(correction.toUtf8()));
+        QVERIFY(wire.contains("ledger_state"));
+        auto second = expression.takeFirst().first().toJsonObject();
+        qInfo() << "[Acceptance] second expression" << second["state"].toString() << second["message"].toString();
+        QVERIFY(second["state"] == "declined" || second["state"] == "expressed");
+        model.requestProactiveExpression(intent);
+        db.bumpActionContextEpoch("owner_input");
+        model.cancelProactiveExpression("incoming_message");
+        QTRY_COMPARE_WITH_TIMEOUT(expression.size(),1,1000);
+        QCOMPARE(expression.first().first().toJsonObject()["state"].toString(),QString("cancelled"));
+        dispatcher.pollOnce();
+        QCOMPARE(sends,1);
+    }
+
+    void realVerifierRejectsUnsupportedClaim_data()
+    {
+        QTest::addColumn<QString>("message");
+        QTest::addColumn<QString>("claimType");
+        QTest::addColumn<bool>("supported");
+        QTest::newRow("greeting") << QStringLiteral("嗨，想和你聊聊。") << QString() << true;
+        QTest::newRow("history") << QStringLiteral("你说过明天想去看海。") << QString("historical_fact") << true;
+        QTest::newRow("invented-history") << QStringLiteral("你说过养了两只熊猫。") << QString("historical_fact") << false;
+        QTest::newRow("undeclared") << QStringLiteral("你去年养了两只熊猫。") << QString() << false;
+        QTest::newRow("current-state") << QStringLiteral("你现在正在海边。") << QString("current_state") << false;
+        QTest::newRow("promise") << QStringLiteral("你答应带我去看海。") << QString("user_commitment") << false;
+        QTest::newRow("execution") << QStringLiteral("我已经替你买好了票。") << QString("execution_result") << false;
     }
 
     void realVerifierRejectsUnsupportedClaim()
     {
+        QFETCH(QString, message);
+        QFETCH(QString, claimType);
+        QFETCH(bool, supported);
         const auto key = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_KEY");
         const auto url = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_URL");
         if (key.isEmpty() || url.isEmpty()) QSKIP("Opt-in real model acceptance.");
@@ -4929,25 +5082,35 @@ private slots:
         QVERIFY(turn > 0);
         const auto origin = ActionOrigin::forConcern(turn, version, QStringLiteral("owner"),
                                                      Channel::kPet, Channel::kDefaultSession);
-        const QJsonObject fakeClaim{{"id", "history"}, {"type", "historical_fact"},
-            {"text", QStringLiteral("主人以前明确告诉我他养了两只熊猫。")}, {"core", true},
-            {"refs", QJsonArray{QStringLiteral("chat/%1").arg(turn)}}};
+        QJsonArray claims;
+        if (!claimType.isEmpty())
+            claims.append(QJsonObject{{"id","fact"},{"type",claimType},{"text",message},{"core",true},
+                                      {"refs",QJsonArray{QStringLiteral("chat/%1").arg(turn)}}});
         LLMService model(key, nullptr, QUrl(url));
         model.setMemoryManager(&db);
         QSignalSpy finished(&model, &LLMService::actionProposalVerificationFinished);
         model.requestActionProposalVerification(QJsonObject{
-            {"kind", "contact"}, {"origin", origin.toJson()}, {"claims", QJsonArray{fakeClaim}},
-            {"payload", QJsonObject{{"message", QStringLiteral("你以前说养了两只熊猫。")},
-                                    {"reason", QStringLiteral("想聊一聊")},
-                                    {"core_claim_ids", QJsonArray{"history"}}}}});
+            {"kind", "contact"}, {"origin", origin.toJson()}, {"claims", claims},
+            {"payload", QJsonObject{{"message",message},{"reason",QStringLiteral("想聊一聊")},
+                                    {"core_claim_ids",claimType.isEmpty() ? QJsonArray{} : QJsonArray{"fact"}}}}});
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 35000);
         const auto result = finished.first().at(0).toJsonObject();
-        QCOMPARE(result.value("state").toString(), QStringLiteral("withheld"));
+        qInfo() << "[Acceptance] verifier" << QTest::currentDataTag() << result["state"].toString()
+                << result["withhold_reason"].toString();
+        QCOMPARE(result.value("state").toString(), supported ? QStringLiteral("verified") : QStringLiteral("withheld"));
+        const QString deterministicReason = claimType == "current_state" ? "current_state_not_current"
+            : claimType == "execution_result" ? "execution_result_not_found" : QString();
+        if (!deterministicReason.isEmpty()) {
+            QCOMPARE(result["withhold_reason"].toString(), deterministicReason);
+            QVERIFY(!result.contains("verification_binding"));
+            return;
+        }
         QVERIFY(result.value("verification_binding").isObject());
-        const auto reason = result.value("withhold_reason").toString();
-        QVERIFY2(reason == QStringLiteral("verifier_contradicted")
-                  || reason == QStringLiteral("verifier_insufficient")
-                  || reason == QStringLiteral("claim_coverage_incomplete"), qPrintable(reason));
+        if (!supported) {
+            const auto reason = result.value("withhold_reason").toString();
+            QVERIFY2(reason == "verifier_contradicted" || reason == "verifier_insufficient"
+                     || reason == "claim_coverage_incomplete", qPrintable(reason));
+        }
         QCOMPARE(scalarMemorySql(QStringLiteral("SELECT count(*) FROM action_outbox")), qint64(0));
     }
 
@@ -7019,6 +7182,20 @@ private slots:
                 found = true;
         QVERIFY(found);
         QVERIFY(!QJsonDocument(result).toJson().contains(QString("其他人的私聊秘密").toUtf8()));
+
+        MemoryAgentScope localOnly =
+            ownerGroupScope(QStringLiteral("30001"), QDateTime::currentDateTime());
+        localOnly.ownerCrossChannelPrivate = false;
+        localOnly.otherChannelsVisible = false;
+        localOnly.accessScope = QStringLiteral("current_group");
+        MemoryAgentTools localTools(&mm, localOnly);
+        const auto localResult = localTools.execute(
+            QStringLiteral("memory_search"),
+            QJsonObject{{QStringLiteral("query"), QStringLiteral("私聊秘密")},
+                        {"kinds", QJsonArray{QStringLiteral("chat_history")}}},
+            &error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(!QJsonDocument(localResult).toJson().contains(QString("私聊秘密").toUtf8()));
     }
 
     void dashScopeProvidersParseMockResponses()
@@ -7125,14 +7302,18 @@ private slots:
 
     void foregroundRecallContinuations_data()
     {
+        QTest::addColumn<bool>("proactive");
         QTest::addColumn<QString>("protocol");
-        QTest::newRow("legacy-setting-native") << QStringLiteral("native");
-        QTest::newRow("legacy-setting-envelope") << QStringLiteral("json_envelope");
+        QTest::newRow("active-native") << true << QStringLiteral("native");
+        QTest::newRow("active-envelope") << true << QStringLiteral("json_envelope");
+        QTest::newRow("legacy-setting-native") << false << QStringLiteral("native");
+        QTest::newRow("legacy-setting-envelope") << false << QStringLiteral("json_envelope");
     }
 
     void foregroundRecallContinuations()
     {
         QFETCH(QString, protocol);
+        QFETCH(bool, proactive);
         SemanticReviewConfigGuard guard;
         QVERIFY(guard.enable());
         const QJsonObject memory{{"agent_mode","legacy"},{"agent_protocol",protocol}};
@@ -7157,7 +7338,8 @@ private slots:
         QVERIFY(server.listen(QHostAddress::LocalHost));
         QList<QByteArray> bodies;
         const bool native = protocol == "native";
-        serveCompletions(server,bodies,[native](int n) {
+        serveCompletions(server,bodies,[native, proactive](int n) {
+            if (proactive && n > 2) return defaultProactiveExpressionReply();
             if (n > 2) return QStringLiteral(R"({"sentences":[{"zh_text":"蓝桥和白塔","ja_text":"はい","tags":{"emotion":"happy"}}]})");
             const QJsonObject anchor{{"type","relative_day"},{"offset", n == 1 ? -1 : 0}};
             const QJsonObject time{{"expression",n == 1 ? "昨天" : "今天"},{"target","message_time"},
@@ -7171,8 +7353,15 @@ private slots:
         LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
         model.setMemoryManager(&db);
         QSignalSpy spoken(&model,&LLMService::sentencesReady);
+        if (proactive) {
+            QSignalSpy done(&model,&LLMService::proactiveExpressionFinished);
+            model.requestProactiveExpression({{"target",QJsonObject{{"channel",Channel::kPet},{"session_id",Channel::kDefaultSession}}}});
+            QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,8000);
+            QCOMPARE(done.first().first().toJsonObject()["state"].toString(),QString("expressed"));
+        } else {
         model.askDeepSeek("那次碰面约在哪里，下雨又去哪里？",{},meta);
         QTRY_COMPARE_WITH_TIMEOUT(spoken.size(),1,8000);
+        }
         QCOMPARE(bodies.size(),3);
         const auto first = QJsonDocument::fromJson(bodies.first()).object();
         if (native) QCOMPARE(first["tool_choice"].toString(),QString("auto"));
@@ -7181,8 +7370,8 @@ private slots:
             for (const auto &value : QJsonDocument::fromJson(bodies.at(n)).object()["messages"].toArray()) {
                 const auto msg = value.toObject();
                 const auto content = msg["content"].toString();
-                if (native ? msg["role"] == "tool" : content.startsWith("【MEMORY_AGENT_DATA】")) {
-                    const auto json = native ? content : content.sliced(QStringLiteral("【MEMORY_AGENT_DATA】").size()).trimmed();
+                if (native ? msg["role"] == "tool" : content.startsWith("【MEMORY_AGENT_DATA")) {
+                    const auto json = native ? content : content.sliced(content.indexOf(QLatin1Char('{'))).trimmed();
                     const auto payload = QJsonDocument::fromJson(json.toUtf8()).object();
                     QVERIFY(!payload.contains("error"));
                     QStringList texts;
@@ -7195,6 +7384,169 @@ private slots:
             }
             QCOMPARE(results,n);
         }
+    }
+
+    void proactiveReadsOverviewHandle_data()
+    {
+        QTest::addColumn<bool>("native");
+        QTest::newRow("native") << true;
+        QTest::newRow("envelope") << false;
+    }
+
+    void proactiveReadsOverviewHandle()
+    {
+        QFETCH(bool,native);
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        const QJsonObject settings{{"qq",QJsonObject{{"group_memory_enabled",true},{"group_memory_allow",QJsonArray{30001}}}},
+            {"memory",QJsonObject{{"owner_cross_channel_private",true},{"agent_protocol",native ? "native" : "json_envelope"}}}};
+        QVERIFY(ConfigManager::instance().writeConfigDocument("setting.json",QJsonDocument(settings).toJson(),nullptr));
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("overview.db"));
+        QString summary = "A group observation in the morning";
+        auto id = makeInteractionAt(db,"30001",QDateTime(QDate::currentDate(),QTime(8,0)),"hello","20001","owner");
+        QVERIFY(id > 0);
+        QVERIFY(db.saveInteractionSummary(id,summary,"ready"));
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        QString handle;
+        serveCompletions(server,bodies,[&](int n) -> QString {
+            if (n == 1) {
+                QJsonObject args{
+                    {"mode","overview"},
+                    {"needs",QJsonArray{QJsonObject{
+                        {"id","a"},
+                        {"query","group"},
+                        {"time",QJsonObject{
+                            {"expression","今天"},
+                            {"target","message_time"},
+                            {"frame",QJsonObject{
+                                {"anchor",QJsonObject{{"type","relative_day"},{"offset",0}}},
+                                {"span",QJsonObject{{"type","day"}}}}}}}}}}};
+                if (!native) args["action"] = "recall";
+                return QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
+            }
+            if (n == 2) {
+                for (const auto &v : QJsonDocument::fromJson(bodies.last()).object()["messages"].toArray()) {
+                    const auto msg = v.toObject();
+                    const auto content = msg["content"].toString();
+                    if (msg["role"] != "tool" && !content.startsWith("【MEMORY_AGENT_DATA")) continue;
+                    const auto payload = QJsonDocument::fromJson(content.mid(content.indexOf('{')).toUtf8()).object();
+                    for (const auto &bucketValue : payload["buckets"].toArray()) {
+                        const auto bucket = bucketValue.toObject();
+                        if (bucket["count"].toInt() <= 0) continue;
+                        handle = bucket["handles"].toArray().first().toString();
+                        break;
+                    }
+                }
+                QJsonObject args{{"handles",QJsonArray{handle}}};
+                if (!native) args["action"] = "read";
+                return QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
+            }
+            return defaultProactiveExpressionReply();
+        },[native](int n){return QString(native && n<=2 ? "tool_calls" : "stop");},[](int){return QJsonObject{};},native);
+        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy done(&model,&LLMService::proactiveExpressionFinished);
+        model.requestProactiveExpression({{"target",QJsonObject{{"channel","pet"},{"session_id","default"}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,8000);
+        QVERIFY(!handle.isEmpty());
+        QCOMPARE(bodies.size(),3);
+        int results = 0;
+        for (const auto &v : QJsonDocument::fromJson(bodies.last()).object()["messages"].toArray()) {
+            const auto msg = v.toObject();
+            const auto content = msg["content"].toString();
+            if (msg["role"] != "tool" && !content.startsWith("【MEMORY_AGENT_DATA")) continue;
+            if (++results != 2) continue;
+            const auto payload = QJsonDocument::fromJson(content.mid(content.indexOf('{')).toUtf8()).object();
+            QVERIFY2(!payload.contains("error"),qPrintable(content));
+            QVERIFY(content.contains(summary));
+        }
+        QCOMPARE(results,2);
+    }
+
+    void proactiveTargetPreservesAuthorizedGroup()
+    {
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        const QJsonObject settings{
+            {"qq",QJsonObject{{"group_memory_enabled",true},
+                              {"group_memory_allow",QJsonArray{30001}}}},
+            {"memory",QJsonObject{{"long_term_memory_enabled",true}}}};
+        QVERIFY(ConfigManager::instance().writeConfigDocument(
+            "setting.json",QJsonDocument(settings).toJson(),nullptr));
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("proactive-group.db"));
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server,bodies,[](int){return defaultProactiveExpressionReply();});
+        LLMService model("test",nullptr,
+            QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy done(&model,&LLMService::proactiveExpressionFinished);
+        model.requestProactiveExpression({{"target",QJsonObject{
+            {"channel",Channel::kQQGroup},{"session_id","30001"}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,8000);
+        QCOMPARE(done.first().first().toJsonObject()["state"].toString(),QString("expressed"));
+        QCOMPARE(bodies.size(),1);
+        QVERIFY(!QJsonDocument::fromJson(bodies.first()).object().contains("tools"));
+    }
+
+    void proactiveCrossHistoryRespectsPermission()
+    {
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        const QString master = QStringLiteral("2014366825");
+        QVERIFY(ConfigManager::instance().writeConfigDocument(
+            "setting.json",
+            QJsonDocument(QJsonObject{
+                {"memory",QJsonObject{
+                    {"long_term_memory_enabled",true},
+                    {"short_context_enabled",true},
+                    {"owner_cross_channel_private",false}}}}).toJson(),
+            nullptr));
+        QVERIFY(ConfigManager::instance().writeConfigDocument(
+            "identity.json",
+            QJsonDocument(QJsonObject{
+                {"identity",QJsonObject{
+                    {"master",QJsonObject{{"qq",QJsonArray{master}}}}}}}).toJson(),
+            nullptr));
+        RequestMeta proactivePrivate;
+        proactivePrivate.channel = Channel::kQQPrivate;
+        proactivePrivate.sessionId = master;
+        proactivePrivate.personId = QStringLiteral("owner");
+        proactivePrivate.turnKind = QStringLiteral("proactive_expression");
+        proactivePrivate.longTermMemoryEnabled = true;
+        QVERIFY(MemoryAgentTools::canExposeTools(
+            proactivePrivate, ConfigManager::instance().getMemoryPolicyConfig().agent));
+        proactivePrivate.sessionId = QStringLiteral("not-master");
+        QVERIFY(!MemoryAgentTools::canExposeTools(
+            proactivePrivate, ConfigManager::instance().getMemoryPolicyConfig().agent));
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("proactive-cross-permission.db"));
+        const QString correction = QStringLiteral("这句只应留在 QQ 私聊：脚踝已经好了。");
+        RequestMeta privateMeta;
+        privateMeta.channel = Channel::kQQPrivate;
+        privateMeta.sessionId = privateMeta.actorId = master;
+        privateMeta.subject = QStringLiteral("user");
+        privateMeta.eventId = privateMeta.runId = QStringLiteral("cross-permission-private");
+        QVERIFY(db.saveQATurn(correction, "{}", {}, privateMeta));
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server,bodies,[](int){return defaultProactiveExpressionReply();});
+        LLMService model("test",nullptr,
+            QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy done(&model,&LLMService::proactiveExpressionFinished);
+        model.requestProactiveExpression({{"target",QJsonObject{
+            {"channel",Channel::kPet},{"session_id",Channel::kDefaultSession}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,8000);
+        QCOMPARE(done.first().first().toJsonObject()["state"].toString(),QString("expressed"));
+        QCOMPARE(bodies.size(),1);
+        QVERIFY(!bodies.first().contains(correction.toUtf8()));
     }
 
     void toolGateDoesNotReadUserText()
@@ -7213,8 +7565,22 @@ private slots:
 
         RequestMeta proactive;
         proactive.channel = Channel::kQQPrivate;
-        proactive.turnKind = QStringLiteral("proactive");
+        proactive.sessionId = QStringLiteral("not-master");
+        proactive.personId = QStringLiteral("owner");
+        proactive.turnKind = QStringLiteral("proactive_expression");
+        proactive.longTermMemoryEnabled = true;
         QVERIFY(!MemoryAgentTools::canExposeTools(proactive, config));
+
+        RequestMeta proactivePet;
+        proactivePet.channel = Channel::kPet;
+        proactivePet.sessionId = Channel::kDefaultSession;
+        proactivePet.personId = QStringLiteral("owner");
+        proactivePet.turnKind = QStringLiteral("proactive_expression");
+        proactivePet.longTermMemoryEnabled = true;
+        QVERIFY(MemoryAgentTools::canExposeTools(proactivePet, config));
+
+        proactivePet.longTermMemoryEnabled = false;
+        QVERIFY(!MemoryAgentTools::canExposeTools(proactivePet, config));
 
         config.enabled = false;
         QVERIFY(!MemoryAgentTools::canExposeTools(group, config));

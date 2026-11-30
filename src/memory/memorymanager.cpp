@@ -1900,7 +1900,7 @@ QString MemoryManager::conversationPhase(const RequestMeta &audience) const
 
 QJsonArray MemoryManager::currentUnderstanding(const RequestMeta &audience, const QString &input,
                                     QStringList *keys, const QStringList &only,
-                                    bool includeAudiencePrivate) const
+                                    bool includeAudiencePrivate, bool localOnly) const
 {
     QJsonArray result;
     if (keys) keys->clear();
@@ -1943,7 +1943,7 @@ QJsonArray MemoryManager::currentUnderstanding(const RequestMeta &audience, cons
                r.channel,r.session_id,r.original,sr.channel,sr.session_id,sr.original,
                r.semantics,r.initial_quote,r.initial_reported,r.initial_event_time,r.initial_channel,r.initial_session
         FROM ranked r LEFT JOIN self_ranked sr ON sr.matter=r.matter AND sr.spos=1
-        WHERE r.pos=1
+        WHERE r.pos=1 AND (r.local OR ?)
           AND (? OR r.matter IN (SELECT value FROM json_each(?)))
         ORDER BY (instr(?,r.topic)>0) DESC,datetime(r.timestamp) DESC,r.id DESC,r.matter LIMIT 32
     )")) {
@@ -1956,6 +1956,7 @@ QJsonArray MemoryManager::currentUnderstanding(const RequestMeta &audience, cons
     query.addBindValue(audience.channel);
     query.addBindValue(audience.sessionId);
     query.addBindValue(audience.subject);
+    query.addBindValue(!localOnly);
     query.addBindValue(only.isEmpty());
     query.addBindValue(QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(only)).toJson(QJsonDocument::Compact)));
     query.addBindValue(input);
@@ -2008,13 +2009,16 @@ QJsonArray MemoryManager::currentUnderstanding(const RequestMeta &audience, cons
                     const auto scan = SensitiveContentFilter::sanitize(query.value(column).toString(),{},rules);
                     if (scan.blocked || scan.redacted) originAllowed = false;
                 }
+                if (localOnly && (query.value(29).toString() != audience.channel
+                    || query.value(30).toString() != audience.sessionId)) originAllowed = false;
                 if (originAllowed)
                     record["origin"] = QJsonObject{{"quote",query.value(26).toString()},
                         {"reported_at",query.value(27).toString()},{"event_time_expression",query.value(28).toString()}};
 
                 const auto selfQuote = query.value(13).toString();
                 const auto selfVersion = query.value(14).toLongLong();
-                if (selfVersion > 0 && !selfQuote.isEmpty()) {
+                if (selfVersion > 0 && !selfQuote.isEmpty() && (!localOnly
+                    || (query.value(22).toString() == audience.channel && query.value(23).toString() == audience.sessionId))) {
                     record["self_report"] = QJsonObject{
                         {"quote", selfQuote},
                         {"version", selfVersion},

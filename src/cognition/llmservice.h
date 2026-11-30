@@ -171,7 +171,7 @@ private:
                          bool jsonResponse = true);
     bool refreshConsultation();
     QPointer<QNetworkReply> m_consultationReply;
-    void registerToolEvidence(const QJsonObject &payload, const QJsonObject &arguments);
+    void auditToolTime(const QJsonObject &payload, const QJsonObject &arguments);
     bool consultMatters(const QJsonObject &decision);
     QJsonObject readConsultedMatters() const;
     void generateWithMatters(const QJsonObject &records);
@@ -234,7 +234,17 @@ private:
     void discardPrivateReviewVerifiers();
     QHash<QString, InFlightVerifier> m_verifierRequests;     // request_id -> 在途请求
     QHash<QString, QString> m_latestVerifierRequestByAction;  // action_key -> 最新 request_id
-    struct ProactiveExpressionRun
+    struct ConversationLookups {
+        QJsonObject evidence;
+        QSet<QByteArray> lookups;
+        QSet<QByteArray> retrievedItems;
+        int lookupsWithoutNewItems = 0;
+        bool take(const QString &purpose, const QJsonObject &arguments);
+        void record(const QJsonObject &payload);
+    };
+    QJsonObject executeMemoryEnvelope(ConversationLookups &state, MemoryRecallTool &tool, const QJsonObject &content, QJsonObject *arguments);
+    void appendMemoryToolResults(ConversationLookups &state, QJsonArray &messages, QScopedPointer<MemoryRecallTool> &tool, const MemoryAgentScope &scope, int round, const QJsonObject &message, const QJsonArray &toolCalls);
+    struct ProactiveExpressionRun : ConversationLookups
     {
         QString requestId;
         quint64 generation = 0;
@@ -243,7 +253,6 @@ private:
         MemoryAgentScope scope;
         QJsonArray messages;
         QScopedPointer<MemoryRecallTool> recallTool;
-        QSet<QByteArray> lookups;
         int round = 0;
         bool toolActive = false;
         bool nativeProtocol = true;
@@ -292,7 +301,7 @@ private:
 
     MemoryManager *m_memoryManager = nullptr;
     std::unique_ptr<MemoryRetrievalService> m_retrievalService;
-    struct ForegroundRun {
+    struct ForegroundRun : ConversationLookups {
         RequestMeta meta;
         QString input;
         MemorySituation situation;
@@ -304,7 +313,6 @@ private:
         qint64 retrievalLatencyMs = 0;
         bool retrievalTruncated = false;
         QStringList retrievalTerms;
-        QJsonObject evidence;
         QJsonObject beforeConsultation;
         QStringList catalogKeys;
         QStringList consultedKeys;
@@ -313,9 +321,6 @@ private:
         bool refreshed = false;
         QList<HistoryTurn> history;
         QJsonObject expressionBases;
-        QSet<QByteArray> lookups;
-        QSet<QByteArray> retrievedItems;
-        int lookupsWithoutNewItems = 0;
         QSet<QString> expandedMatters;
         bool lookupFinalRequested = false;
         bool expressionRefreshed = false;

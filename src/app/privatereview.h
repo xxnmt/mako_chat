@@ -48,6 +48,7 @@ public:
     // R12-1a：带 OpenWake 配置的调度。仅当 openWake.enabled 且 dailyLimit>0 时才会领取
     // 内部唤醒；allowContact 本片不产生任何联系。
     WakeResult wake(int dailyLimit, int cooldownSeconds, const OpenWakeConfig &openWake);
+    bool hasPendingCognition() const { return active.has_value() || !pendingShareExpressions.isEmpty(); }
     void yieldAttention(const QString &reason);
     void receive(qlonglong id, int version, const QJsonObject &proposal, const QString &error);
     // R12-2b：内部活动分享提案的语义核验结果回传（由 CognitiveCoordinator 接线）。
@@ -58,7 +59,7 @@ public:
     // R12-2c-3：启动/定时恢复已完成活动的未处理分享意愿（崩溃窗口：finish 保存 share_intent 后
     // 未发信号、verifier 执行中进程退出）。只处理 saved + 成果 ref/版本/哈希仍匹配 + 未撤回 +
     // 无同成果版本提案的意图；同一 artifact_version 幂等，不重复自动分享。返回发起核验条数。
-    int recoverPendingShareIntents(bool force = false, int limit = 2);
+    int recoverPendingShareIntents(bool force = false);
 
 signals:
     void contactProposed(qlonglong turn, int version);

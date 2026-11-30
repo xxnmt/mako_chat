@@ -35,6 +35,79 @@
 #include "debuglog.h"
 
 namespace {
+MemoryAgentScope conversationMemoryScope(const RequestMeta &meta, const MemoryAccessContext &access,
+                                         const QStringList &viewerIds, const MemoryPolicyConfig &memoryPolicy,
+                                         const QDateTime &referenceTime, const QString &requestId)
+{
+    MemoryAgentScope scope;
+    const auto &agentConfig = memoryPolicy.agent;
+    const bool nonOwnerPrivate = meta.channel == Channel::kQQPrivate && !access.viewerIsOwner;
+    scope.requestId = requestId;
+    scope.referenceTime = referenceTime;
+    scope.channel = meta.channel;
+    scope.sessionId = meta.sessionId;
+    scope.viewerPersonId = access.viewerPersonId;
+    scope.viewerIsOwner = meta.subject == QStringLiteral("user");
+    scope.allowedGroupIds = access.allowedGroupIds;
+    scope.membershipVerified = access.membershipVerified;
+    scope.membershipFailed = !access.membershipVerified
+                             && (meta.channel == Channel::kQQGroup || nonOwnerPrivate);
+    scope.maxResults = agentConfig.maxResults;
+    scope.timeoutMs = agentConfig.timeoutMs;
+    scope.maxRounds = agentConfig.maxRounds;
+    scope.ownerCrossChannelPrivate = agentConfig.ownerCrossChannelPrivate;
+    scope.requireTimeFrame = true;
+    if (meta.channel == Channel::kQQGroup) {
+        scope.otherChannelsVisible = scope.viewerIsOwner && scope.ownerCrossChannelPrivate;
+        scope.accessScope = scope.otherChannelsVisible ? QStringLiteral("current_group_and_owner_private")
+                                                     : QStringLiteral("current_group");
+    } else if (meta.subject == QStringLiteral("user")) {
+        scope.accessScope = scope.ownerCrossChannelPrivate
+                                ? QStringLiteral("owner_private_cross_channel")
+                                : QStringLiteral("owner_private");
+        scope.otherChannelsVisible = scope.ownerCrossChannelPrivate;
+    } else {
+        scope.accessScope = QStringLiteral("non_owner_private");
+        scope.otherChannelsVisible = false;
+    }
+    scope.timezone =
+        QString::fromUtf8(QDateTime::currentDateTime().timeZone().id());
+    scope.access = access;
+
+    RecentContextQuery recentTemplate;
+    recentTemplate.viewerId = meta.subject;
+    recentTemplate.viewerIds = viewerIds;
+    recentTemplate.viewerPersonId = access.viewerPersonId;
+    recentTemplate.onlyViewer = nonOwnerPrivate;
+    recentTemplate.locationChannel = meta.channel;
+    recentTemplate.locationSessionId = meta.sessionId;
+    recentTemplate.allowedGroupIds = access.allowedGroupIds;
+    recentTemplate.since = referenceTime.addSecs(
+        -memoryPolicy.recentContext.maxAgeMinutes * 60);
+    recentTemplate.perGroupCandidateLimit =
+        memoryPolicy.recentContext.candidateLimitPerGroup;
+    recentTemplate.maxGroups = memoryPolicy.recentContext.maxOwnerGroups;
+    recentTemplate.itemLimit = memoryPolicy.recentContext.targetedItemLimit;
+    recentTemplate.itemLimitOverview =
+        memoryPolicy.recentContext.overviewItemLimit;
+    recentTemplate.charBudget =
+        memoryPolicy.recentContext.targetedCharBudget;
+    recentTemplate.overviewCharBudget =
+        memoryPolicy.recentContext.overviewCharBudget;
+    recentTemplate.hotWindowItems =
+        memoryPolicy.recentContext.hotWindowItems;
+    recentTemplate.warmLineMaxChars =
+        memoryPolicy.recentContext.warmLineMaxChars;
+    scope.recentQueryTemplate = recentTemplate;
+    return scope;
+}
+
+void exposeNativeMemoryTools(QJsonObject &body)
+{
+    body["tools"] = QJsonArray{MemoryRecallTool::definition(), MemoryRecallTool::readDefinition()};
+    body["tool_choice"] = QStringLiteral("auto");
+}
+
 
 // R12-0：回顾共享契约（kind=reflection 与 kind=concern 共用同一段，后续 OpenWake 复用）。
 // 只写通用边界，不写词面模板、不靠关键词判分：
@@ -213,13 +286,6 @@ QJsonArray normalizedProactiveClaims(const QJsonObject &decision,
             const QJsonArray refs =
                 normalizeRefs(claim.value(QStringLiteral("refs")).toArray());
             claim.insert(QStringLiteral("refs"), refs);
-            for (const auto &ref : refs)
-                if (ref.toString().startsWith(QStringLiteral("activity/"))
-                    || ref.toString().startsWith(QStringLiteral("thought/"))) {
-                    claim.insert(QStringLiteral("type"),
-                                 QStringLiteral("artifact_result"));
-                    break;
-                }
             if (!value.isObject() || !validClaim(claim)) {
                 if (error) *error = QStringLiteral("invalid_action_claims");
                 return {};
@@ -291,12 +357,6 @@ QJsonArray normalizedProactiveClaims(const QJsonObject &decision,
             }
         }
         if (!actionableRefs) continue;
-        for (const auto &ref : refs)
-            if (ref.toString().startsWith(QStringLiteral("activity/"))
-                || ref.toString().startsWith(QStringLiteral("thought/"))) {
-                type = QStringLiteral("artifact_result");
-                break;
-            }
         const QString text = sentences.at(sentenceIndex).toObject()
                                  .value(QStringLiteral("zh_text")).toString().trimmed();
         const QString normalizedRefs =
@@ -621,9 +681,14 @@ void LLMService::finishRetrieval(const RetrievalResult &retrieval)
 
 bool LLMService::takeLookup(const QString &purpose, const QJsonObject &arguments)
 {
+    return m_run.take(purpose, arguments);
+}
+
+bool LLMService::ConversationLookups::take(const QString &purpose, const QJsonObject &arguments)
+{
     const QByteArray key = purpose.toUtf8() + QJsonDocument(arguments).toJson(QJsonDocument::Compact);
-    if (m_run.lookups.size() >= 3 || m_run.lookupsWithoutNewItems >= 2 || m_run.lookups.contains(key)) return false;
-    m_run.lookups.insert(key);
+    if (lookups.size() >= 3 || lookupsWithoutNewItems >= 2 || lookups.contains(key)) return false;
+    lookups.insert(key);
     return true;
 }
 
@@ -927,7 +992,6 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
     }
 
     MemoryAccessContext access;
-    bool membershipVerified = false;
     if (m_memoryManager && !viewerPersonId.isEmpty()) {
         access.viewerPersonId = viewerPersonId;
         access.channel = m_run.meta.channel;
@@ -939,7 +1003,6 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
             ? m_memoryManager->hasValidGroupMembershipSnapshot(
                   m_run.meta.sessionId, groupConfig.membershipMaxAgeMinutes)
             : commonGroupsVerified;
-        membershipVerified = access.membershipVerified;
         if (!toolMode) {
             const QList<MemoryClaim> activeClaims =
                 m_memoryManager->getActiveClaims(50);
@@ -1422,67 +1485,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
     m_toolRound = 0;
     m_toolFallbackUsed = false;
 
-    auto buildScope = [&](const QString &requestId) {
-        MemoryAgentScope scope;
-        scope.requestId = requestId;
-        scope.referenceTime = m_run.situation.currentTime;
-        scope.channel = m_run.meta.channel;
-        scope.sessionId = m_run.meta.sessionId;
-        scope.viewerPersonId = viewerPersonId;
-        scope.viewerIsOwner = m_run.meta.subject == QStringLiteral("user");
-        scope.allowedGroupIds = allowedGroups;
-        scope.membershipVerified = membershipVerified;
-        scope.membershipFailed = !membershipVerified
-                                 && (isGroup || nonOwnerPrivate);
-        scope.maxResults = agentConfig.maxResults;
-        scope.timeoutMs = agentConfig.timeoutMs;
-        scope.maxRounds = agentConfig.maxRounds;
-        scope.ownerCrossChannelPrivate = agentConfig.ownerCrossChannelPrivate;
-        scope.requireTimeFrame = toolMode;
-        if (m_run.meta.channel == Channel::kQQGroup) {
-            scope.otherChannelsVisible = scope.viewerIsOwner && scope.ownerCrossChannelPrivate;
-            scope.accessScope = scope.otherChannelsVisible ? QStringLiteral("current_group_and_owner_private")
-                                                         : QStringLiteral("current_group");
-        } else if (m_run.meta.subject == QStringLiteral("user")) {
-            scope.accessScope = scope.ownerCrossChannelPrivate
-                                    ? QStringLiteral("owner_private_cross_channel")
-                                    : QStringLiteral("owner_private");
-            scope.otherChannelsVisible = scope.ownerCrossChannelPrivate;
-        } else {
-            scope.accessScope = QStringLiteral("non_owner_private");
-            scope.otherChannelsVisible = false;
-        }
-        scope.timezone =
-            QString::fromUtf8(QDateTime::currentDateTime().timeZone().id());
-        scope.access = access;
 
-        RecentContextQuery recentTemplate;
-        recentTemplate.viewerId = m_run.meta.subject;
-        recentTemplate.viewerIds = viewerIds;
-        recentTemplate.viewerPersonId = viewerPersonId;
-        recentTemplate.onlyViewer = nonOwnerPrivate;
-        recentTemplate.locationChannel = m_run.meta.channel;
-        recentTemplate.locationSessionId = m_run.meta.sessionId;
-        recentTemplate.allowedGroupIds = allowedGroups;
-        recentTemplate.since = m_run.situation.currentTime.addSecs(
-            -memoryPolicy.recentContext.maxAgeMinutes * 60);
-        recentTemplate.perGroupCandidateLimit =
-            memoryPolicy.recentContext.candidateLimitPerGroup;
-        recentTemplate.maxGroups = memoryPolicy.recentContext.maxOwnerGroups;
-        recentTemplate.itemLimit = memoryPolicy.recentContext.targetedItemLimit;
-        recentTemplate.itemLimitOverview =
-            memoryPolicy.recentContext.overviewItemLimit;
-        recentTemplate.charBudget =
-            memoryPolicy.recentContext.targetedCharBudget;
-        recentTemplate.overviewCharBudget =
-            memoryPolicy.recentContext.overviewCharBudget;
-        recentTemplate.hotWindowItems =
-            memoryPolicy.recentContext.hotWindowItems;
-        recentTemplate.warmLineMaxChars =
-            memoryPolicy.recentContext.warmLineMaxChars;
-        scope.recentQueryTemplate = recentTemplate;
-        return scope;
-    };
 
     const QString requestId = QString("%1/%2").arg(meta.runId).arg(m_agentGeneration);
 
@@ -1777,7 +1780,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
 
     if (toolMode && m_memoryManager) {
         m_lastRequestMessages = messagesArray;
-        const MemoryAgentScope scope = buildScope(requestId);
+        const MemoryAgentScope scope = conversationMemoryScope(meta, access, viewerIds, memoryPolicy, m_run.situation.currentTime, requestId);
         qDebug() << "[LLM]MemoryTool 启用: request=" << scope.requestId
                  << "channel=" << scope.channel
                  << "protocol=" << agentConfig.protocol
@@ -1815,11 +1818,7 @@ void LLMService::sendChatRequest(const QJsonArray &messages,
         requestMessages.append(QJsonObject{{"role","system"},{"content",contract}});
     }
     rootObj["messages"] = requestMessages;
-    if (withMemoryTool) {
-        rootObj["tools"] = QJsonArray{MemoryRecallTool::definition(),
-                                      MemoryRecallTool::readDefinition()};
-        rootObj["tool_choice"] = "auto";
-    }
+    if (withMemoryTool) exposeNativeMemoryTools(rootObj);
     if (jsonResponse) {
         rootObj["response_format"] = QJsonObject{{"type", "json_object"}};
     }
@@ -1851,7 +1850,14 @@ QString LLMService::requestProactiveExpression(const QJsonObject &intent)
 QString LLMService::startProactiveExpression(QJsonObject intent, bool privateReview,
                                              ProactiveExpressionCallback done)
 {
-    cancelProactiveExpression(QStringLiteral("superseded"));
+    if (m_proactiveExpression) {
+        QJsonObject busy = intent;
+        busy["state"] = QStringLiteral("failed");
+        busy["error"] = QStringLiteral("cognition_busy");
+        if (done) done(busy);
+        else emit proactiveExpressionFinished(busy);
+        return intent.value("request_id").toString();
+    }
     if (!m_memoryManager || m_apiKey.isEmpty()) {
         QJsonObject result{
             {QStringLiteral("request_id"),
@@ -1877,8 +1883,15 @@ QString LLMService::startProactiveExpression(QJsonObject intent, bool privateRev
     const QJsonObject target = intent.value(QStringLiteral("target")).toObject();
     const QString channel = target.value(QStringLiteral("channel")).toString();
     const QString session = target.value(QStringLiteral("session_id")).toString();
+    auto &config = ConfigManager::instance();
+    const auto groups = config.getQQGroupMemoryConfig();
+    const bool authorizedTarget =
+        (channel == Channel::kPet && session == Channel::kDefaultSession)
+        || (channel == Channel::kQQPrivate && config.isMasterQQ(session))
+        || (channel == Channel::kQQGroup && groups.enabled
+            && groups.groupAllow.contains(session.toLongLong()));
     if (!target.value(QStringLiteral("found")).toBool(true) || channel.isEmpty()
-        || session.isEmpty()) {
+        || !authorizedTarget || config.isBlindZone(channel, session)) {
         QJsonObject result{
             {QStringLiteral("request_id"), requestId},
             {QStringLiteral("state"), QStringLiteral("failed")},
@@ -1902,7 +1915,7 @@ QString LLMService::startProactiveExpression(QJsonObject intent, bool privateRev
     meta.eventId = intent.value(QStringLiteral("origin")).toObject()
                        .value(QStringLiteral("ref")).toString();
     meta.persistTurn = false;
-    meta.longTermMemoryEnabled = true;
+    meta.longTermMemoryEnabled = ConfigManager::instance().getMemoryPolicyConfig().longTermMemoryEnabled;
 
     auto run = std::make_unique<ProactiveExpressionRun>();
     run->requestId = requestId;
@@ -1915,50 +1928,17 @@ QString LLMService::startProactiveExpression(QJsonObject intent, bool privateRev
         ConfigManager::instance().getMemoryPolicyConfig().agent.protocol
             == QStringLiteral("native");
     const auto agent = ConfigManager::instance().getMemoryPolicyConfig().agent;
-    run->scope.requestId = requestId;
-    run->scope.referenceTime = QDateTime::currentDateTime();
-    run->scope.channel = channel;
-    run->scope.sessionId = session;
-    run->scope.viewerPersonId = QStringLiteral("owner");
-    run->scope.viewerIsOwner = true;
-    run->scope.membershipVerified = true;
-    run->scope.maxResults = agent.maxResults;
-    run->scope.timeoutMs = agent.timeoutMs;
-    run->scope.maxRounds = agent.maxRounds;
-    run->scope.ownerCrossChannelPrivate = agent.ownerCrossChannelPrivate;
-    run->scope.otherChannelsVisible = agent.ownerCrossChannelPrivate;
-    run->scope.accessScope = agent.ownerCrossChannelPrivate
-        ? QStringLiteral("owner_private_cross_channel") : QStringLiteral("owner_private");
-    run->scope.requireTimeFrame = true;
-    run->scope.timezone = QString::fromUtf8(QTimeZone::systemTimeZoneId());
-    run->scope.access.viewerPersonId = QStringLiteral("owner");
-    run->scope.access.channel = channel;
-    run->scope.access.sessionId = session;
-    run->scope.access.viewerIsOwner = true;
-    run->scope.access.membershipVerified = false;
-    const auto memoryPolicy = ConfigManager::instance().getMemoryPolicyConfig();
-    run->scope.recentQueryTemplate.viewerId = QStringLiteral("user");
-    run->scope.recentQueryTemplate.viewerPersonId = QStringLiteral("owner");
-    run->scope.recentQueryTemplate.locationChannel = channel;
-    run->scope.recentQueryTemplate.locationSessionId = session;
-    run->scope.recentQueryTemplate.since =
-        run->scope.referenceTime.addSecs(-memoryPolicy.recentContext.maxAgeMinutes * 60);
-    run->scope.recentQueryTemplate.perGroupCandidateLimit =
-        memoryPolicy.recentContext.candidateLimitPerGroup;
-    run->scope.recentQueryTemplate.maxGroups =
-        memoryPolicy.recentContext.maxOwnerGroups;
-    run->scope.recentQueryTemplate.itemLimit =
-        memoryPolicy.recentContext.targetedItemLimit;
-    run->scope.recentQueryTemplate.itemLimitOverview =
-        memoryPolicy.recentContext.overviewItemLimit;
-    run->scope.recentQueryTemplate.charBudget =
-        memoryPolicy.recentContext.targetedCharBudget;
-    run->scope.recentQueryTemplate.overviewCharBudget =
-        memoryPolicy.recentContext.overviewCharBudget;
-    run->scope.recentQueryTemplate.hotWindowItems =
-        memoryPolicy.recentContext.hotWindowItems;
-    run->scope.recentQueryTemplate.warmLineMaxChars =
-        memoryPolicy.recentContext.warmLineMaxChars;
+    const auto memoryPolicy = config.getMemoryPolicyConfig();
+    MemoryAccessContext access;
+    access.viewerPersonId = meta.personId;
+    access.viewerIsOwner = true;
+    access.channel = channel;
+    access.sessionId = session;
+    if (agent.ownerCrossChannelPrivate)
+        access.allowedGroupIds = RecentContextPlanner::allowedGroupIdsForRequest(
+            false, true, session, groups.enabled, groups.groupAllow);
+    run->scope = conversationMemoryScope(meta, access, config.getMasterQQAccounts(),
+                                         memoryPolicy, QDateTime::currentDateTime(), requestId);
     run->toolActive = memoryPolicy.longTermMemoryEnabled
         && MemoryAgentTools::canExposeTools(meta, agent);
     run->messages = proactiveExpressionMessages(requestId, intent, meta);
@@ -2023,7 +2003,12 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
 {
     QJsonArray messages;
     PromptAssembler::MemoryContext context;
-    if (m_memoryManager) {
+    auto &config = ConfigManager::instance();
+    const bool ownerSurface = m_memoryManager && ((meta.channel == Channel::kPet && meta.sessionId == Channel::kDefaultSession)
+        || (meta.channel == Channel::kQQPrivate && config.isMasterQQ(meta.sessionId)));
+    const bool privateMemory = ownerSurface && meta.longTermMemoryEnabled
+        && !config.isBlindZone(meta.channel, meta.sessionId);
+    if (privateMemory && config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
         context.userProfiles = m_memoryManager->getCharacterProfiles(QStringLiteral("user"));
         context.makoProfiles = m_memoryManager->getCharacterProfiles(QStringLiteral("mako"));
         context.relationships = m_memoryManager->getRelationshipStates(QStringLiteral("user"));
@@ -2037,14 +2022,75 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
     if (!situation.isEmpty())
         messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
                                     {QStringLiteral("content"), situation}});
-    if (m_memoryManager) {
-        QJsonObject snapshot = cognitiveSnapshotMessage(
-            m_memoryManager, meta, meta.eventId,
-            QStringLiteral("proactive_expression"));
-        if (!snapshot.isEmpty()) messages.append(snapshot);
-        const QList<HistoryTurn> history = m_memoryManager->getHistoryTurn(
-            qMax(6, ConfigManager::instance().getShortMemoryLength()),
-            meta.channel, meta.sessionId, 0);
+    if (privateMemory) {
+        if (config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
+            QJsonObject snapshot = cognitiveSnapshotMessage(
+                m_memoryManager, meta, meta.eventId,
+                QStringLiteral("proactive_expression"));
+            if (!snapshot.isEmpty()) messages.append(snapshot);
+        }
+        if (!config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
+            const auto activities = m_memoryManager->recentActivityResultsForModel(
+                2, meta.channel, meta.sessionId, meta.subject, true);
+            if (!activities.isEmpty())
+                messages.append(QJsonObject{{"role","system"},{"content",QStringLiteral("【已保存成果】\n")
+                    + QString::fromUtf8(QJsonDocument(activities).toJson(QJsonDocument::Compact))}});
+        }
+        const auto topic = intent.value("topic").toString();
+        const auto matters = m_memoryManager->currentUnderstanding(meta, topic, nullptr, {}, true,
+            !config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate);
+        if (!matters.isEmpty())
+            messages.append(QJsonObject{{"role","system"},{"content",QStringLiteral("【CURRENT_UNDERSTANDING】\n")
+                + QString::fromUtf8(QJsonDocument(matters).toJson(QJsonDocument::Compact))}});
+        const auto concerns = m_memoryManager->matchedConcerns(meta, {}, topic, 0, 2);
+        if (!concerns.isEmpty())
+            messages.append(QJsonObject{{"role","system"},{"content",QStringLiteral("【未解决关注】\n")
+                + QString::fromUtf8(QJsonDocument(concerns).toJson(QJsonDocument::Compact))}});
+        QJsonArray receipts;
+        for (const auto &v : m_memoryManager->recentActionReceipts()) {
+            auto receipt = v.toObject();
+            const QString channel = receipt["channel"].toString();
+            const QString session = receipt["session"].toString();
+            if (config.isBlindZone(channel, session)) continue;
+            if ((channel != meta.channel || session != meta.sessionId)
+                && !(config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate
+                     && ((channel == Channel::kPet && session == Channel::kDefaultSession)
+                         || (channel == Channel::kQQPrivate && config.isMasterQQ(session))))) continue;
+            if (receipt["ledger_state"].toString().isEmpty()) continue;
+            receipt.remove("last_error");
+            receipts.append(receipt);
+        }
+        if (!receipts.isEmpty())
+            messages.append(QJsonObject{{"role","system"},{"content",QStringLiteral("【行动回执】\n")
+                + QString::fromUtf8(QJsonDocument(receipts).toJson(QJsonDocument::Compact))}});
+    }
+    if (ownerSurface && config.getMemoryPolicyConfig().shortContextEnabled && !config.isBlindZone(meta.channel, meta.sessionId) && config.getShortMemoryLength() > 0) {
+        const int historyLimit = config.getShortMemoryLength();
+        QList<HistoryTurn> history;
+        QSet<qlonglong> seenTurnIds;
+        const auto appendHistory = [&](const QString &channel, const QString &session) {
+            for (const HistoryTurn &turn : m_memoryManager->getHistoryTurn(
+                     historyLimit, channel, session, 0)) {
+                if (seenTurnIds.contains(turn.id)) continue;
+                seenTurnIds.insert(turn.id);
+                history.append(turn);
+            }
+        };
+        appendHistory(meta.channel, meta.sessionId);
+        const bool crossPrivate =
+            config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate;
+        if (crossPrivate && meta.channel != Channel::kQQGroup) {
+            appendHistory(Channel::kPet, Channel::kDefaultSession);
+            for (const QString &account : config.getMasterQQAccounts())
+                appendHistory(Channel::kQQPrivate, account);
+        }
+        std::sort(history.begin(), history.end(),
+                  [](const HistoryTurn &left, const HistoryTurn &right) {
+            if (left.timestamp == right.timestamp) return left.id < right.id;
+            return left.timestamp < right.timestamp;
+        });
+        if (history.size() > historyLimit)
+            history = history.mid(history.size() - historyLimit);
         const QJsonArray historyMessages =
             PromptAssembler::buildHistoryMessages(history, meta, nullptr);
         for (const auto &message : historyMessages) messages.append(message);
@@ -2085,6 +2131,15 @@ void LLMService::sendProactiveExpressionRequest()
     if (!m_proactiveExpression || m_proactiveExpression->messages.isEmpty()) return;
     const quint64 generation = m_proactiveExpression->generation;
     const QString requestId = m_proactiveExpression->requestId;
+    auto &config = ConfigManager::instance();
+    const auto &meta = m_proactiveExpression->meta;
+    const auto policy = config.getMemoryPolicyConfig();
+    if (!policy.longTermMemoryEnabled || config.isBlindZone(meta.channel, meta.sessionId)
+        || (meta.channel == Channel::kQQPrivate && !config.isMasterQQ(meta.sessionId))
+        || (m_proactiveExpression->scope.ownerCrossChannelPrivate && !policy.agent.ownerCrossChannelPrivate)) {
+        finishProactiveExpression({{"state","failed"},{"error","permission_changed"}});
+        return;
+    }
     QNetworkRequest request(m_endpoint);
     request.setTransferTimeout(120000);
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
@@ -2099,10 +2154,7 @@ void LLMService::sendProactiveExpressionRequest()
         {QStringLiteral("reasoning_effort"), QStringLiteral("low")}};
     if (m_proactiveExpression->toolActive
         && m_proactiveExpression->nativeProtocol) {
-        body.insert(QStringLiteral("tools"),
-                    QJsonArray{MemoryRecallTool::definition(),
-                               MemoryRecallTool::readDefinition()});
-        body.insert(QStringLiteral("tool_choice"), QStringLiteral("auto"));
+        exposeNativeMemoryTools(body);
     }
     emit chatRequestPrepared(body);
     auto *reply = m_extractManager->post(
@@ -2219,6 +2271,7 @@ void LLMService::handleProactiveExpressionReply(QNetworkReply *reply, quint64 ge
         if (parseError.error == QJsonParseError::NoError
             && (envelopeDecision.value(QStringLiteral("action")).toString()
                     == QStringLiteral("recall")
+                || envelopeDecision["action"] == "read"
                 || envelopeDecision.contains(QStringLiteral("needs")))) {
             handleProactiveExpressionEnvelope(envelopeDecision);
             return;
@@ -2359,87 +2412,8 @@ void LLMService::handleProactiveExpressionToolCall(const QJsonObject &message,
                                                     const QJsonArray &toolCalls)
 {
     if (!m_proactiveExpression) return;
-    QJsonObject assistantMessage{
-        {QStringLiteral("role"), QStringLiteral("assistant")},
-        {QStringLiteral("content"), message.value(QStringLiteral("content"))},
-        {QStringLiteral("tool_calls"), toolCalls}};
-    const QString reasoning = message.value(QStringLiteral("reasoning_content")).toString();
-    if (!reasoning.isEmpty())
-        assistantMessage.insert(QStringLiteral("reasoning_content"), reasoning);
-    m_proactiveExpression->messages.append(assistantMessage);
-    if (!m_proactiveExpression->recallTool)
-        m_proactiveExpression->recallTool.reset(
-            new MemoryRecallTool(m_memoryManager, m_proactiveExpression->scope));
-
-    int callIndex = 0;
-    for (const auto &value : toolCalls) {
-        ++callIndex;
-        const QJsonObject call = value.toObject();
-        QString callId = call.value(QStringLiteral("id")).toString();
-        if (callId.isEmpty())
-            callId = QStringLiteral("proactive_call_%1_%2")
-                         .arg(m_proactiveExpression->round).arg(callIndex);
-        const QString name =
-            call.value(QStringLiteral("function")).toObject()
-                .value(QStringLiteral("name")).toString();
-        const QJsonValue argsValue =
-            call.value(QStringLiteral("function")).toObject()
-                .value(QStringLiteral("arguments"));
-        QJsonObject arguments;
-        QString argumentError;
-        if (argsValue.isObject()) {
-            arguments = argsValue.toObject();
-        } else if (argsValue.isString()) {
-            QJsonParseError parseError;
-            const QJsonDocument document =
-                QJsonDocument::fromJson(argsValue.toString().toUtf8(), &parseError);
-            if (parseError.error == QJsonParseError::NoError && document.isObject())
-                arguments = document.object();
-            else
-                argumentError = QStringLiteral("invalid_tool_arguments_json");
-        } else {
-            argumentError = QStringLiteral("missing_tool_arguments");
-        }
-        const QByteArray lookupKey =
-            QJsonDocument(arguments).toJson(QJsonDocument::Compact);
-        QJsonObject payload;
-        QString toolError;
-        if (name != QStringLiteral("memory_recall")
-            && name != QStringLiteral("memory_read")) {
-            toolError = QStringLiteral("unknown_tool");
-            payload = QJsonObject{
-                {QStringLiteral("status"), QStringLiteral("failed")},
-                {QStringLiteral("error"), toolError}};
-        } else if (!argumentError.isEmpty()) {
-            toolError = argumentError;
-            payload = QJsonObject{
-                {QStringLiteral("status"), QStringLiteral("failed")},
-                {QStringLiteral("error"), toolError}};
-        } else if (m_proactiveExpression->lookups.contains(lookupKey)
-                   || m_proactiveExpression->lookups.size() >= 3) {
-            toolError = QStringLiteral("lookup_budget_or_repeat");
-            payload = QJsonObject{
-                {QStringLiteral("status"), QStringLiteral("partial")},
-                {QStringLiteral("error"), toolError}};
-        } else {
-            m_proactiveExpression->lookups.insert(lookupKey);
-            payload = name == QStringLiteral("memory_read")
-                ? m_proactiveExpression->recallTool->read(arguments, &toolError)
-                : m_proactiveExpression->recallTool->execute(arguments, &toolError);
-        }
-        m_proactiveExpression->messages.append(QJsonObject{
-            {QStringLiteral("role"), QStringLiteral("tool")},
-            {QStringLiteral("tool_call_id"), callId},
-            {QStringLiteral("name"), name},
-            {QStringLiteral("content"),
-             QString::fromUtf8(
-                 QJsonDocument(payload).toJson(QJsonDocument::Compact))}});
-        qInfo().noquote()
-            << QStringLiteral("[ProactiveExpression] tool=%1 status=%2 items=%3 error=%4")
-                   .arg(name, payload.value(QStringLiteral("status")).toString())
-                   .arg(payload.value(QStringLiteral("items")).toArray().size())
-                   .arg(toolError.isEmpty() ? QStringLiteral("-") : toolError);
-    }
+    auto &run = *m_proactiveExpression;
+    appendMemoryToolResults(run, run.messages, run.recallTool, run.scope, run.round, message, toolCalls);
     m_proactiveExpression->messages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("system")},
         {QStringLiteral("content"),
@@ -2455,24 +2429,8 @@ void LLMService::handleProactiveExpressionEnvelope(const QJsonObject &content)
     if (!m_proactiveExpression->recallTool)
         m_proactiveExpression->recallTool.reset(
             new MemoryRecallTool(m_memoryManager, m_proactiveExpression->scope));
-    QJsonObject planObject;
-    for (const QString &key : {QStringLiteral("mode"), QStringLiteral("overview"),
-                               QStringLiteral("needs")})
-        if (content.contains(key)) planObject.insert(key, content.value(key));
-    const QByteArray lookupKey =
-        QJsonDocument(planObject).toJson(QJsonDocument::Compact);
-    QString toolError;
-    QJsonObject payload;
-    if (m_proactiveExpression->lookups.contains(lookupKey)
-        || m_proactiveExpression->lookups.size() >= 3) {
-        toolError = QStringLiteral("lookup_budget_or_repeat");
-        payload = QJsonObject{
-            {QStringLiteral("status"), QStringLiteral("partial")},
-            {QStringLiteral("error"), toolError}};
-    } else {
-        m_proactiveExpression->lookups.insert(lookupKey);
-        payload = m_proactiveExpression->recallTool->execute(planObject, &toolError);
-    }
+    QJsonObject args;
+    const auto payload = executeMemoryEnvelope(*m_proactiveExpression, *m_proactiveExpression->recallTool, content, &args);
     m_proactiveExpression->messages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("system")},
         {QStringLiteral("content"),
@@ -3501,8 +3459,8 @@ QString verifierRulesText(bool actionShare)
         "insufficient 或 contradicted。");
     if (actionShare) {
         rules += QStringLiteral(
-            " artifact_result 已由服务端对已完成活动、artifact_ref、版本和哈希做确定性核验；"
-            "若只有 artifact_result 及纯交流措辞，且 draft 与来源一致，应判 complete+entailed。");
+            " 服务端只确认作品存在及其版本。逐句检查正文对作品的描述和其他事实；"
+            "引用活动不能证明用户承诺或行动已投递。");
     }
     return rules;
 }
@@ -5540,6 +5498,7 @@ QString LLMService::envelopeToolInstruction() const
         "【记忆工具协议】如果回答需要过去对话、长期事实、承诺、偏好或群聊历史的证据，"
         "只输出 {\"action\":\"recall\",\"mode\":\"lookup|overview\","
         "\"overview\":{\"bucket_minutes\":180,\"max_buckets\":8},\"needs\":[...]}；"
+        "概览返回 handles 后可用 {\"action\":\"read\",\"handles\":[...]} 读取对应原文。"
         "lookup 允许 1–4 个 needs；overview 必须且只能有 1 个 need；"
         "每个 need 包含 id/query/kinds/time；"
         "只要 need 带 time，必须同时提供 time.frame（anchor/occurrence/span/period），"
@@ -5609,8 +5568,7 @@ void LLMService::sendMemoryToolFinal(bool withTools)
     sendChatRequest(m_toolMessages, false, true);
 }
 
-void LLMService::handleNativeToolCalls(const QJsonObject &message,
-                                       const QJsonArray &toolCalls)
+void LLMService::appendMemoryToolResults(ConversationLookups &state, QJsonArray &messages, QScopedPointer<MemoryRecallTool> &tool, const MemoryAgentScope &scope, int round, const QJsonObject &message, const QJsonArray &toolCalls)
 {
     QJsonObject assistantMessage;
     assistantMessage["role"] = "assistant";
@@ -5620,7 +5578,7 @@ void LLMService::handleNativeToolCalls(const QJsonObject &message,
     if (!reasoning.isEmpty()) {
         assistantMessage["reasoning_content"] = reasoning;
     }
-    m_toolMessages.append(assistantMessage);
+    messages.append(assistantMessage);
 
     int callIndex = 0;
     for (const QJsonValue &value : toolCalls) {
@@ -5628,7 +5586,7 @@ void LLMService::handleNativeToolCalls(const QJsonObject &message,
         ++callIndex;
         QString callId = call.value("id").toString();
         if (callId.isEmpty()) {
-            callId = QStringLiteral("call_%1_%2").arg(m_toolRound).arg(callIndex);
+            callId = QStringLiteral("call_%1_%2").arg(round).arg(callIndex);
         }
         const QString name =
             call.value("function").toObject().value("name").toString();
@@ -5663,7 +5621,7 @@ void LLMService::handleNativeToolCalls(const QJsonObject &message,
                 {QStringLiteral("error"), toolError},
                 {QStringLiteral("message"),
                  QStringLiteral("only memory_recall/memory_read are available")}};
-        } else if (argumentError.isEmpty() && !takeLookup(name,arguments)) {
+        } else if (argumentError.isEmpty() && !state.take(name,arguments)) {
             toolError = "lookup_budget_or_repeat";
             payload = {{"status","partial"},{"error",toolError}};
         } else if (!argumentError.isEmpty()) {
@@ -5674,31 +5632,38 @@ void LLMService::handleNativeToolCalls(const QJsonObject &message,
                 {QStringLiteral("error"), toolError},
                 {QStringLiteral("message"), argumentError}};
         } else {
-            if (!m_recallTool) {
-                m_recallTool.reset(new MemoryRecallTool(m_memoryManager,
-                                                        m_toolScope));
+            if (!tool) {
+                tool.reset(new MemoryRecallTool(m_memoryManager,
+                                                        scope));
             }
             payload = name == QStringLiteral("memory_read")
-                          ? m_recallTool->read(arguments, &toolError)
-                          : m_recallTool->execute(arguments, &toolError);
+                          ? tool->read(arguments, &toolError)
+                          : tool->execute(arguments, &toolError);
         }
 
-        registerToolEvidence(payload, arguments);
+        state.record(payload);
+        if (&state == &m_run) auditToolTime(payload, arguments);
         QJsonObject toolMessage;
         toolMessage["role"] = "tool";
         toolMessage["tool_call_id"] = callId;
         toolMessage["name"] = name;
         toolMessage["content"] = QString::fromUtf8(
             QJsonDocument(payload).toJson(QJsonDocument::Compact));
-        m_toolMessages.append(toolMessage);
+        messages.append(toolMessage);
 
         qDebug() << "[MemoryTool] call=" << name
                  << "status=" << payload.value("status").toString()
                  << "detail=" << payload.value("message").toString()
                  << "items=" << payload.value("items").toArray().size()
-                 << "error=" << toolError;
+                 << "error=" << payload.value("error").toString();
     }
 
+}
+
+void LLMService::handleNativeToolCalls(const QJsonObject &message,
+                                       const QJsonArray &toolCalls)
+{
+    appendMemoryToolResults(m_run, m_toolMessages, m_recallTool, m_toolScope, m_toolRound, message, toolCalls);
     QJsonObject resultNote;
     resultNote["role"] = "system";
     resultNote["content"] = QStringLiteral(
@@ -5719,11 +5684,25 @@ void LLMService::handleNativeToolCalls(const QJsonObject &message,
     }
 }
 
+QJsonObject LLMService::executeMemoryEnvelope(ConversationLookups &state, MemoryRecallTool &tool, const QJsonObject &content, QJsonObject *arguments)
+{
+    const bool read = content["action"] == "read";
+    *arguments = content;
+    arguments->remove("action");
+    const auto name = read ? QStringLiteral("memory_read") : QStringLiteral("memory_recall");
+    QString error;
+    const auto payload = !state.take(name, *arguments)
+        ? QJsonObject{{"status","partial"},{"error","lookup_budget_or_repeat"}}
+        : read ? tool.read(*arguments, &error) : tool.execute(*arguments, &error);
+    state.record(payload);
+    return payload;
+}
+
 void LLMService::handleEnvelopeRecall(const QJsonObject &content)
 {
     MemoryRecallPlan plan;
     QString planError;
-    if (!MemoryRecallPlan::fromEnvelope(content, &plan, &planError)) {
+    if (content["action"] != "read" && !MemoryRecallPlan::fromEnvelope(content, &plan, &planError)) {
         QJsonObject note;
         note["role"] = "system";
         note["content"] = QStringLiteral(
@@ -5736,22 +5715,8 @@ void LLMService::handleEnvelopeRecall(const QJsonObject &content)
     }
 
     QJsonObject planObject;
-    if (content.contains(QStringLiteral("mode"))) {
-        planObject.insert(QStringLiteral("mode"),
-                          content.value(QStringLiteral("mode")));
-    }
-    if (content.contains(QStringLiteral("overview"))) {
-        planObject.insert(QStringLiteral("overview"),
-                          content.value(QStringLiteral("overview")));
-    }
-    planObject.insert(QStringLiteral("needs"),
-                      content.value(QStringLiteral("needs")));
-
-    MemoryRecallTool tool(m_memoryManager, m_toolScope);
-    QString toolError;
-    const QJsonObject payload = takeLookup("memory_recall",planObject) ? tool.execute(planObject, &toolError)
-        : QJsonObject{{"status","partial"},{"error","lookup_budget_or_repeat"}};
-    registerToolEvidence(payload, planObject);
+    const auto payload = executeMemoryEnvelope(m_run, *m_recallTool, content, &planObject);
+    auditToolTime(payload, planObject);
     QJsonObject dataMessage;
     dataMessage["role"] = "user";
     dataMessage["content"] =
@@ -5775,7 +5740,7 @@ void LLMService::handleEnvelopeRecall(const QJsonObject &content)
              << "status=" << payload.value("status").toString()
                  << "detail=" << payload.value("message").toString()
              << "items=" << payload.value("items").toArray().size()
-             << "error=" << toolError;
+             << "error=" << payload.value("error").toString();
     if (m_toolRound < qMax(1, m_toolScope.maxRounds) && m_run.lookups.size() < 3 && !m_run.lookupFinalRequested)
         sendChatRequest(m_toolMessages, false, true);
     else
@@ -5812,7 +5777,7 @@ bool LLMService::handleMemoryToolReply(const QJsonObject &message)
     const bool wantsRecall =
         object.value(QStringLiteral("action")).toString()
             == QStringLiteral("recall")
-        || object.contains(QStringLiteral("needs"));
+        || object["action"] == "read" || object.contains(QStringLiteral("needs"));
     if (!wantsRecall) {
         return false;
     }
@@ -5885,7 +5850,7 @@ bool LLMService::refreshConsultation()
     return true;
 }
 
-void LLMService::registerToolEvidence(const QJsonObject &payload, const QJsonObject &arguments)
+void LLMService::auditToolTime(const QJsonObject &payload, const QJsonObject &arguments)
 {
     if (m_memoryManager && m_run.meta.persistTurn && !m_run.meta.sensitive) {
         QJsonArray frames;
@@ -5898,20 +5863,24 @@ void LLMService::registerToolEvidence(const QJsonObject &payload, const QJsonObj
             {{"event_id",m_run.meta.eventId},{"timezone",m_toolScope.timezone},
              {"requested",frames},{"resolved",payload["needs"]},{"coverage",payload["coverage"]}});
     }
-    const int previousCount = m_run.retrievedItems.size();
+}
+
+void LLMService::ConversationLookups::record(const QJsonObject &payload)
+{
+    const int previousCount = retrievedItems.size();
     for (const auto &value : payload["items"].toArray()) {
         const auto item = value.toObject();
         auto identity = item;
         identity.remove("id");
         identity.remove("matched_need_ids");
-        m_run.retrievedItems.insert(QJsonDocument(identity).toJson(QJsonDocument::Compact));
+        retrievedItems.insert(QJsonDocument(identity).toJson(QJsonDocument::Compact));
         const auto id = item["id"].toString();
-        if (!id.isEmpty()) m_run.evidence.insert(id,QJsonObject{{"scope","tool_item"},{"kind",item["kind"]},
+        if (!id.isEmpty()) evidence.insert(id,QJsonObject{{"scope","tool_item"},{"kind",item["kind"]},
             {"time",item["time"]},{"coverage",payload["status"]}});
     }
-    if (m_run.retrievedItems.size()>previousCount || !payload["buckets"].toArray().isEmpty())
-        m_run.lookupsWithoutNewItems = 0;
-    else ++m_run.lookupsWithoutNewItems;
+    if (retrievedItems.size()>previousCount || !payload["buckets"].toArray().isEmpty())
+        lookupsWithoutNewItems = 0;
+    else ++lookupsWithoutNewItems;
 }
 
 bool LLMService::consultMatters(const QJsonObject &decision)
