@@ -1331,6 +1331,12 @@ private slots:
         QCOMPARE(static_cast<int>(valid.result),
                  static_cast<int>(VerifierVerdict::Entailed));
         QCOMPARE(valid.supportingRefs.size(), 1);
+        auto inconsistent = base;
+        inconsistent["missing_claims"] =
+            QJsonArray{QJsonObject{{"type","historical_fact"},{"text","Still undeclared"}}};
+        const auto uncovered = ActionPolicy::parseVerifierVerdict(inconsistent);
+        QVERIFY(uncovered.valid);
+        QVERIFY(!uncovered.coverageComplete);
 
         // 缺 request_id → schema_invalid（调用方 withheld；不得猜测为匹配）。
         auto noRequestId = base;

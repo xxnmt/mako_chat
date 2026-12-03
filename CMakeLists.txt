@@ -106,6 +106,18 @@ target_link_libraries(Windows_AI
 # 版本号由 project(VERSION) 注入，运行时日志会话头与 QCoreApplication 都会用到。
 target_compile_definitions(Windows_AI PRIVATE MAKO_APP_VERSION="${PROJECT_VERSION}")
 
+find_package(Git QUIET)
+set(build_identity_header "${CMAKE_CURRENT_BINARY_DIR}/generated/mako_build_identity.h")
+add_custom_target(mako_build_identity
+    COMMAND "${CMAKE_COMMAND}" "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUTPUT_PATH=${build_identity_header}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteBuildIdentity.cmake"
+    BYPRODUCTS "${build_identity_header}"
+    VERBATIM
+)
+add_dependencies(Windows_AI mako_build_identity)
+target_include_directories(Windows_AI PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
 install(TARGETS Windows_AI
     BUNDLE  DESTINATION .
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

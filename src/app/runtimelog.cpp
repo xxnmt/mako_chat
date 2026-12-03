@@ -1,4 +1,11 @@
 #include "runtimelog.h"
+
+#if __has_include("mako_build_identity.h")
+#include "mako_build_identity.h"
+#else
+#define MAKO_BUILD_GIT_SHA "unknown"
+#define MAKO_BUILD_WORKTREE "unknown"
+#endif
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -123,7 +130,8 @@ void RuntimeLog::start(const QString &appData)
     const QString build = QStringLiteral("release");
 #endif
     qInfo().noquote() << QStringLiteral(
-        "[RuntimeLog] session app=%1 version=%2 pid=%3 qt=%4 build=%5 exe_dir=%6 config=%7 config_hash=%8")
+        "[RuntimeLog] session app=%1 version=%2 pid=%3 qt=%4 build=%5 exe_dir=%6 config=%7 config_hash=%8"
+        " git_sha=%9 worktree=%10")
         .arg(QCoreApplication::applicationName(),
              QCoreApplication::applicationVersion(),
              QString::number(QCoreApplication::applicationPid()),
@@ -131,7 +139,9 @@ void RuntimeLog::start(const QString &appData)
              build,
              QDir::toNativeSeparators(QCoreApplication::applicationDirPath()),
              QDir::toNativeSeparators(configDir),
-             configFingerprint(configDir));
+             configFingerprint(configDir),
+             QStringLiteral(MAKO_BUILD_GIT_SHA),
+             QStringLiteral(MAKO_BUILD_WORKTREE));
     if (!error.isEmpty()) qWarning().noquote() << "[RuntimeLog] requested directory unavailable:" << error;
 }
 

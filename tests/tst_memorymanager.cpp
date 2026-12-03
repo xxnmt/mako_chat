@@ -840,7 +840,7 @@ private slots:
         valid[concern ? "concern_action" : "choice"] = concern ? "contact" : "rest";
         const bool missingBasis = concern && nonFailure == QStringLiteral("withheld");
         const QString contactRejection = missingBasis ? QStringLiteral("missing_basis")
-                                                      : QStringLiteral("invalid_contact");
+                                                      : QStringLiteral("contact_timing_invalid");
         if (concern) valid["contact"] = missingBasis
             ? QJsonObject{{"timing","now"},{"reason","fixture"},{"message","Hello"}}
             : QJsonObject{{"timing","invalid"}};
@@ -896,7 +896,7 @@ private slots:
         const auto completed = db.finishPrivateReflection(turn, version, "consider",
             QStringLiteral("Remember the coast."), QJsonObject{{"timing", "invalid"}});
         QVERIFY(completed);
-        QCOMPARE(completed.contactRejection, QStringLiteral("invalid_contact"));
+        QCOMPARE(completed.contactRejection, QStringLiteral("contact_timing_invalid"));
         QVERIFY(!db.hasProposedContact(turn, version));
         QVERIFY(db.claimPrivateReflection(12, 0).isEmpty());
     }

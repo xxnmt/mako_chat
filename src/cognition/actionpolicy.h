@@ -48,6 +48,8 @@ struct ClaimValidation
 //                     只能证明"她内部有过这条记录"，不得当作用户事实或承诺；
 //                     这类 claim 不能成为动作核心。
 enum class EvidencePurpose {
+    AssistantExpression,
+    InferenceBasis,
     HistoricalFact,
     CurrentState,
     NewEvidence,

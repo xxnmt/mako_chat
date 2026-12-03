@@ -6,6 +6,7 @@
 #include <QNetworkReply>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QScopedPointer>
 #include <QPointer>
@@ -212,7 +213,7 @@ private:
     QJsonArray proactiveExpressionMessages(const QString &requestId,
                                            const QJsonObject &intent,
                                            const RequestMeta &meta,
-                                           const MemoryAgentScope &scope);
+                                           const MemoryAgentScope &scope, QJsonObject &evidence);
     void verifyActionProposal(const QJsonObject &request, ActionVerificationCallback done);
     void verifyActionProposalSemantics(const QJsonObject &request,
                                        const QJsonObject &deterministic,
@@ -241,7 +242,7 @@ private:
         QSet<QByteArray> retrievedItems;
         int lookupsWithoutNewItems = 0;
         bool take(const QString &purpose, const QJsonObject &arguments);
-        void record(const QJsonObject &payload);
+        void record(const QJsonObject &payload, const MemoryAgentResult *result);
     };
     QJsonObject executeMemoryEnvelope(ConversationLookups &state, MemoryRecallTool &tool, const QJsonObject &content, QJsonObject *arguments);
     void appendMemoryToolResults(ConversationLookups &state, QJsonArray &messages, QScopedPointer<MemoryRecallTool> &tool, const MemoryAgentScope &scope, int round, const QJsonObject &message, const QJsonArray &toolCalls);
@@ -254,6 +255,8 @@ private:
         MemoryAgentScope scope;
         QJsonArray messages;
         QScopedPointer<MemoryRecallTool> recallTool;
+        QElapsedTimer attemptTimer;
+        int attempt = 0;
         int round = 0;
         bool toolActive = false;
         bool nativeProtocol = true;

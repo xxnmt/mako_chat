@@ -1,5 +1,6 @@
 #include <limits>
 #include "actionpolicy.h"
+#include "memoryreadpolicy.h"
 
 #include "activityref.h"
 #include "configmanager.h"
@@ -209,7 +210,8 @@ public:
             out.reason = QStringLiteral("sensitive_ref");
             return out;
         }
-        if (!channelVisibleFromOwnerPrivate(out.channel, out.session)) {
+        if (m_channel.isEmpty() ? !channelVisibleFromOwnerPrivate(out.channel, out.session)
+                                : !visibleSession(out.channel, out.session, m_channel, m_session)) {
             out.reason = QStringLiteral("invisible_ref");
             return out;
         }
@@ -238,6 +240,10 @@ public:
             return out;
         }
         out.text = userInput.left(512);
+        if (!MemoryReadPolicy{}.allows(out.channel, out.session, userInput)) {
+            out.reason = QStringLiteral("invisible_ref");
+            return out;
+        }
         out.reason = checkOwnerStatementTiming(out.reported);
         return out;
     }
@@ -316,7 +322,8 @@ QStringList externalFactAssertions(const QString &text)
 // 则要求证据落在最近 kCurrentStateFreshHours 小时内，否则跳过时序检查。
 RefEvidence readOwnerSourceRef(const QSqlDatabase &db, const QString &ref,
                                const QString &originReported, const QString &staleReason,
-                               bool requireFresh, bool requireRecentWhenNoOrigin)
+                               bool requireFresh, bool requireRecentWhenNoOrigin,
+                               const QString &viewerChannel, const QString &viewerSession)
 {
     RefEvidence out;
     const auto timingReason = [&](const QString &reported) -> QString {
@@ -330,7 +337,7 @@ RefEvidence readOwnerSourceRef(const QSqlDatabase &db, const QString &ref,
     };
     if (ref.startsWith(QStringLiteral("chat/"))) {
         const qlonglong turn = ref.mid(5).section(':', 0, 0).toLongLong();
-        EvidenceReader reader(db, QString(), QString(), 0);
+        EvidenceReader reader(db, viewerChannel, viewerSession, 0);
         const RefText row = reader.chatRef(turn, 1);
         if (!row.reason.isEmpty()) {
             out.reason = row.reason;
@@ -365,7 +372,8 @@ RefEvidence readOwnerSourceRef(const QSqlDatabase &db, const QString &ref,
             out.reason = QStringLiteral("not_owner_statement");
             return out;
         }
-        if (!channelVisibleFromOwnerPrivate(channel, session)) {
+        if (!visibleSession(channel, session, viewerChannel, viewerSession)
+            || !MemoryReadPolicy{}.allows(channel, session, input)) {
             out.reason = QStringLiteral("invisible_ref");
             return out;
         }
@@ -403,7 +411,8 @@ RefEvidence readOwnerSourceRef(const QSqlDatabase &db, const QString &ref,
             out.reason = QStringLiteral("not_owner_statement");
             return out;
         }
-        if (!channelVisibleFromOwnerPrivate(channel, session)) {
+        if (!visibleSession(channel, session, viewerChannel, viewerSession)
+            || !MemoryReadPolicy{}.allows(channel, session, content)) {
             out.reason = QStringLiteral("invisible_ref");
             return out;
         }
@@ -639,19 +648,54 @@ RefEvidence readArtifactRef(const QSqlDatabase &db, const QString &ref)
 
 // purpose → 单条 ref 的确定性读取。失败 reason 即对外可审计的原因码。
 RefEvidence readPurposeRef(const QSqlDatabase &db, EvidencePurpose purpose, const QString &ref,
-                           const QString &originReported)
+                            const QString &originReported, const QString &channel,
+                            const QString &session)
 {
     switch (purpose) {
+    case EvidencePurpose::InferenceBasis:
+        if (!ref.startsWith(QStringLiteral("reply/")))
+            return readOwnerSourceRef(db, ref, QString(), QString(), false, false, channel, session);
+        [[fallthrough]];
+    case EvidencePurpose::AssistantExpression: {
+        RefEvidence out;
+        bool validId = false;
+        const auto turn = ref.mid(6).toLongLong(&validId);
+        if (!ref.startsWith(QStringLiteral("reply/")) || !validId || turn <= 0) {
+            out.reason = QStringLiteral("assistant_expression_requires_reply");
+            return out;
+        }
+        QSqlQuery row(db);
+        row.prepare("SELECT channel,session_id,raw_reply,timestamp FROM chat_history "
+                    "WHERE id=? AND sensitive=0 AND turn_state='handed_off'");
+        row.addBindValue(turn);
+        if (!row.exec() || !row.next()) {
+            out.reason = QStringLiteral("assistant_expression_not_found");
+            return out;
+        }
+        const auto sourceChannel = row.value(0).toString();
+        const auto sourceSession = row.value(1).toString();
+        out.text = replyText(row.value(2).toString());
+        if (!visibleSession(sourceChannel, sourceSession, channel, session)
+            || !MemoryReadPolicy{}.allows(sourceChannel, sourceSession, out.text)) {
+            out.reason = QStringLiteral("invisible_ref");
+            return out;
+        }
+        out.reported = row.value(3).toString();
+        out.ok = !out.text.trimmed().isEmpty();
+        if (!out.ok) out.reason = QStringLiteral("assistant_expression_not_found");
+        return out;
+    }
     case EvidencePurpose::HistoricalFact:
         // 真实历史来源：不因早于本次 wake/关注时间而 stale。
-        return readOwnerSourceRef(db, ref, QString(), QString(), false, false);
+        return readOwnerSourceRef(db, ref, QString(), QString(), false, false, channel, session);
     case EvidencePurpose::NewEvidence:
         // 唯一保留 stale_ref 的路径：新证据必须晚于本次来源时间。
-        return readOwnerSourceRef(db, ref, originReported, QStringLiteral("stale_ref"), true, false);
+        return readOwnerSourceRef(db, ref, originReported, QStringLiteral("stale_ref"),
+                                  true, false, channel, session);
     case EvidencePurpose::CurrentState:
         // 当前状态：必须有当前/较新证据；没有来源基准时要求落在最近窗口内。
         return readOwnerSourceRef(db, ref, originReported,
-                                  QStringLiteral("current_state_not_current"), true, true);
+                                  QStringLiteral("current_state_not_current"), true, true, channel, session);
     case EvidencePurpose::UserCommitment:
         // 承诺只能来自真实用户原话；提醒是"已安排的执行"，不是主人原话。
         if (ref.startsWith(QStringLiteral("reminder/"))) {
@@ -664,7 +708,7 @@ RefEvidence readPurposeRef(const QSqlDatabase &db, EvidencePurpose purpose, cons
             raw.reason = QStringLiteral("invalid_ref");
             return raw;
         }
-        return readOwnerSourceRef(db, ref, QString(), QString(), false, false);
+        return readOwnerSourceRef(db, ref, QString(), QString(), false, false, channel, session);
     case EvidencePurpose::ExecutionResult:
         return readExecutionRef(db, ref);
     case EvidencePurpose::ArtifactResult:
@@ -683,7 +727,8 @@ RefEvidence readPurposeRef(const QSqlDatabase &db, EvidencePurpose purpose, cons
 // 与真正的来源缺失/时序问题。
 ClaimValidation validateClaimRefsWithOrigin(const QSqlDatabase &db, EvidencePurpose purpose,
                                             const QJsonObject &claim,
-                                            const QString &originReported)
+                                            const QString &originReported,
+                                            const QString &channel, const QString &session)
 {
     const auto insufficient = [&originReported](const QString &reason,
                                                 const QString &evidenceRef = QString(),
@@ -735,7 +780,7 @@ ClaimValidation validateClaimRefsWithOrigin(const QSqlDatabase &db, EvidencePurp
     validation.originReported = originReported;
     for (const auto &value : refs) {
         const QString ref = value.toString().trimmed();
-        const RefEvidence evidence = readPurposeRef(db, purpose, ref, originReported);
+        const RefEvidence evidence = readPurposeRef(db, purpose, ref, originReported, channel, session);
         if (!evidence.ok)
             return insufficient(evidence.reason, ref, evidence.reported);
         if (purpose == EvidencePurpose::ArtifactResult) {
@@ -797,6 +842,8 @@ QJsonObject claimResultJson(const QJsonObject &claim, const QString &type, bool 
 QString evidencePurposeName(EvidencePurpose purpose)
 {
     switch (purpose) {
+    case EvidencePurpose::AssistantExpression: return QStringLiteral("assistant_expression");
+    case EvidencePurpose::InferenceBasis: return QStringLiteral("current_inference");
     case EvidencePurpose::HistoricalFact: return QStringLiteral("historical_fact");
     case EvidencePurpose::CurrentState: return QStringLiteral("current_state");
     case EvidencePurpose::NewEvidence: return QStringLiteral("new_evidence");
@@ -812,6 +859,8 @@ bool evidencePurposeFromName(const QString &name, EvidencePurpose *purpose)
 {
     if (!purpose) return false;
     const QString trimmed = name.trimmed();
+    if (trimmed == QStringLiteral("assistant_expression")) { *purpose = EvidencePurpose::AssistantExpression; return true; }
+    if (trimmed == QStringLiteral("current_inference")) { *purpose = EvidencePurpose::InferenceBasis; return true; }
     if (trimmed == QStringLiteral("historical_fact")) { *purpose = EvidencePurpose::HistoricalFact; return true; }
     if (trimmed == QStringLiteral("current_state")) { *purpose = EvidencePurpose::CurrentState; return true; }
     if (trimmed == QStringLiteral("new_evidence")) { *purpose = EvidencePurpose::NewEvidence; return true; }
@@ -841,6 +890,8 @@ bool ActionPolicy::purposeForClaimType(const QString &type, EvidencePurpose *pur
 {
     if (!purpose) return false;
     const QString trimmed = type.trimmed();
+    if (trimmed == QStringLiteral("assistant_expression")) { *purpose = EvidencePurpose::AssistantExpression; return true; }
+    if (trimmed == QStringLiteral("current_inference")) { *purpose = EvidencePurpose::InferenceBasis; return true; }
     if (trimmed == QStringLiteral("historical_fact")) { *purpose = EvidencePurpose::HistoricalFact; return true; }
     if (trimmed == QStringLiteral("current_state")) { *purpose = EvidencePurpose::CurrentState; return true; }
     if (trimmed == kReportedFact || trimmed == QStringLiteral("new_evidence")) {
@@ -860,6 +911,8 @@ bool ActionPolicy::purposeForClaimType(const QString &type, EvidencePurpose *pur
 QString ActionPolicy::claimTypeForPurpose(EvidencePurpose purpose)
 {
     switch (purpose) {
+    case EvidencePurpose::AssistantExpression: return QStringLiteral("assistant_expression");
+    case EvidencePurpose::InferenceBasis: return QStringLiteral("current_inference");
     case EvidencePurpose::HistoricalFact: return QStringLiteral("historical_fact");
     case EvidencePurpose::CurrentState: return QStringLiteral("current_state");
     case EvidencePurpose::NewEvidence: return QStringLiteral("new_evidence");
@@ -973,10 +1026,8 @@ ClaimValidation ActionPolicy::validateClaimForPurpose(const QString &channel, co
         originReported = originReportedText(origin);
         if (originReported.isEmpty()) return insufficient(QStringLiteral("origin_not_found"));
     }
-    Q_UNUSED(channel);
-    Q_UNUSED(session);
     ClaimValidation validation = validateClaimRefsWithOrigin(m_memory->m_db, purpose, claim,
-                                                             originReported);
+                                                              originReported, channel, session);
     if (validation.result == ClaimValidation::Entailed && validation.purpose.isEmpty())
         validation.purpose = evidencePurposeName(purpose);
     return validation;
@@ -1004,7 +1055,7 @@ ClaimValidation ActionPolicy::validateEvidenceRef(const QString &channel, const 
     }
     Q_UNUSED(channel);
     Q_UNUSED(session);
-    const RefEvidence evidence = readPurposeRef(m_memory->m_db, purpose, ref, originReported);
+    const RefEvidence evidence = readPurposeRef(m_memory->m_db, purpose, ref, originReported, channel, session);
     if (!evidence.ok) return insufficient(evidence.reason);
     ClaimValidation validation;
     validation.result = ClaimValidation::Entailed;
@@ -1036,7 +1087,7 @@ ClaimValidation ActionPolicy::validateClaimDeterministic(const QString &channel,
         if (!reader.originReason().isEmpty()) return insufficient(reader.originReason());
         originReported = reader.originReported();
     }
-    return validateClaimRefsWithOrigin(m_memory->m_db, purpose, claim, originReported);
+    return validateClaimRefsWithOrigin(m_memory->m_db, purpose, claim, originReported, channel, session);
 }
 
 QString ActionPolicy::validateMotivation(const QString &channel, const QString &session,
@@ -1102,6 +1153,12 @@ QString ActionPolicy::refExcerpt(const QString &ref, int maxChars) const
 {
     if (!m_memory || ref.isEmpty()) return {};
     const auto truncate = [maxChars](const QString &text) { return text.left(qMax(0, maxChars)); };
+    if (ref.startsWith(QStringLiteral("reply/"))) {
+        QSqlQuery row(m_memory->m_db);
+        row.prepare("SELECT raw_reply FROM chat_history WHERE id=? AND sensitive=0 AND turn_state='handed_off'");
+        row.addBindValue(ref.mid(6).toLongLong());
+        return row.exec() && row.next() ? truncate(replyText(row.value(0).toString())) : QString();
+    }
     if (ref.startsWith(QStringLiteral("chat/"))) {
         const auto turn = ref.mid(5).section(':', 0, 0).toLongLong();
         QSqlQuery row(m_memory->m_db);
@@ -1790,6 +1847,8 @@ VerifierVerdict ActionPolicy::parseVerifierVerdict(const QJsonObject &response)
             if (normalized.size() > 16) return fail(QStringLiteral("schema_invalid"));
         }
         verdict.missingClaims = normalized;
+        // An affirmative verdict cannot override an explicit uncovered claim.
+        if (!normalized.isEmpty()) verdict.coverageComplete = false;
     }
 
     const QJsonValue reasonValue = response.value(QStringLiteral("reason_code"));
@@ -1860,7 +1919,8 @@ QJsonArray ActionPolicy::factualClaimsForVerification(const QJsonArray &claims)
         // reported_fact 是 NewEvidence 旧类型，保留在核验集合里。
         if (type == kReportedFact || type == QStringLiteral("historical_fact")
             || type == QStringLiteral("current_state") || type == kUserCommitment
-            || type == kExecutionResult)
+            || type == kExecutionResult || type == QStringLiteral("assistant_expression")
+            || type == QStringLiteral("current_inference"))
             factual.append(value);
     }
     return factual;

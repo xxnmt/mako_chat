@@ -85,11 +85,12 @@ QString defaultProactiveExpressionReply()
 void serveCompletions(QTcpServer &server,QList<QByteArray> &bodies,std::function<QString(int)> respond,
                       std::function<QString(int)> finish=[](int){return QString("stop");},
                       std::function<QJsonObject(int)> usage=[](int){return QJsonObject{};},
-                      bool nativeRecall = false)
+                      bool nativeRecall = false,
+                      std::function<QByteArray(int)> httpStatus=[](int){return QByteArray("200 OK");})
 {
-    QObject::connect(&server,&QTcpServer::newConnection,&server,[&server,&bodies,respond,finish,usage,nativeRecall] {
+    QObject::connect(&server,&QTcpServer::newConnection,&server,[&server,&bodies,respond,finish,usage,nativeRecall,httpStatus] {
         auto *socket = server.nextPendingConnection();
-        QObject::connect(socket,&QTcpSocket::readyRead,socket,[socket,&bodies,respond,finish,usage,nativeRecall] {
+        QObject::connect(socket,&QTcpSocket::readyRead,socket,[socket,&bodies,respond,finish,usage,nativeRecall,httpStatus] {
             const auto bytes = socket->peek(socket->bytesAvailable());
             const auto header = bytes.indexOf("\r\n\r\n");
             if (header < 0)
@@ -121,7 +122,8 @@ void serveCompletions(QTcpServer &server,QList<QByteArray> &bodies,std::function
             const QJsonObject usageObj = usage(bodies.size());
             if (!usageObj.isEmpty()) envelope.insert(QStringLiteral("usage"), usageObj);
             const auto body = QJsonDocument(envelope).toJson();
-            socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+            socket->write("HTTP/1.1 " + httpStatus(bodies.size())
+                          + "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
                           + QByteArray::number(body.size()) + "\r\n\r\n" + body);
             socket->disconnectFromHost();
         });
@@ -2015,11 +2017,26 @@ private slots:
         MemoryManager db(dir.filePath("real-tool.db"));
         const auto code = QStringLiteral("星档-") + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8).toUpper();
         const QString fact = QStringLiteral("星图观测的归档编号是 %1。").arg(code);
-        QVERIFY(db.addLongTermSummary(fact, 1, "[]", Channel::kPet, Channel::kDefaultSession));
         RequestMeta meta;
         meta.channel = Channel::kPet;
         meta.sessionId = Channel::kDefaultSession;
         meta.subject = "user";
+        if (proactive) {
+            RequestMeta history = meta;
+            history.eventId = history.runId = QStringLiteral("archive-source");
+            history.receivedAtUtc = QDateTime::currentDateTimeUtc().addDays(-3);
+            QVERIFY(db.saveQATurn(fact, "{}", {}, history));
+            // The supporting user statement must be retrieved. It is older than both
+            // the short history and the observation snapshot windows.
+            const int fillerCount = qMax(8, ConfigManager::instance().getShortMemoryLength()) + 1;
+            for (int i = 0; i < fillerCount; ++i) {
+                history.eventId = history.runId = QStringLiteral("recent-exchange-%1").arg(i);
+                history.receivedAtUtc = QDateTime::currentDateTimeUtc().addSecs(-1800 + i);
+                QVERIFY(db.saveQATurn(QStringLiteral("后来又聊了一些日常。"), "{}", {}, history));
+            }
+        } else {
+            QVERIFY(db.addLongTermSummary(fact, 1, "[]", Channel::kPet, Channel::kDefaultSession));
+        }
         meta.runId = meta.eventId = "real-lookup";
         LLMService model(key, nullptr, QUrl(url));
         model.setMemoryManager(&db);
@@ -2042,7 +2059,7 @@ private slots:
                 QVERIFY(result["message"].toString().isEmpty());
                 return;
             }
-            QCOMPARE(result["state"].toString(), QString("expressed"));
+            QVERIFY2(result["state"] == "expressed", qPrintable(result["error"].toString()));
             answer = result["message"].toString();
         } else {
         model.askDeepSeek("我想核对一条旧记录。请把长期摘要里写星图观测归档编号的那句完整中文原话复述给我。",{},meta);
@@ -2072,7 +2089,8 @@ private slots:
             const auto payload = QJsonDocument::fromJson(msg["content"].toString().toUtf8()).object();
             if (payload.contains("error") || (payload["status"] != "complete" && payload["status"] != "partial")) continue;
             for (const auto &item : payload["items"].toArray())
-                supported |= item.toObject()["kind"] == "long_term_summary" && item.toObject()["text"] == fact;
+                supported |= item.toObject()["kind"] == (proactive ? "chat_history" : "long_term_summary")
+                    && item.toObject()["text"] == fact;
         }
         QVERIFY2(supported,"No successful correlated recall returned the expected source text.");
         QVERIFY2(answer.contains(proactive ? code : fact), qPrintable(answer));
@@ -2951,14 +2969,14 @@ private slots:
                 if (reviewRound == 1) {
                     return QString(R"({"conversation_action":"reply","evidence_decision":{)"
                                    R"("question":"确认约定","question_type":"fact",)"
-                                   R"("used_evidence":["chat/%1"],"evidence_status":"sufficient",)"
+                                   R"("used_evidence":["reply/%1"],"evidence_status":"sufficient",)"
                                    R"("basis":"引用历史","unresolved_conflicts":[],"consult_required":false,)"
                                    R"("claims":[]},"sentences":[{"zh_text":"你答应过今晚早点睡吗？",)"
                                    R"("ja_text":"今夜早く寝る約束だっけ？",)"
                                    R"("tags":{"emotion":"neutral","blush":"none","distance":"normal",)"
                                    R"("clothing":"default"}}],"action_claims":[{"id":"c1",)"
                                    R"("type":"user_commitment","text":"主人答应过今晚早点睡",)"
-                                   R"("refs":["chat/%1"],"core":true}]})").arg(proactiveTurn);
+                                   R"("refs":["reply/%1"],"core":true}]})").arg(proactiveTurn);
                 }
                 if (reviewRound == 2) {
                     return QString(R"({"conversation_action":"reply","evidence_decision":{)"
@@ -5060,6 +5078,8 @@ private slots:
         QTest::newRow("current-state") << QStringLiteral("你现在正在海边。") << QString("current_state") << false;
         QTest::newRow("promise") << QStringLiteral("你答应带我去看海。") << QString("user_commitment") << false;
         QTest::newRow("execution") << QStringLiteral("我已经替你买好了票。") << QString("execution_result") << false;
+        QTest::newRow("plan-is-not-execution") << QStringLiteral("你昨天已经按计划去看海了。") << QString("historical_fact") << false;
+        QTest::newRow("environment-unconfirmed") << QStringLiteral("出门时外面只有三度。") << QString() << false;
     }
 
     void realVerifierRejectsUnsupportedClaim()
@@ -7492,6 +7512,155 @@ private slots:
         QCOMPARE(done.first().first().toJsonObject()["state"].toString(),QString("expressed"));
         QCOMPARE(bodies.size(),1);
         QVERIFY(!QJsonDocument::fromJson(bodies.first()).object().contains("tools"));
+    }
+
+    void nonImmediateConcernIntent_data()
+    {
+        QTest::addColumn<QString>("timing");
+        QTest::addColumn<QJsonValue>("reason");
+        QTest::addColumn<QString>("rejection");
+        QTest::newRow("private") << QString("private") << QJsonValue("think about the book") << QString();
+        QTest::newRow("next-chat") << QString("next_chat") << QJsonValue("ask about the book when relevant") << QString();
+        QTest::newRow("none") << QString("none") << QJsonValue() << QString();
+        QTest::newRow("missing-reason") << QString("next_chat") << QJsonValue() << QString("contact_reason_missing");
+        QTest::newRow("invalid-reason") << QString("private") << QJsonValue(42) << QString("contact_reason_invalid");
+        QTest::newRow("long-reason") << QString("private") << QJsonValue(QString(241, 'a')) << QString("contact_reason_too_long");
+    }
+
+    void nonImmediateConcernIntent()
+    {
+        QFETCH(QString,timing);
+        QFETCH(QJsonValue,reason);
+        QFETCH(QString,rejection);
+        SemanticReviewConfigGuard config;
+        QVERIFY(config.enable());
+        QTemporaryDir dir;
+        const auto path = dir.filePath("contact-retention.db");
+        MemoryManager db(path);
+        int version = 0;
+        const auto turn = seedDueConcernForSemanticReview(db, path, "contact-retention", &version);
+        QVERIFY(turn > 0);
+        const QJsonObject proposal{{"concern_action","contact"},{"note","Consider the book later."},
+            {"contact",QJsonObject{{"timing",timing},{"reason",reason},{"topic","book"},
+                {"motivation",QJsonObject{{"type","self_desire"},{"summary","I might ask."}}},
+                {"claims",QJsonArray{}}}}};
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server,bodies,[&proposal](int) {
+            return QString::fromUtf8(QJsonDocument(proposal).toJson(QJsonDocument::Compact));
+        });
+        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy finished(&model,&LLMService::privateReviewFinished);
+        model.requestPrivateReview(turn, version, QJsonObject{{"kind","concern"}});
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(),1,8000);
+        QCOMPARE(bodies.size(),1);
+        const auto result = finished.first().at(2).toJsonObject();
+        QVERIFY(finished.first().at(3).toString().isEmpty());
+        const auto contact = result.value("contact").toObject();
+        QVERIFY(contact.value("semantic_status").toString() != QString("retained"));
+        const auto committed = db.finishConcernReview(turn,version,result);
+        QVERIFY2(committed,qPrintable(committed.failure));
+        QCOMPARE(committed.contactRejection,rejection);
+        const bool kept = rejection.isEmpty() && timing != "none";
+        QCOMPARE(textMemorySql("SELECT outcome FROM reflection_contact"),kept ? QString("retained") : QString());
+        if (kept) {
+            RequestMeta viewer;
+            viewer.channel = Channel::kPet;
+            viewer.sessionId = Channel::kDefaultSession;
+            viewer.subject = "user";
+            viewer.longTermMemoryEnabled = true;
+            const auto prior = db.recentPrivateReflection(viewer, QJsonArray{turn}, true);
+            QCOMPARE(prior.value("contact_timing").toString(),timing);
+            QCOMPARE(prior.value("contact_outcome").toString(),QString("retained"));
+            QVERIFY(!prior.contains("handed_off_message"));
+        }
+        QVERIFY(!db.hasProposedContact(turn,version));
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),qint64(0));
+    }
+
+    void proactiveClaimAuthority_data()
+    {
+        QTest::addColumn<QString>("relation");
+        QTest::addColumn<QString>("handle");
+        QTest::addColumn<QString>("expected");
+        QTest::addColumn<int>("http");
+        QTest::newRow("history") << QString("reported_fact") << QString("user") << QString("historical_fact") << 200;
+        QTest::newRow("assistant-history") << QString("assistant_expression") << QString("assistant") << QString("assistant_expression") << 400;
+        QTest::newRow("inference-basis") << QString("current_inference") << QString("user") << QString("current_inference") << 422;
+        QTest::newRow("role-mismatch") << QString("assistant_expression") << QString("user") << QString("expression_ref_authority_mismatch") << 200;
+        QTest::newRow("invented-self-alias") << QString("reported_fact") << QString("mixed") << QString("expression_ref_unregistered") << 200;
+        QTest::newRow("retry-fails") << QString("reported_fact") << QString("user") << QString("network_error") << 403;
+    }
+
+    void proactiveClaimAuthority()
+    {
+        QFETCH(QString, relation);
+        QFETCH(QString, handle);
+        QFETCH(QString, expected);
+        QFETCH(int, http);
+        SemanticReviewConfigGuard config;
+        QVERIFY(config.enable());
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("claim-authority.db"));
+        RequestMeta meta;
+        meta.channel = Channel::kPet;
+        meta.sessionId = Channel::kDefaultSession;
+        meta.subject = "user";
+        meta.eventId = meta.runId = "claim-fixture";
+        SentenceText earlierReply;
+        earlierReply.zhText = QStringLiteral("你好呀。");
+        QVERIFY(db.saveQATurn(QStringLiteral("周五打算去取订好的绘本。"),
+                              defaultProactiveExpressionReply(), {earlierReply}, meta));
+        const auto history = db.getHistoryTurn(1, meta.channel, meta.sessionId, 0);
+        QCOMPARE(history.size(), 1);
+        const auto turn = history.first().id;
+        const auto user = QStringLiteral("chat/%1").arg(turn);
+        const auto assistant = QStringLiteral("reply/%1").arg(turn);
+        const QJsonArray refs = handle == "mixed" ? QJsonArray{user, "self/" + user}
+                             : QJsonArray{handle == "assistant" ? assistant : user};
+        auto answer = QJsonDocument::fromJson(defaultProactiveExpressionReply().toUtf8()).object();
+        answer.remove("action_claims");
+        auto decision = answer.value("evidence_decision").toObject();
+        decision.insert("claims", QJsonArray{QJsonObject{
+            {"sentence_index",0}, {"relation", relation}, {"refs", refs},
+            {"text", handle == "assistant" ? QStringLiteral("我上回问候过你。")
+                                          : QStringLiteral("你说过周五打算去取绘本。")}}});
+        answer.insert("evidence_decision",decision);
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server, bodies, [&answer](int) {
+            return QString::fromUtf8(QJsonDocument(answer).toJson(QJsonDocument::Compact));
+        }, [](int){return QString("stop");}, [](int){return QJsonObject{};}, false,
+        [http](int attempt) {
+            if (http == 403) return QByteArray(attempt == 1 ? "400 Bad Request" : "403 Forbidden");
+            if (attempt == 1 && http == 400) return QByteArray("400 Bad Request");
+            if (attempt == 1 && http == 422) return QByteArray("422 Unprocessable Entity");
+            return QByteArray("200 OK");
+        });
+        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy complete(&model,&LLMService::proactiveExpressionFinished);
+        model.requestProactiveExpression({{"target",QJsonObject{{"channel","pet"},{"session_id","default"}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(complete.size(),1,8000);
+        QCOMPARE(bodies.size(), http == 200 ? 1 : 2);
+        QVERIFY(QJsonDocument::fromJson(bodies.first()).object().contains("tools"));
+        if (bodies.size() > 1)
+            QVERIFY(!QJsonDocument::fromJson(bodies.last()).object().contains("tools"));
+        const auto result = complete.first().first().toJsonObject();
+        if (expected.contains("mismatch") || expected.contains("unregistered") || http == 403) {
+            QCOMPARE(result.value("state").toString(), QString("failed"));
+            QCOMPARE(result.value("error").toString(), expected);
+        } else {
+            QCOMPARE(result.value("state").toString(), QString("expressed"));
+            const auto claims = result.value("claims").toArray();
+            QCOMPARE(claims.size(), 1);
+            QCOMPARE(claims.first().toObject().value("type").toString(), expected);
+            QCOMPARE(claims.first().toObject().value("refs").toArray(), refs);
+        }
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"), qint64(0));
     }
 
     void proactiveCrossHistoryRespectsPermission()

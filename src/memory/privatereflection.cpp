@@ -2,6 +2,7 @@
 #include "memoryreadpolicy.h"
 #include "recentcontext.h"
 #include "actionpolicy.h"
+#include "contactintentvalidation.h"
 #include <QScopeGuard>
 #include <QJsonDocument>
 #include <QSqlQuery>
@@ -206,6 +207,11 @@ NewContractCheck checkNewContractContact(const MemoryManager *memory, const QStr
             }
         }
     }
+    const auto semanticStatus = contact.value(QStringLiteral("semantic_status")).toString();
+    if (reason.isEmpty() && semanticStatus == QStringLiteral("withheld")) {
+        reason = contact.value(QStringLiteral("withhold_reason")).toString();
+        if (reason.isEmpty()) reason = QStringLiteral("semantic_withheld");
+    }
     if (reason.isEmpty() && timing == QStringLiteral("now")) {
         const auto decision = policy.evaluateSpontaneousContactDeterministic(channel, session, turn,
                                                                              contact);
@@ -224,10 +230,6 @@ NewContractCheck checkNewContractContact(const MemoryManager *memory, const QStr
     } else if (reason.isEmpty()) {
         check.semanticStatus = contact.value(QStringLiteral("semantic_status")).toString();
         if (check.semanticStatus.isEmpty()) check.semanticStatus = QStringLiteral("retained");
-    }
-    if (reason.isEmpty() && check.semanticStatus == QStringLiteral("withheld")) {
-        reason = contact.value(QStringLiteral("withhold_reason")).toString();
-        if (reason.isEmpty()) reason = QStringLiteral("semantic_withheld");
     }
     if (!reason.isEmpty()) {
         check.withheld = true;
@@ -430,7 +432,8 @@ QJsonArray MemoryManager::matchedConcerns(const RequestMeta &viewer,const QStrin
     QString sql = "SELECT r.turn_id,r.note,r.version,h.channel,h.session_id,s.input,s.reported,"
                   "c.timing,c.outcome,c.reason,c.message,c.channel,c.session," + extra + sourceRows +
                   "JOIN private_reflection r ON r.turn_id=h.id "
-                  "LEFT JOIN reflection_contact c ON c.turn_id=r.turn_id WHERE " + eligible +
+                  "LEFT JOIN reflection_contact c ON c.turn_id=r.turn_id "
+                  "AND (c.outcome<>'retained' OR c.version=r.version) WHERE " + eligible +
                   " AND r.state='consider' AND NOT EXISTS (SELECT 1 FROM reflection_change WHERE prior_turn=r.turn_id)"
                   " AND h.id<>?";
     if (!beforeReported.isEmpty()) sql += " AND julianday(s.reported)<=julianday(?)";
@@ -1000,7 +1003,9 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishConcernReview(qlonglo
     static const QSet<QString> actions{QStringLiteral("keep"),QStringLiteral("revise"),
                                        QStringLiteral("resolve"),QStringLiteral("drop"),
                                        QStringLiteral("contact")};
-    const auto action=proposal["concern_action"].toString();
+    auto action=proposal["concern_action"].toString();
+    if (action == "contact" && proposal["contact"].toObject().value("timing").toString() == "none")
+        action = QStringLiteral("keep");
     if (!actions.contains(action)) return fail("invalid_internal_structure");
     const auto note=proposal["note"].toString().trimmed();
     if (note.size()>240) return fail("invalid_internal_structure");
@@ -1032,7 +1037,7 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishConcernReview(qlonglo
     q.finish();
     QString sql;
     QList<QVariant> bindings;
-    QString contactTiming,contactReason,contactMessage;
+    QString contactTiming,contactReason,contactMessage,persistedContactOutcome;
     // contact now 的可核验依据：只有通过核验才落 reflection_contact，并把依据一起存档。
     QString basisType,basisRefs;
     bool contactBasisRejected=false;
@@ -1078,14 +1083,11 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishConcernReview(qlonglo
         contactMessage=contact["message"].toString().trimmed();
         // 切片 C：contact 带 claims 数组或 motivation 对象即走新契约；否则保持 v29 依据路径。
         contactNewContract=contactUsesNewContract(contact);
-        const bool contactValid = (contactTiming=="private" || contactTiming=="next_chat" || contactTiming=="now")
-            && !contactReason.isEmpty() && contactReason.size()<=240
-            && policy.allows(channel,session,contactReason)
-            && (contactTiming!="now" || (!contactMessage.isEmpty() && contactMessage.size()<=300
-                                        && policy.allows(channel,session,contactMessage)));
-        if (!contactValid) {
-            contactRejection=QStringLiteral("invalid_contact");
-            qInfo()<<"[Concern] invalid_contact turn="<<turn<<"version="<<version;
+        const auto shapeError = contactIntentShapeError(contact, policy, channel, session);
+        if (!shapeError.isEmpty()) {
+            contactRejection=contact.value("withhold_reason").toString(shapeError);
+            qInfo()<<"[Concern] contact shape rejected turn="<<turn<<"version="<<version
+                   <<"reason="<<contactRejection;
             sql=QStringLiteral("UPDATE private_reflection SET state='consider',claimed_by=NULL,"
                                "next_check_at=0,updated_at=unixepoch() "
                                "WHERE turn_id=? AND version=? AND state='pending'");
@@ -1181,6 +1183,7 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishConcernReview(qlonglo
         else
             outcome = contactTiming==QStringLiteral("now") ? QStringLiteral("proposed")
                                                            : QStringLiteral("retained");
+        persistedContactOutcome = outcome;
         q.addBindValue(outcome);
         q.addBindValue(channel);
         q.addBindValue(session);
@@ -1212,6 +1215,9 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishConcernReview(qlonglo
     }
     if (!m_db.commit()) return fail("db_error");
     rollback.dismiss();
+    if (!persistedContactOutcome.isEmpty())
+        qInfo() << "[Contact] saved kind=concern turn=" << turn << "version=" << version
+                << "timing=" << contactTiming << "outcome=" << persistedContactOutcome;
     qInfo()<<"[Concern] review committed turn="<<turn<<"version="<<version<<"action="<<revisionAction;
     return {{}, contactRejection};
 }
@@ -1421,18 +1427,17 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
     }
     if (!q.exec()) return fail("db_error");
     if (q.numRowsAffected()!=1) return fail("cas_conflict");
-    if (choice=="consider" && !contact.isEmpty() && ConfigManager::instance().getProactiveConfig().enabled) {
+    QString persistedContactOutcome;
+    if (choice=="consider" && !contact.isEmpty() && contact.value("timing").toString() != "none"
+        && ConfigManager::instance().getProactiveConfig().enabled) {
         const auto timing = contact["timing"].toString();
         const auto reason = contact["reason"].toString().trimmed();
         const auto message = contact["message"].toString().trimmed();
-        const bool shapeValid = (timing=="private" || timing=="next_chat" || timing=="now")
-            && !reason.isEmpty() && reason.size()<=240 && policy.allows(channel,session,reason)
-            && (timing!="now" || (!message.isEmpty() && message.size()<=300
-                                  && policy.allows(channel,session,message)));
-        if (!shapeValid) contactRejection = QStringLiteral("invalid_contact");
+        const auto shapeError = contactIntentShapeError(contact, policy, channel, session);
+        if (!shapeError.isEmpty()) contactRejection = contact.value("withhold_reason").toString(shapeError);
         const bool newContract = contactUsesNewContract(contact);
         QString basisType,basisRefs,motivationJson,claimsJson,semanticStatus;
-        bool writeContact=shapeValid;
+        bool writeContact=shapeError.isEmpty();
         bool withheldContact=false;
         if (writeContact && newContract) {
             const auto check=checkNewContractContact(this,channel,session,turn,contact,timing);
@@ -1459,6 +1464,8 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
             }
         }
         if (writeContact) {
+            persistedContactOutcome = withheldContact ? QStringLiteral("withheld")
+                : timing == "now" ? QStringLiteral("proposed") : QStringLiteral("retained");
             if (newContract) {
                 // 新契约把动机/claims/语义状态与联系意图同一行落库，供投递前复核与事后审计。
                 q.prepare("INSERT INTO reflection_contact(turn_id,version,timing,reason,message,outcome,"
@@ -1469,9 +1476,7 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
                 q.addBindValue(timing);
                 q.addBindValue(reason);
                 q.addBindValue(timing=="now" ? message : QString());
-                q.addBindValue(withheldContact ? QStringLiteral("withheld")
-                                               : timing=="now" ? QStringLiteral("proposed")
-                                                                : QStringLiteral("retained"));
+                q.addBindValue(persistedContactOutcome);
                 q.addBindValue(channel);
                 q.addBindValue(session);
                 q.addBindValue(motivationJson.isEmpty() ? QVariant() : QVariant(motivationJson));
@@ -1486,7 +1491,7 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
                 q.addBindValue(timing);
                 q.addBindValue(reason);
                 q.addBindValue(timing=="now" ? message : QString());
-                q.addBindValue(timing=="now" ? "proposed" : "retained");
+                q.addBindValue(persistedContactOutcome);
                 q.addBindValue(basisType.isEmpty() ? QVariant() : QVariant(basisType));
                 q.addBindValue(basisRefs.isEmpty() ? QVariant() : QVariant(basisRefs));
             }
@@ -1495,6 +1500,9 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
     }
     if (!m_db.commit()) return fail("db_error");
     rollback.dismiss();
+    if (!persistedContactOutcome.isEmpty())
+        qInfo() << "[Contact] saved kind=reflection turn=" << turn << "version=" << version
+                << "timing=" << contact.value("timing").toString() << "outcome=" << persistedContactOutcome;
     return {{}, contactRejection};
 }
 
@@ -1729,6 +1737,7 @@ QJsonObject MemoryManager::recentPrivateReflection(const RequestMeta &viewer, co
     QSqlQuery q(m_db);
     q.prepare("SELECT r.turn_id,r.note,h.channel,h.session_id,s.input,c.timing,c.outcome,c.message,c.channel,c.session,r.version,c.reason,s.reported" + sourceRows +
               "JOIN private_reflection r ON r.turn_id=h.id LEFT JOIN reflection_contact c ON c.turn_id=r.turn_id "
+              "AND (c.outcome<>'retained' OR c.version=r.version) "
               "LEFT JOIN json_each(?) hit ON hit.value=h.id WHERE " + eligible +
               " AND r.state='consider' AND NOT EXISTS (SELECT 1 FROM reflection_change WHERE prior_turn=r.turn_id) "
               " AND (?=0 OR hit.key IS NOT NULL) AND (? OR (h.channel=? AND h.session_id=?)) "
