@@ -40,3 +40,25 @@ Trace 见 [主动表达及声明转换](../src/cognition/llmservice.cpp)、[证�
 2. 统一授权后的证据身份、用途、版本、实际正文承载和引用，与已经发生的输出、未通过的表达、合法静默及用户更正形成连续输入。
 3. 区分必要记忆准备与旧历史的按需补查，验证权限、更正、活动及历史依赖后再收敛自动检索和重复投影。
 4. 最后退役重叠的旧来源和兼容传递。持续关注、意图过期、主动交流承接、活动生命周期及可信行动事务的统一同属本轮边界外。
+
+## 验收结果与交付
+
+- 专项 QtTest 23 个 PASS，其中 21 个业务用例和 2 个初始化／清理项。覆盖已注册的用户及助手历史、推断用途、来源角色错误、混合未知句柄、HTTP 400/422 回退和回退失败、Concern 的保留及格式错误、事实覆盖和核验绑定。最终构建的隔离全量 CTest 为 24/24，207.63 秒。首轮全量 23/24，测试暴露了引用夹具的发言方错误、空历史夹具和核验说明挤占临界证据预算，保留首轮结果。
+- 构建与回归日志位于 `build/stage-b/c3-runtime-build-final.log`、`c3-runtime-ctest-final.log`、`c3-runtime-focused.txt`、`c3-runtime-ctest-initial.log` 和 `c3-runtime-memoryagent-initial.txt`。文件在本地构建目录，未纳入 Git。
+
+| 真实模型业务用例 | 实际结果 | 本地原始日志（`build/stage-b`） |
+| --- | --- | --- |
+| 忠实复述历史自述 | HTTP 200，完整输出，verified。 | `c3-runtime-real-verifier-history.txt` |
+| 把计划写成已执行 | HTTP 200，完整输出，`verifier_contradicted`，无行动。 | `c3-runtime-real-verifier-plan.txt` |
+| 无来源的环境温度 | HTTP 200，完整输出，`claim_coverage_incomplete`，无行动。 | `c3-runtime-real-verifier-environment.txt` |
+| 主动补查 | 原生协议两次提交，工具轮次 0 → 1。自主调用找到不在首轮请求中的合成记录并表达了正确编号。 | `c3-runtime-real-proactive-recall.txt` |
+| OpenWake 即时联系 | 模型启动表达，因 `expression_ref_unregistered` 被拒。内部提交 reflect，未产生外发。QtTest 的 PASS 指内外结果正确分离。 | `c3-runtime-real-action-contact.txt` |
+| OpenWake 即时联系的单次诊断 | 首次拒绝的具体句柄无法从无正文日志还原。诊断样本是另一种失败：给两个 `current_inference` 声明空引用，结果 `missing_refs`。它仍仅完成内部回顾，未产生外发。该次原始模型正文仅为合成用例。 | `c3-runtime-real-action-contact-diagnostic.txt` |
+| 允许联系时选择安静 | 真实模型选择 rest，无外发、无内部失败。 | `c3-runtime-real-action-quiet.txt` |
+| 完成活动并分享 | 活动完成后独立生成表达，真实 verifier 通过并绑定成果版本。模拟发送器收到一次，写入回执和主动历史，对账后未重发。 | `c3-runtime-real-action-share.txt` |
+
+上述真实 HTTP 请求没有观察到 native 协议回退。现场旧程序的 18 条日志仍不能恢复首次 HTTP 状态及计费。本轮回退机制已在 mock 真实 HTTP 路径中验证。真实模型主动联系仍有声明质量缺口。本轮没有观察到真实 OpenWake 表达通过并抵达模拟发送器，正常联系的完整发送链由确定性回归及此前 C3-F 模型验收覆盖。拒绝无效引用与空外部依据是预期保护，不以联系成功率覆盖这项遗留现象。
+
+候选程序为 `build/stage-b/Windows_AI.exe`，编译对应源码 `6a555013dcea04a83aecad157adc286447b65b1f`，生成的构建标识记录工作树干净。SHA-256 为 `D7A3F5F02EAF2D26C7DBA5B919CF2B8A2F35EC5679F834890CB73577F2198E00`。最终验收记录的文档提交不改变候选代码。
+
+生产进程 PID 10892 的启动时间和路径与审计前一致，生产程序散列也一致。只读重算生产配置指纹仍为 `c22f634d6de0`。测试使用隔离运行目录、临时 v33 数据库与模拟发送器，未打开生产记忆数据库、发送真实 QQ 消息、替换生产应用或调整配置。真实接口用已有本地凭据短暂注入测试进程，未记录凭据。停在 C3，等待独立评审。
