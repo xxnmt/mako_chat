@@ -1870,10 +1870,16 @@ bool MemoryManager::indexChatTurn(qlonglong id)
     return upsertMemoryChunk(assistant);
 }
 
+bool MemoryManager::localMatterScope(const RequestMeta &audience) const
+{
+    return (audience.channel == Channel::kPet || audience.channel == Channel::kQQPrivate)
+        && !ConfigManager::instance().getMemoryPolicyConfig().agent.ownerCrossChannelPrivate;
+}
+
 QJsonArray MemoryManager::matterEvidence(const RequestMeta &audience, const QString &matter) const{
     QJsonArray result;
     if (matter.isEmpty()) return result;
-    const auto revisions = internalMatters(audience, {}, {matter});
+    const auto revisions = internalMatters(audience, {}, {matter}, localMatterScope(audience));
     for (const auto &value : revisions) {
         auto row = value.toObject();
         row["source_kind"] = row.take("kind");
@@ -9034,7 +9040,7 @@ QJsonArray MemoryManager::recentSelfExpressions(const QString &subject,const QSt
 }
 
 QJsonArray MemoryManager::recentInferences(const QString &subject,int limit,
-                                           int *queried,int *eligible) const
+                                           int *queried,int *eligible,const RequestMeta *local) const
 {
     if (queried) *queried = 0;
     if (eligible) *eligible = 0;
@@ -9048,8 +9054,11 @@ QJsonArray MemoryManager::recentInferences(const QString &subject,int limit,
                   "LEFT JOIN cognitive_source s ON s.event=h.cognitive_event AND s.channel=h.channel "
                   "AND s.session=h.session_id AND s.subject=h.subject AND s.input=h.user_input "
                   "WHERE h.subject=? AND h.sensitive=0 AND coalesce(r.note,'')<>'' "
-                  "ORDER BY r.updated_at DESC,r.turn_id DESC LIMIT ?");
+                  "AND (? OR (h.channel=? AND h.session_id=?)) ORDER BY r.updated_at DESC,r.turn_id DESC LIMIT ?");
     notes.addBindValue(subject);
+    notes.addBindValue(!local);
+    notes.addBindValue(local ? local->channel : QString());
+    notes.addBindValue(local ? local->sessionId : QString());
     notes.addBindValue(limit);
     if (notes.exec()) while (notes.next()) {
         if (queried) ++*queried;
@@ -9071,8 +9080,11 @@ QJsonArray MemoryManager::recentInferences(const QString &subject,int limit,
     QSqlQuery revisions(m_db);
     revisions.prepare("SELECT r.matter,r.version,r.understanding,s.reported,s.channel,s.session "
                       "FROM matter_revision r JOIN cognitive_source s ON s.id=r.source WHERE s.subject=? "
-                      "ORDER BY r.matter,r.version DESC");
+                      "AND (? OR (s.channel=? AND s.session=?)) ORDER BY r.matter,r.version DESC");
     revisions.addBindValue(subject);
+    revisions.addBindValue(!local);
+    revisions.addBindValue(local ? local->channel : QString());
+    revisions.addBindValue(local ? local->sessionId : QString());
     if (!revisions.exec()) return rows;
     QSet<QString> seen;
     while (revisions.next() && rows.size()<limit) {
@@ -9097,7 +9109,7 @@ QJsonArray MemoryManager::recentInferences(const QString &subject,int limit,
     return rows;
 }
 
-QJsonArray MemoryManager::currentMotivations(int limit,int *queried,int *eligible) const
+QJsonArray MemoryManager::currentMotivations(int limit,int *queried,int *eligible,const RequestMeta *local) const
 {
     if (queried) *queried = 0;
     if (eligible) *eligible = 0;
@@ -9112,7 +9124,10 @@ QJsonArray MemoryManager::currentMotivations(int limit,int *queried,int *eligibl
                      "WHERE h.subject='user' AND h.sensitive=0 AND h.channel IN ('pet','qq_private') "
                      "AND r.state='consider' AND NOT EXISTS "
                      "(SELECT 1 FROM reflection_change WHERE prior_turn=r.turn_id) "
-                     "AND coalesce(r.note,'')<>'' ORDER BY r.updated_at DESC,r.turn_id DESC LIMIT ?");
+                     "AND coalesce(r.note,'')<>'' AND (? OR (h.channel=? AND h.session_id=?)) ORDER BY r.updated_at DESC,r.turn_id DESC LIMIT ?");
+    concerns.addBindValue(!local);
+    concerns.addBindValue(local ? local->channel : QString());
+    concerns.addBindValue(local ? local->sessionId : QString());
     concerns.addBindValue(limit);
     if (concerns.exec()) while (concerns.next() && rows.size()<limit) {
         if (queried) ++*queried;
@@ -9133,7 +9148,10 @@ QJsonArray MemoryManager::currentMotivations(int limit,int *queried,int *eligibl
     thoughts.prepare("SELECT id,thought,thought_version,h.channel,h.session_id FROM chat_history h "
                      "WHERE h.thought IS NOT NULL AND h.thought<>'' AND h.sensitive=0 AND h.subject='user' "
                      "AND coalesce(json_extract(h.thought_result,'$.status'),'active') IN ('active','paused') "
-                     "ORDER BY h.id DESC LIMIT ?");
+                     "AND (? OR (h.channel=? AND h.session_id=?)) ORDER BY h.id DESC LIMIT ?");
+    thoughts.addBindValue(!local);
+    thoughts.addBindValue(local ? local->channel : QString());
+    thoughts.addBindValue(local ? local->sessionId : QString());
     thoughts.addBindValue(limit);
     if (thoughts.exec()) while (thoughts.next() && rows.size()<limit) {
         if (queried) ++*queried;

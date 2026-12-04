@@ -965,7 +965,7 @@ void ConfigManager::ensureIdentityLoaded() const
         // R12-1a：快照提示词字节预算。本片只解析/保存，接线由下一 agent 完成。
         m_snapshotBudgetBytes =
             qBound(2048, cognitionObj.value("snapshot_budget_bytes").toInt(4096), 8192);
-        // R12-3b-final：统一认知上下文实际投影开关，缺省 false（与既有行为一致）。
+        // R12-C4：统一认知投影已完成跨入口接入；保留显式开关用于既有部署兼容与回滚。
         m_contextActualEnabled =
             cognitionObj.value("context_actual_enabled").toBool(false);
     }

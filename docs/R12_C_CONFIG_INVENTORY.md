@@ -179,7 +179,7 @@
 | 允许内部唤醒联系主人 / `cognition.open_wake.allow_contact` | identity.json | `false` / `bool` | OpenWakeConfig::effectiveDailyCap、MemoryManager::claimOpenWake（memorymanager.cpp:6667）、PrivateReview（privatereview.cpp:474、1278） | 下一调度或提案提交 | 联系须额外满足主动权限和目标 |
 | 共享每日预算占比（%） / `cognition.open_wake.shared_budget_percent` | identity.json | `30` / `num:1:100` | OpenWakeConfig::effectiveDailyCap、MemoryManager::claimOpenWake（memorymanager.cpp:6667）、PrivateReview（privatereview.cpp:474、1278） | 下一调度或提案提交 | 共享占比并受共享总限 |
 | 认知快照提示词预算（字节） / `cognition.snapshot_budget_bytes` | identity.json | `4096` / `num:2048:8192` | CognitiveSnapshotBuilder（cognitivesnapshot.cpp:547）、LLMService（llmservice.cpp:4076）、MemoryManager::recordReviewFailure（memorymanager.cpp:6133） | 下一认知运行或失败 | 仅快照 JSON 大小 |
-| 启用统一认知上下文（B5 实验功能） / `cognition.context_actual_enabled` | identity.json | `false` / `bool` | CognitiveSnapshotBuilder（cognitivesnapshot.cpp:547）、LLMService（llmservice.cpp:4076）、MemoryManager::recordReviewFailure（memorymanager.cpp:6133） | 下一认知运行或失败 | 实验，setter > 环境变量 > 配置 |
+| 启用统一认知上下文 / `cognition.context_actual_enabled` | identity.json | `false` / `bool` | 前台、回顾和主动表达的最终请求投影；见 `llmservice.cpp` 与 `cognitiveprojection.cpp` | 下一认知运行 | 已完成跨入口接入；保留显式开关兼容旧部署，setter > 环境变量 > 配置 |
 
 ### 高级设置：调度与失败退避
 

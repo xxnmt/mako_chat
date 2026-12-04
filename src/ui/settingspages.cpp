@@ -104,7 +104,7 @@ QString settingHelp(const Field &field)
         {"cognition.open_wake.max_per_day", "0 停止 OpenWake 领取。正值同时受每日共享额度与共享预算占比限制。"},
         {"cognition.open_wake.shared_budget_percent", "内部唤醒与普通回顾共享每日预算时，允许占用的百分比。调低会让唤醒更少占用回顾额度。"},
         {"cognition.snapshot_budget_bytes", "仅限制认知状态快照的 JSON 字节数。角色提示、工具协议、当前输入和其他上下文使用各自预算。"},
-        {"cognition.context_actual_enabled", "B5 实验功能。保存后下一次独立认知运行读取。显式测试 setter 优先，其次是环境变量 MAKO_COGNITIVE_CONTEXT_ACTUAL（含 0），最后是此配置。"},
+        {"cognition.context_actual_enabled", "启用已完成跨入口接入的统一认知投影。保存后下一次独立认知运行读取。优先级：显式测试 setter > 环境变量 MAKO_COGNITIVE_CONTEXT_ACTUAL（含 0）> 此配置。"},
         {"cognition.open_wake.initial_delay_seconds", "仅在尚无有效唤醒计划时用于首次调度。已保存的下一次唤醒不会因保存此值重排。后续时间由模型提议与允许的间隔共同确定。"},
         {"cognition.open_wake.default_interval_seconds", "模型没有给出下次唤醒时间时使用的默认间隔。"},
         {"cognition.open_wake.min_interval_seconds", "允许模型提议的最小唤醒间隔；小于此值会在提交边界被夹紧。"},
@@ -820,7 +820,7 @@ QList<Page> pages()
                 field("cognition.open_wake.allow_contact", "允许内部唤醒联系主人", false, "bool"),
                 field("cognition.open_wake.shared_budget_percent", "共享每日预算占比（%）", 30, "num:1:100"),
                 field("cognition.snapshot_budget_bytes", "认知快照提示词预算（字节）", 4096, "num:2048:8192"),
-                field("cognition.context_actual_enabled", "启用统一认知上下文（B5 实验功能）", false, "bool"),
+                field("cognition.context_actual_enabled", "启用统一认知上下文", false, "bool"),
             }},
             {"高级设置：调度与失败退避", {
                 field("cognition.open_wake.initial_delay_seconds", "首次唤醒延迟（秒）", OpenWakeConfig{}.initialDelaySeconds,

@@ -14,19 +14,25 @@
 - Actual 单独开启时，事项、关注、活动、提醒也会传给投影。过去这些输入的复制仅受 Shadow 诊断开关控制。
 - `recentPrivateReflection` 和关注路径共享 `buildConcernRecord`，沿用各自原有的可见性查询和事务状态。保留联系动机、未执行意图与目标会话可见的实际投递正文的区别。
 
-## 待完成的阶段验收
+## 已完成阶段验收
 
 | 范围 | 下一项独立证据 |
 | --- | --- |
-| 各入口权限 | 在前台、主动表达、Reflection、Concern、OpenWake 与 Activity 的最终 HTTP 请求中分别检查本地与跨渠道更正、盲区及权限撤回。前台初次读取事项、consult 刷新和主动表达的 localOnly 参数仍需对照。 |
-| 上下文预算 | 用同一份合成历史比较改造前后的最终请求字节与正文重复，区分当前认识、工具契约、近期历史和自动检索的贡献。维护最小可见信息，不以减少字数作为唯一验收。 |
-| 意图接续 | 检查 retained、next_chat、后续修订、投递回执与重启后的可见性，允许合法的不表达。 |
-| 历史路径退役 | Actual/Shadow 仍有运行消费者，须完成跨入口权限、预算、引用和旧数据回归后逐项决定。暂保留显式配置与诊断能力。 |
+| 各入口权限 | 已按前台、主动表达、Reflection、Concern、OpenWake、Activity 检查最终请求；事项、检索和回执共享本地/跨渠道及盲区口径。 |
+| 上下文预算 | 前台与回顾共用最终请求去重指标；主动表达已接入 Actual；正文可见性是引用替代的前提。 |
+| 意图接续 | retained 意图可与匹配关注同时进入前台，重启后仍可重新考虑；不会自动发送。 |
+| 历史路径退役 | 工具可用时旧历史自动检索停用；无工具兼容路径保留。Actual 继续作为显式开关，Shadow 保留诊断。 |
 
 ## 隔离回归
 
 100% tests passed, 0 tests failed out of 24
 
-Total Test time (real) = 122.73 sec
+Total Test time (real) = 128.28 sec
 
-本次使用串行全量 CTest。较早一次中间验证与重新链接重叠，Windows 文件占用导致构建和测试结果不可用。上述数据来自构建成功后独立执行的完整回归。
+本次使用串行全量 CTest。真实 DeepSeek 定向验收另通过：
+
+- `realModelUnifiedContextIntegration`
+- `realModelActualToolRecall:foreground`
+- `realModelActualToolRecall:proactive`
+
+完整交付、权限边界与未覆盖项见 [R12-C4 完成报告](R12_C4_REPORT.md)。

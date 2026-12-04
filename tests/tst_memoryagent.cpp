@@ -983,6 +983,162 @@ private slots:
 
     // R12-3a 第二切片：前台实际接管。同一临时库、同一轮历史分别跑“actual 关闭/开启”：
     // 实际输入字节应减少、重复证据被改写为引用、引用解析成功、模型主请求仍各一次。
+    void toolModeDefersHistoricalRetrieval()
+    {
+        SemanticReviewConfigGuard guard;
+        auto &cfg = ConfigManager::instance();
+        const auto writeMode = [&cfg](bool tools) {
+            return cfg.writeConfigDocument(
+                QStringLiteral("setting.json"),
+                QJsonDocument(QJsonObject{
+                    {QStringLiteral("memory"),
+                     QJsonObject{
+                         {QStringLiteral("long_term_memory_enabled"), true},
+                         {QStringLiteral("agent_enabled"), tools},
+                         {QStringLiteral("agent_mode"), QStringLiteral("tool")},
+                         {QStringLiteral("agent_protocol"), QStringLiteral("native")},
+                         {QStringLiteral("owner_cross_channel_private"), true}}}})
+                    .toJson(),
+                nullptr);
+        };
+        QVERIFY(writeMode(true));
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        MemoryManager db(dir.filePath(QStringLiteral("c4-auto-retrieval.db")));
+        RequestMeta meta;
+        meta.channel = Channel::kPet;
+        meta.sessionId = Channel::kDefaultSession;
+        meta.subject = QStringLiteral("user");
+        meta.longTermMemoryEnabled = true;
+        meta.turnKind = QStringLiteral("reply");
+
+        const QString oldFact =
+            QStringLiteral("C4-OLD-FACT 旧档案编号是海风七号");
+        QVERIFY(db.addLongTermSummary(
+            oldFact, 1, QStringLiteral("[]"),
+            Channel::kPet, Channel::kDefaultSession));
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server, bodies, [](int) {
+            return QStringLiteral(
+                R"({"sentences":[{"zh_text":"好呀","ja_text":"いいよ","tags":{"emotion":"happy"}}]})");
+        });
+        const QUrl endpoint(
+            QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort()));
+
+        LLMService toolModel(QStringLiteral("test"), nullptr, endpoint);
+        toolModel.setMemoryManager(&db);
+        QSignalSpy toolRequests(&toolModel, &LLMService::chatRequestPrepared);
+        QSignalSpy toolSpoken(&toolModel, &LLMService::sentencesReady);
+        QSignalSpy toolFailed(&toolModel, &LLMService::replyAbnormal);
+        meta.eventId = meta.runId = QStringLiteral("c4-tool-mode");
+        toolModel.askDeepSeek(QStringLiteral("你好"), {}, meta);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            toolSpoken.size() + toolFailed.size() > 0, 8000);
+        QCOMPARE(toolFailed.size(), 0);
+        QCOMPARE(toolRequests.size(), 1);
+        const QJsonObject toolBody = toolRequests.first().first().toJsonObject();
+        QCOMPARE(toolBody.value(QStringLiteral("tool_choice")).toString(),
+                 QStringLiteral("auto"));
+        QVERIFY(!QJsonDocument(toolBody).toJson().contains(oldFact.toUtf8()));
+        QCOMPARE(toolModel.lastRetrievalResult().backend,
+                 QStringLiteral("unknown"));
+
+        QVERIFY(writeMode(false));
+        LLMService fallbackModel(QStringLiteral("test"), nullptr, endpoint);
+        fallbackModel.setMemoryManager(&db);
+        QSignalSpy fallbackRequests(&fallbackModel,
+                                    &LLMService::chatRequestPrepared);
+        QSignalSpy fallbackSpoken(&fallbackModel,
+                                  &LLMService::sentencesReady);
+        QSignalSpy fallbackFailed(&fallbackModel,
+                                  &LLMService::replyAbnormal);
+        meta.eventId = meta.runId = QStringLiteral("c4-fallback-mode");
+        fallbackModel.askDeepSeek(QStringLiteral("旧档案是什么"), {}, meta);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            fallbackSpoken.size() + fallbackFailed.size() > 0, 15000);
+        QCOMPARE(fallbackFailed.size(), 0);
+        QCOMPARE(fallbackRequests.size(), 1);
+        QVERIFY(fallbackModel.lastRetrievalResult().backend
+                != QStringLiteral("unknown"));
+        QVERIFY(QJsonDocument(fallbackRequests.first().first().toJsonObject())
+                    .toJson().contains(oldFact.toUtf8()));
+    }
+
+    void proactiveExpressionUsesActualProjection()
+    {
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        auto &cfg = ConfigManager::instance();
+        QVERIFY(cfg.writeConfigDocument(
+            QStringLiteral("setting.json"),
+            QJsonDocument(QJsonObject{
+                {QStringLiteral("memory"),
+                 QJsonObject{
+                     {QStringLiteral("long_term_memory_enabled"), true},
+                     {QStringLiteral("agent_enabled"), true},
+                     {QStringLiteral("agent_mode"), QStringLiteral("tool")},
+                     {QStringLiteral("agent_protocol"), QStringLiteral("native")},
+                     {QStringLiteral("owner_cross_channel_private"), true}}}})
+                .toJson(),
+            nullptr));
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        MemoryManager db(dir.filePath(QStringLiteral("c4-proactive.db")));
+        RequestMeta source;
+        source.channel = Channel::kPet;
+        source.sessionId = Channel::kDefaultSession;
+        source.subject = QStringLiteral("user");
+        source.longTermMemoryEnabled = true;
+        source.eventId = source.runId = QStringLiteral("c4-proactive-source");
+        source.receivedAtUtc = QDateTime::currentDateTimeUtc().addSecs(-600);
+        QVERIFY(db.recordInput(QStringLiteral("今天把书桌收好了"),
+                               source, true) > 0);
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server, bodies, [](int) {
+            return defaultProactiveExpressionReply();
+        });
+        LLMService model(
+            QStringLiteral("test"), nullptr,
+            QUrl(QStringLiteral("http://127.0.0.1:%1/")
+                     .arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        model.setCognitiveContextActualEnabled(true);
+        QSignalSpy requests(&model, &LLMService::chatRequestPrepared);
+        model.requestProactiveExpression(
+            {{QStringLiteral("target"),
+              QJsonObject{{QStringLiteral("channel"), Channel::kPet},
+                          {QStringLiteral("session_id"),
+                           Channel::kDefaultSession}}},
+             {QStringLiteral("topic"),
+              QStringLiteral("想自然承接刚才整理书桌的近况")},
+             {QStringLiteral("motivation"),
+              QJsonObject{{QStringLiteral("type"),
+                           QStringLiteral("self_desire")},
+                          {QStringLiteral("summary"),
+                           QStringLiteral("想关心主人今天过得怎样")}}}});
+        QTRY_VERIFY_WITH_TIMEOUT(!requests.isEmpty(), 8000);
+        const QByteArray request =
+            QJsonDocument(requests.first().first().toJsonObject()).toJson();
+        QVERIFY(request.contains(
+            QStringLiteral("当前入口=proactive_expression").toUtf8()));
+        const auto report = model.lastCognitiveShadowReport();
+        QCOMPARE(report.value(QStringLiteral("entry")).toString(),
+                 QStringLiteral("proactive_expression"));
+        QCOMPARE(report.value(QStringLiteral("actual_mode")).toBool(), true);
+        const auto projection =
+            report.value(QStringLiteral("projection")).toObject();
+        QCOMPARE(projection.value(QStringLiteral("privacy_leaks")).toInt(), 0);
+        QCOMPARE(projection.value(QStringLiteral("refs_unresolved")).toInt(), 0);
+    }
+
     void unifiedContextActualForeground()
     {
         SemanticReviewConfigGuard guard;
@@ -1085,6 +1241,9 @@ private slots:
             QStringLiteral("第2次说同一件事：周末去看展").toUtf8();
         const int baselineOccurrences = countNeedle(baselineBody, duplicatedText);
         const int actualOccurrences = countNeedle(actualBody, duplicatedText);
+        qInfo() << "[C4 wire comparison] baseline_bytes" << baselineBody.size()
+                << "actual_bytes" << actualBody.size() << "baseline_occurrences" << baselineOccurrences
+                << "actual_occurrences" << actualOccurrences;
         QVERIFY2(baselineOccurrences >= 2,
                  qPrintable(QStringLiteral("baseline occurrences=%1")
                                 .arg(baselineOccurrences)));
@@ -1656,6 +1815,21 @@ private slots:
         QVERIFY(comparison.value(QStringLiteral("cross_version_groups")).toInt() >= 1);
         QCOMPARE(report.value(QStringLiteral("projection")).toObject()
                      .value(QStringLiteral("refs_unresolved")).toInt(), 0);
+
+        QVERIFY(cfg.writeConfigDocument("setting.json",
+            R"({"memory":{"long_term_memory_enabled":true,"agent_enabled":false,"owner_cross_channel_private":false}})", nullptr));
+        bodies.clear();
+        spoken.clear();
+        meta.eventId = meta.runId = QStringLiteral("local-correction-foreground");
+        model.askDeepSeek(QStringLiteral("我现在住哪"), {}, meta);
+        QTRY_VERIFY_WITH_TIMEOUT(!spoken.isEmpty(), 8000);
+        QVERIFY(!bodies.isEmpty());
+        for (const auto &request : bodies) {
+            QVERIFY(!request.contains(QStringLiteral("主人现在住在杭州").toUtf8()));
+            QVERIFY(!request.contains(QStringLiteral("我住在苏州").toUtf8()));
+        }
+        QVERIFY(db.matterEvidence(meta, matterName).isEmpty());
+        QVERIFY(!db.matterEvidence(correction, matterName).isEmpty());
     }
 
     // R12-3b-final T05/T06：最终模型输入层的权限复验。宠物/QQ 私聊可取本会话资料；
@@ -2114,6 +2288,16 @@ private slots:
 
     void privateBackgroundIsAvailableButReplyStaysPublic()
     {
+        SemanticReviewConfigGuard configGuard;
+        QVERIFY(configGuard.enable());
+        QVERIFY(ConfigManager::instance().writeConfigDocument(
+            QStringLiteral("setting.json"),
+            QJsonDocument(QJsonObject{
+                {QStringLiteral("memory"),
+                 QJsonObject{{QStringLiteral("long_term_memory_enabled"), true},
+                             {QStringLiteral("agent_enabled"), false}}}})
+                .toJson(),
+            nullptr));
         QTemporaryDir dir;
         MemoryManager db(dir.filePath("reflection.db"));
         RequestMeta meta;
@@ -2183,6 +2367,15 @@ private slots:
             contracts+=message.toObject()["content"].toString()==expressionOutputContract();
         QCOMPARE(contracts,1);
         QVERIFY(bodies.last().contains(QString("按听众决定如何表达").toUtf8()));
+        QVERIFY(ConfigManager::instance().writeConfigDocument(
+            QStringLiteral("setting.json"),
+            QJsonDocument(QJsonObject{
+                {QStringLiteral("memory"),
+                 QJsonObject{{QStringLiteral("long_term_memory_enabled"), true},
+                             {QStringLiteral("agent_enabled"), false},
+                             {QStringLiteral("owner_cross_channel_private"), true}}}})
+                .toJson(),
+            nullptr));
         service.askDeepSeek("我刚才说了什么",{},RequestMeta{});
         QTRY_COMPARE_WITH_TIMEOUT(replies.size(),2,5000);
         QCOMPARE(bodies.size(),3+int(needsHistory));
@@ -7571,10 +7764,26 @@ private slots:
             viewer.sessionId = Channel::kDefaultSession;
             viewer.subject = "user";
             viewer.longTermMemoryEnabled = true;
-            const auto prior = db.recentPrivateReflection(viewer, QJsonArray{turn}, true);
+            MemoryManager reopened(path, nullptr, "retained-intent-reader");
+            const auto prior = reopened.recentPrivateReflection(viewer, QJsonArray{turn}, true);
             QCOMPARE(prior.value("contact_timing").toString(),timing);
             QCOMPARE(prior.value("contact_outcome").toString(),QString("retained"));
             QVERIFY(!prior.contains("handed_off_message"));
+            QTcpServer chat;
+            QVERIFY(chat.listen(QHostAddress::LocalHost));
+            QList<QByteArray> requests;
+            serveCompletions(chat, requests, [](int) {
+                return QStringLiteral(R"({"sentences":[{"zh_text":"好","ja_text":"はい","tags":{"emotion":"happy"}}]})");
+            });
+            LLMService foreground("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(chat.serverPort())));
+            foreground.setMemoryManager(&reopened);
+            QSignalSpy spoken(&foreground, &LLMService::sentencesReady);
+            foreground.askDeepSeek("book", {}, viewer);
+            QTRY_VERIFY_WITH_TIMEOUT(!spoken.isEmpty(), 8000);
+            QVERIFY(!requests.isEmpty());
+            QVERIFY(requests.last().contains(reason.toString().toUtf8()));
+            QVERIFY(requests.last().contains("retained"));
+
         }
         QVERIFY(!db.hasProposedContact(turn,version));
         QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),qint64(0));

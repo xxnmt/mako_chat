@@ -38,6 +38,37 @@
 #include "debuglog.h"
 
 namespace {
+QJsonObject conversationReceipts(MemoryManager *memory, const RequestMeta &meta)
+{
+    auto &config = ConfigManager::instance();
+    const auto policy = config.getMemoryPolicyConfig();
+    if (!memory || !policy.longTermMemoryEnabled || !meta.longTermMemoryEnabled
+        || meta.sensitive || meta.subject != "user" || config.isBlindZone(meta.channel, meta.sessionId)
+        || (meta.channel != Channel::kPet
+            && !(meta.channel == Channel::kQQPrivate && config.isMasterQQ(meta.sessionId))))
+        return {{"status","not_queried"},{"items",QJsonArray{}}};
+
+    auto result = memory->recentActionReceiptsWithStatus(6);
+    QJsonArray visible;
+    for (const auto &value : result.value("items").toArray()) {
+        auto row = value.toObject();
+        const QString channel = row.value("channel").toString();
+        const QString session = row.value("session").toString();
+        if (config.isBlindZone(channel, session)) continue;
+        const bool sameSession = channel == meta.channel && session == meta.sessionId;
+        const bool ownerPrivate = (channel == Channel::kPet && session == Channel::kDefaultSession)
+            || (channel == Channel::kQQPrivate && config.isMasterQQ(session));
+        if (!sameSession && !(policy.agent.ownerCrossChannelPrivate && ownerPrivate)) continue;
+        // 新来源动作有 delivery ledger；legacy 提醒/分享可能只有 cognitive_action
+        // 的 last_outcome。两者都是实际结果，不能用有无 ledger_state 判断是否存在回执。
+        if (row.value("outcome").toString().trimmed().isEmpty()) continue;
+        row.remove("last_error");
+        visible.append(row);
+    }
+    result.insert("items", visible);
+    return result;
+}
+
 MemoryAgentScope conversationMemoryScope(const RequestMeta &meta, const MemoryAccessContext &access,
                                          const QStringList &viewerIds, const MemoryPolicyConfig &memoryPolicy,
                                          const QDateTime &referenceTime, const QString &requestId)
@@ -487,6 +518,16 @@ void LLMService::askDeepSeek(const QString &userInput, const QList<HistoryTurn> 
         if (!historyQA.isEmpty())
             terms.append(RecentContextPlanner::extractTerms(historyQA.last().userInput.left(80)));
         m_run.retrievalTerms = terms;
+        // 工具路径由主模型决定是否回忆。自动检索只保留给没有工具决策能力的兼容路径，
+        // 避免每轮普通交流都阻塞等待旧历史；当前认识、短期历史和群聊近期上下文仍照常准备。
+        if (MemoryAgentTools::canExposeTools(
+                meta, config.getMemoryPolicyConfig().agent)) {
+            qInfo() << "[Cognition] automatic_retrieval=deferred_to_tool run="
+                    << meta.runId << "channel=" << meta.channel
+                    << "session=" << meta.sessionId;
+            finishRetrieval(RetrievalResult{});
+            return;
+        }
         RetrievalRequest request;
         request.query = userInput;
         request.purpose = QStringLiteral("automatic");
@@ -502,6 +543,14 @@ void LLMService::askDeepSeek(const QString &userInput, const QList<HistoryTurn> 
         request.excludeCurrent = false;
         request.limit = 12;
         request.useIndex = config.getMemoryPolicyConfig().retrieval.indexEnabled;
+        if (meta.subject == QStringLiteral("user")
+            && (meta.channel == Channel::kPet || meta.channel == Channel::kQQPrivate)
+            && !config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
+            // 事项投影、历史回执与自动证据必须共享同一授权边界。关闭跨渠道时，
+            // 即使检索服务支持 includeOthers，也不能把其他私人会话原文带回本轮。
+            request.allowedSources = {
+                meta.channel + QLatin1Char('|') + meta.sessionId};
+        }
 
         request.candidateLimit = config.getMemoryPolicyConfig().retrieval.candidateLimit;
         request.rerankLimit = config.getMemoryPolicyConfig().retrieval.rerankLimit;
@@ -1195,14 +1244,23 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
             if (!existing.isEmpty()) messagesArray.append(QJsonObject{{"role","user"},{"content",QStringLiteral("当前已安排的提醒（只读资料）\n")+QString::fromUtf8(QJsonDocument(existing).toJson(QJsonDocument::Compact))}});
         }
         const auto understanding = m_memoryManager->currentUnderstanding(
-            meta, userInput, &m_run.catalogKeys, {}, true);
+            meta, userInput, &m_run.catalogKeys, {}, true, m_memoryManager->localMatterScope(meta));
         if (shadowEnabled || actualEnabled) shadowUnderstanding = understanding;
         // 关注：先按当前话题解析"她尚未放下的事"（前台与后台回顾共用同一份解析器），
-        // 再退回"最近一条想法"兜底，避免只注入离题的最新一条。
+        // 再补入最近一条合法保留/待再考虑的意图。匹配关注存在时不再丢弃这条连续性信息。
         QJsonArray concerns = m_memoryManager->matchedConcerns(meta, m_run.retrievalTerms, userInput, 0, 2);
-        if (concerns.isEmpty()) {
-            const auto reflection = m_memoryManager->recentPrivateReflection(meta,rankedTurns);
-            if (!reflection.isEmpty()) concerns.append(reflection);
+        const auto reflection = m_memoryManager->recentPrivateReflection(meta,rankedTurns);
+        if (!reflection.isEmpty()) {
+            const QString reflectionRef = reflection.value(QStringLiteral("ref")).toString();
+            bool alreadyPresent = false;
+            for (const auto &value : concerns) {
+                if (!reflectionRef.isEmpty()
+                    && value.toObject().value(QStringLiteral("ref")).toString() == reflectionRef) {
+                    alreadyPresent = true;
+                    break;
+                }
+            }
+            if (!alreadyPresent) concerns.append(reflection);
         }
         if (shadowEnabled || actualEnabled) shadowConcerns = concerns;
         if (!concerns.isEmpty()) {
@@ -1318,6 +1376,9 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
             if (record.contains("source_kind"))
                 metadata["source_kind"] = record.value("source_kind");
             if (detailed.contains(i)) {
+                // 完整认识已有这些字段。保留索引与助手可引用的 ref，事实只在 evidence 中展示一次。
+                for (const auto *field : {"understanding","semantics","origin","self_report","event_time_expression"})
+                    entry.remove(field);
                 entry["evidence"] = record;
                 m_run.consultedKeys.append(m_run.catalogKeys.at(i));
                 metadata["scope"] = "current_understanding";
@@ -1517,7 +1578,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
         shadow.privateEvidence = privateEvidence;
         // R12-3b-final：只读回执查询带状态；空数组不等于“已完整查询且没有回执”。
         if (m_memoryManager) {
-            const QJsonObject receiptQuery = m_memoryManager->recentActionReceiptsWithStatus(6);
+            const QJsonObject receiptQuery = conversationReceipts(m_memoryManager, meta);
             shadow.receipts = receiptQuery.value(QStringLiteral("items")).toArray();
             shadow.receiptsState = receiptQuery.value(QStringLiteral("status")).toString();
         } else {
@@ -1584,7 +1645,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
             CognitiveProjectionOptions options = foregroundProjectionOptions(
                 shadowContext.scene.ownerPrivate, shadowContext.budget.snapshotBudgetBytes,
                 historyQA, recentBundle, userInput, shadowConcerns, shadowActivities,
-                shadowReminders);
+                shadowReminders, shadowUnderstanding);
             // 只有实际会注入的证据块才允许算“已序列化”。
             options.privateEvidenceInjected = shadowPrivateEvidenceMsgIndex >= 0;
             options.receiptsInjected = !shadow.receipts.isEmpty();
@@ -1923,6 +1984,19 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
                                                     QJsonObject &evidence)
 {
     QJsonArray messages;
+    const bool shadowEnabled = cognitiveShadowEnabled();
+    const bool actualEnabled = cognitiveContextActualEnabled();
+    CognitiveSnapshot shadowSnapshot;
+    SnapshotBuildStats shadowSnapshotStats;
+    bool shadowSnapshotBuilt = false;
+    int shadowSnapshotMsgIndex = -1;
+    QJsonArray shadowUnderstanding;
+    QStringList shadowUnderstandingMatters;
+    QJsonArray shadowConcerns;
+    QJsonArray shadowActivities;
+    QJsonArray shadowReceipts;
+    QString shadowReceiptsState = QStringLiteral("not_queried");
+    QList<HistoryTurn> history;
     PromptAssembler::MemoryContext context;
     auto &config = ConfigManager::instance();
     const bool ownerSurface = m_memoryManager && ((meta.channel == Channel::kPet && meta.sessionId == Channel::kDefaultSession)
@@ -1947,12 +2021,20 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
         if (config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
             QJsonObject snapshot = cognitiveSnapshotMessage(
                 m_memoryManager, meta, meta.eventId,
-                QStringLiteral("proactive_expression"), nullptr, nullptr, &evidence);
-            if (!snapshot.isEmpty()) messages.append(snapshot);
+                QStringLiteral("proactive_expression"),
+                shadowEnabled || actualEnabled ? &shadowSnapshot : nullptr,
+                shadowEnabled || actualEnabled ? &shadowSnapshotStats : nullptr,
+                &evidence);
+            shadowSnapshotBuilt = shadowEnabled || actualEnabled;
+            if (!snapshot.isEmpty()) {
+                messages.append(snapshot);
+                shadowSnapshotMsgIndex = int(messages.size()) - 1;
+            }
         }
         if (!config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
             const auto activities = m_memoryManager->recentActivityResultsForModel(
                 2, meta.channel, meta.sessionId, meta.subject, true);
+            if (shadowEnabled || actualEnabled) shadowActivities = activities;
             for (const auto &value : activities)
                 registerActionEvidence(evidence, value.toObject(), "artifact_ref", "draft");
             if (!activities.isEmpty())
@@ -1960,8 +2042,10 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
                     + QString::fromUtf8(QJsonDocument(activities).toJson(QJsonDocument::Compact))}});
         }
         const auto topic = intent.value("topic").toString();
-        const auto matters = m_memoryManager->currentUnderstanding(meta, topic, nullptr, {}, true,
-            !config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate);
+        const auto matters = m_memoryManager->currentUnderstanding(
+            meta, topic, &shadowUnderstandingMatters, {}, true,
+            m_memoryManager->localMatterScope(meta));
+        if (shadowEnabled || actualEnabled) shadowUnderstanding = matters;
         for (const auto &value : matters) {
             const auto matter = value.toObject();
             registerActionEvidence(evidence, matter, "evidence_ref", "quote");
@@ -1972,23 +2056,16 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
             messages.append(QJsonObject{{"role","system"},{"content",QStringLiteral("【CURRENT_UNDERSTANDING】\n")
                 + QString::fromUtf8(QJsonDocument(matters).toJson(QJsonDocument::Compact))}});
         const auto concerns = m_memoryManager->matchedConcerns(meta, {}, topic, 0, 2);
+        if (shadowEnabled || actualEnabled) shadowConcerns = concerns;
         if (!concerns.isEmpty())
             messages.append(QJsonObject{{"role","system"},{"content",QStringLiteral("【未解决关注】\n")
                 + QString::fromUtf8(QJsonDocument(concerns).toJson(QJsonDocument::Compact))}});
-        QJsonArray receipts;
-        for (const auto &v : m_memoryManager->recentActionReceipts()) {
-            auto receipt = v.toObject();
-            const QString channel = receipt["channel"].toString();
-            const QString session = receipt["session"].toString();
-            if (config.isBlindZone(channel, session)) continue;
-            if ((channel != meta.channel || session != meta.sessionId)
-                && !(config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate
-                     && ((channel == Channel::kPet && session == Channel::kDefaultSession)
-                         || (channel == Channel::kQQPrivate && config.isMasterQQ(session))))) continue;
-            if (receipt["ledger_state"].toString().isEmpty()) continue;
-            receipt.remove("last_error");
-            receipts.append(receipt);
-        }
+        const auto receiptQuery = conversationReceipts(m_memoryManager, meta);
+        const auto receipts = receiptQuery.value(QStringLiteral("items")).toArray();
+        if (shadowEnabled || actualEnabled) shadowReceipts = receipts;
+        if (shadowEnabled || actualEnabled)
+            shadowReceiptsState =
+                receiptQuery.value(QStringLiteral("status")).toString();
         if (!receipts.isEmpty())
             messages.append(QJsonObject{{"role","system"},{"content",QStringLiteral("【行动回执】\n")
                 + QString::fromUtf8(QJsonDocument(receipts).toJson(QJsonDocument::Compact))}});
@@ -1999,7 +2076,6 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
         && !config.isBlindZone(meta.channel, meta.sessionId)
         && config.getShortMemoryLength() > 0) {
         const int historyLimit = config.getShortMemoryLength();
-        QList<HistoryTurn> history;
         QSet<qlonglong> seenTurnIds;
         const MemoryReadPolicy readPolicy;
         const auto appendHistory = [&](const QString &channel, const QString &session) {
@@ -2044,6 +2120,115 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
              QStringLiteral("【当前能力（服务端核验，只读）】")
                  + QString::fromUtf8(
                        QJsonDocument(capabilities).toJson(QJsonDocument::Compact))}});
+
+    if (shadowEnabled || actualEnabled) {
+        int legacyPromptBytes = 0;
+        for (const auto &value : messages)
+            legacyPromptBytes += value.toObject().value(QStringLiteral("content"))
+                                     .toString().toUtf8().size();
+
+        CognitiveContextRequest shadow;
+        shadow.entry = QStringLiteral("proactive_expression");
+        shadow.meta = meta;
+        shadow.runId = requestId;
+        shadow.triggerRef = meta.eventId;
+        shadow.purpose = QStringLiteral("proactive_expression");
+        shadow.hasSnapshot = shadowSnapshotBuilt;
+        shadow.snapshot = shadowSnapshot;
+        shadow.snapshotStats = shadowSnapshotStats;
+        shadow.canReadUnderstanding = privateMemory;
+        shadow.understanding = shadowUnderstanding;
+        shadow.understandingMatters = shadowUnderstandingMatters;
+        shadow.concerns = shadowConcerns;
+        shadow.activities = shadowActivities;
+        shadow.history = history;
+        shadow.receipts = shadowReceipts;
+        shadow.receiptsState = shadowReceiptsState;
+        shadow.legacyEvidence = evidence;
+        shadow.legacyPromptBytes = legacyPromptBytes;
+        shadow.legacyDataBytes = legacyPromptBytes;
+
+        CognitiveContextBuilder builder(m_memoryManager);
+        ShadowComparison comparison;
+        const CognitiveContext shadowContext = builder.buildShadow(shadow, &comparison);
+        QJsonObject report{
+            {QStringLiteral("entry"), shadow.entry},
+            {QStringLiteral("run_id"), requestId},
+            {QStringLiteral("context_bytes"), shadowContext.budget.contextBytes},
+            {QStringLiteral("context_chars"), shadowContext.budget.contextChars},
+            {QStringLiteral("estimated_tokens"), shadowContext.budget.estimatedTokens},
+            {QStringLiteral("legacy_prompt_bytes"), legacyPromptBytes},
+            {QStringLiteral("legacy_data_bytes"), legacyPromptBytes},
+            {QStringLiteral("snapshot_budget_bytes"),
+             shadowContext.budget.snapshotBudgetBytes},
+            {QStringLiteral("coverage_overall"), shadowContext.coverage.overall},
+            {QStringLiteral("coverage"), shadowContext.coverage.toJson()},
+            {QStringLiteral("comparison"), comparison.toJson()},
+            {QStringLiteral("time"), shadowContext.time.toJson()}};
+
+        if (actualEnabled) {
+            CognitiveProjectionOptions options = foregroundProjectionOptions(
+                shadowContext.scene.ownerPrivate, shadowContext.budget.snapshotBudgetBytes,
+                history, RecentContextBundle{}, QString(), shadowConcerns,
+                shadowActivities, {}, shadowUnderstanding);
+            options.entry = QStringLiteral("proactive_expression");
+            options.privateEvidenceInjected = false;
+            options.receiptsInjected = !shadowReceipts.isEmpty();
+            const CognitiveProjection projection =
+                projectModelInput(shadowContext, options);
+            if (shadowSnapshotMsgIndex >= 0
+                && shadowSnapshotMsgIndex < messages.size()) {
+                QJsonObject snapshotMessage = messages.at(shadowSnapshotMsgIndex).toObject();
+                snapshotMessage.insert(
+                    QStringLiteral("content"),
+                    CognitiveSnapshotBuilder::promptPrefix() + QLatin1Char('\n')
+                        + snapshotFixedRules() + QLatin1Char('\n')
+                        + QString::fromUtf8(
+                              QJsonDocument(projection.snapshotJson)
+                                  .toJson(QJsonDocument::Compact)));
+                messages[shadowSnapshotMsgIndex] = snapshotMessage;
+            }
+            messages.insert(
+                qMax(0, int(messages.size()) - 3),
+                QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
+                            {QStringLiteral("content"), projection.unifiedTimeBlock}});
+
+            const QStringList refs = projectionRefs(projection);
+            const auto resolves = [&](const QString &ref) {
+                if (evidence.contains(ref)) return true;
+                for (const auto &item : shadowContext.evidence)
+                    if (evidenceRefMatches(item, ref)) return true;
+                return false;
+            };
+            int resolved = 0;
+            for (const QString &ref : refs)
+                if (resolves(ref)) ++resolved;
+            auto stats = measureProjection(
+                messages, shadowContext, options, projection, refs, resolves, resolved,
+                legacyPromptBytes, legacyPromptBytes, comparison);
+            stats.modelRequests = m_modelRequestCount;
+            report.insert(QStringLiteral("actual_mode"), true);
+            report.insert(QStringLiteral("projection"), stats.toJson());
+            report.insert(QStringLiteral("projection_refs"),
+                          QJsonArray::fromStringList(refs));
+            qInfo().noquote()
+                << QStringLiteral(
+                       "[Cognitive][Actual] entry=proactive_expression"
+                       " input_chars=%1 baseline_chars=%2 saved_chars=%3"
+                       " dedup_rows=%4 full_rows=%5 invalid=%6 privacy_leaks=%7")
+                       .arg(stats.inputChars)
+                       .arg(stats.baselineChars)
+                       .arg(stats.savedChars)
+                       .arg(stats.dedupRows)
+                       .arg(stats.fullRows)
+                       .arg(stats.bRefsInvalid)
+                       .arg(stats.privacyLeaks);
+        }
+        m_cognitiveShadowReports.append(report);
+        while (m_cognitiveShadowReports.size() > 8)
+            m_cognitiveShadowReports.removeFirst();
+    }
+
     registerActionEvidence(evidence, intent.value("evidence").toObject(), "activity_ref", "draft");
     QJsonObject expressionIntent = intent;
     expressionIntent.insert(QStringLiteral("request_id"), requestId);
@@ -5686,7 +5871,8 @@ QJsonObject LLMService::readConsultedMatters() const
     if (!config.getMemoryPolicyConfig().longTermMemoryEnabled || config.isBlindZone(m_run.meta.channel, m_run.meta.sessionId))
         return {};
     QStringList keys;
-    const auto rows = m_memoryManager->currentUnderstanding(m_run.meta, m_run.input, &keys, m_run.consultedKeys, true);
+    const auto rows = m_memoryManager->currentUnderstanding(m_run.meta, m_run.input, &keys, m_run.consultedKeys, true,
+        m_memoryManager->localMatterScope(m_run.meta));
     QJsonObject records;
     for (qsizetype i = 0; i < keys.size(); ++i) {
         auto record = rows.at(i).toObject();

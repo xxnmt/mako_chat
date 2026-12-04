@@ -92,7 +92,8 @@ public:
     // Internal consideration of this speaker's retained observations. Never serialize
     // these records directly into the audience-facing prompt.
     QJsonArray internalMatters(const RequestMeta &meta, const QStringList &terms,
-                               const QStringList &historyOf = {}) const;
+                               const QStringList &historyOf = {}, bool localOnly = false) const;
+    bool localMatterScope(const RequestMeta &audience) const;
     QJsonArray currentUnderstanding(const RequestMeta &audience, const QString &input,
                                     QStringList *keys = nullptr, const QStringList &only = {},
                                     bool includeAudiencePrivate = false, bool localOnly = false) const;
@@ -115,9 +116,9 @@ public:
                                      int *queried=nullptr,int *eligible=nullptr) const;
     // 她自己的理解：matter_revision 最新 understanding + reflection note。
     QJsonArray recentInferences(const QString &subject,int limit=8,
-                                int *queried=nullptr,int *eligible=nullptr) const;
+                                int *queried=nullptr,int *eligible=nullptr,const RequestMeta *local=nullptr) const;
     // 自发动机：open concern + active thought（ref/kind/summary/version）。
-    QJsonArray currentMotivations(int limit=8,int *queried=nullptr,int *eligible=nullptr) const;
+    QJsonArray currentMotivations(int limit=8,int *queried=nullptr,int *eligible=nullptr,const RequestMeta *local=nullptr) const;
     // 真实委托：目标 channel/session 匹配的 pending reminder。
     QJsonArray activeCommitments(const QString &channel,const QString &session,
                                  int limit=8,int *queried=nullptr,int *eligible=nullptr) const;

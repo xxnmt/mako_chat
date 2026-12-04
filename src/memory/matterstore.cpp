@@ -110,7 +110,7 @@ QJsonArray MemoryManager::matterHeads(const QString &subject, const QStringList 
 }
 
 QJsonArray MemoryManager::internalMatters(const RequestMeta &meta, const QStringList &terms,
-                                          const QStringList &historyOf) const
+                                          const QStringList &historyOf, bool localOnly) const
 {
     auto &config = ConfigManager::instance();
     const auto policy = config.getMemoryPolicyConfig();
@@ -125,7 +125,7 @@ QJsonArray MemoryManager::internalMatters(const RequestMeta &meta, const QString
             SELECT r.*,s.reported,s.channel,s.session,s.input,
                    row_number() OVER(PARTITION BY matter ORDER BY version DESC) pos
             FROM matter_revision r JOIN cognitive_source s ON s.id=r.source
-            WHERE s.subject=:subject
+            WHERE s.subject=:subject AND (:cross OR (s.channel=:channel AND s.session=:session))
               AND (:heads OR matter IN (SELECT value FROM json_each(:matters)))
         )
         SELECT matter,version,topic,quote,kind,status,understanding,event_time,reported,channel,session,input,source,recorded,semantics
@@ -135,6 +135,9 @@ QJsonArray MemoryManager::internalMatters(const RequestMeta &meta, const QString
             version DESC,matter LIMIT 32
     )");
     q.bindValue(":subject",meta.subject);
+    q.bindValue(":cross",!localOnly);
+    q.bindValue(":channel",meta.channel);
+    q.bindValue(":session",meta.sessionId);
     q.bindValue(":heads",historyOf.isEmpty());
     q.bindValue(":depth",historyOf.isEmpty() ? 1 : 8);
     q.bindValue(":matters",QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(historyOf)).toJson(QJsonDocument::Compact)));

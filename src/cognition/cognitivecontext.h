@@ -401,7 +401,8 @@ bool evidenceRefMatches(const CognitiveEvidence &evidence, const QString &ref);
 CognitiveProjectionOptions foregroundProjectionOptions(
     bool ownerPrivate, int snapshotBudgetBytes, const QList<HistoryTurn> &history,
     const RecentContextBundle &recent, const QString &currentInput,
-    const QJsonArray &concerns, const QJsonArray &activities, const QJsonArray &reminders);
+    const QJsonArray &concerns, const QJsonArray &activities, const QJsonArray &reminders,
+    const QJsonArray &understanding = {});
 CognitiveProjectionOptions reviewProjectionOptions(
     const QJsonObject &thread, const QString &kind, qlonglong id, int version,
     bool ownerPrivate, int snapshotBudgetBytes);

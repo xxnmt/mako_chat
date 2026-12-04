@@ -284,6 +284,7 @@ CognitiveSnapshot CognitiveSnapshotBuilder::build(const RequestMeta &meta, const
     recordDomain(domainName("self_expressions"), selfExpressionsQueried,
                  int(snapshot.selfExpressions.size()), true);
 
+    const RequestMeta *local = (groupAudience || m_memory->localMatterScope(meta)) ? &meta : nullptr;
     int inferencesQueried = 0;
     // OpenWake 内部记录放在最前：按“每个非空域至少保留 1 条”裁剪时优先生效，
     // 保证后续前台/后台快照总能看到她最近的内部唤醒记录（仅 owner-private 构建）。
@@ -292,7 +293,7 @@ CognitiveSnapshot CognitiveSnapshotBuilder::build(const RequestMeta &meta, const
         snapshot.inferences.append(wakeFact(row));
     }
     for (const auto &value : m_memory->recentInferences(storedSubject, kDomainLimit,
-                                                        &inferencesQueried, nullptr)) {
+                                                        &inferencesQueried, nullptr, local)) {
         if (snapshot.inferences.size() >= kDomainLimit) break;
         const auto row = value.toObject();
         CognitiveFactRef fact;
@@ -340,7 +341,7 @@ CognitiveSnapshot CognitiveSnapshotBuilder::build(const RequestMeta &meta, const
             snapshot.motivations.append(motivation);
         }
         for (const auto &value : m_memory->currentMotivations(kDomainLimit,
-                                                              &motivationsQueried, nullptr)) {
+                                                              &motivationsQueried, nullptr, local)) {
             if (snapshot.motivations.size() >= kDomainLimit) break;
             const auto row = value.toObject();
             SelfMotivation motivation;

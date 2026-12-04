@@ -1,9 +1,9 @@
 # 架构与当前实现
 
-> 更新于 2026-11-21。检索运行与验证记录见 [P5 交接](RETRIEVAL_REFACTOR_STATUS.md)。
+> 更新于 2026-12-04。检索运行与验证记录见 [P5 交接](RETRIEVAL_REFACTOR_STATUS.md)；C4 上下文收敛见 [R12-C4 报告](R12_C4_REPORT.md)。
 > 先读 [当前状态](STATUS.md)；后续任务见 [开发路线图](ROADMAP.md)；入口见 [文档索引](README.md)。
 > 本文只描述当前实现。文中 PR/R3 编号是历史工作包，不代表当前路线图。
-> 当前表达请求直接接收统一检索返回的证据、场景与当前认识，可按需调用记忆工具。
+> 当前表达请求直接接收当前认识、短期历史和近期场景；工具可用时由主模型按需调用记忆工具，无工具兼容路径才执行旧历史自动检索。
 
 ## 组件与职责
 
@@ -32,7 +32,7 @@ v22 回顾先经 MemoryRetrievalService 检索来源轮次之前的主人发言�
 | 模型调用 | 提示组装、内部判断、聊天工具循环、重试、后台提取与回顾 | llmservice.* |
 | 提示组装 | 按当前场景组装身份、会话历史与不可信记忆资料 | promptassembler.* |
 | 数据存储 | SQLite 迁移、对话、事件、人物、摘要、事实、认识与念头 | memorymanager.*、historyturn.h |
-| 按需检索 | recall/read 协议、时间解析、执行与概览；legacy Planner 保留 | memoryrecalltool.*、memoryexecutor.*、memoryagent.*、memoryoverview.* |
+| 按需检索 | recall/read 协议、时间解析、执行与概览；独立 Legacy Planner 已退役 | memoryrecalltool.*、memoryexecutor.*、memoryagent.*、memoryoverview.* |
 | 时间语义 | 时间框架、范围、节日与时区解析 | memorytimeframe.*、memorytimerange.*、timeframeresolver.*、festivalcalendar.* |
 | 群记忆整理 | 获准入站事件分段、后台摘要与 claims | raweventprocessor.*、interactionsegmenter.* |
 | 授权与输出 | 入站留存、来源策略、claims 授权、敏感过滤与输出检查 | memorypolicy.*、memorysourcepolicy.*、memoryaccesspolicy.*、memoryoutputguard.* |
@@ -47,7 +47,7 @@ v22 回顾先经 MemoryRetrievalService 检索来源轮次之前的主人发言�
 
 ## 正常对话路径
 
-渠道输入经 SessionRouter 生成 RequestMeta 后，AppController 将输入交给 CognitiveCoordinator，由它保存输入并排入前台队列。实际启动时重读当前会话历史，再调用 LLMService。LLMService 先准备跨渠道证据，再组装最终上下文并进入聊天及记忆工具循环。前台结果携带对应输入和元数据，AppController 将正文交给原渠道，协调器在渠道交接时回填对应输入行，控制器按阈值触发后台记忆提取。
+渠道输入经 SessionRouter 生成 RequestMeta 后，AppController 将输入交给 CognitiveCoordinator，由它保存输入并排入前台队列。实际启动时重读当前会话历史，再调用 LLMService。LLMService 先准备当前认识、短期历史和近期场景；工具路径把旧历史回忆交给主模型，兼容路径才执行自动检索，然后组装最终上下文。前台结果携带对应输入和元数据，AppController 将正文交给原渠道，协调器在渠道交接时回填对应输入行，控制器按阈值触发后台记忆提取。
 
 LLMService 仍保留单份活动请求状态，当前应用依靠前台串行队列保证其调用边界。成功结果携带上下文不等于服务已支持任意并发调用。MemoryAgent 的结果及失败带请求 ID；主网络回复校验运行代次。原生工具拒绝时可回退 JSON Envelope，输出异常与空回复执行有限重试。
 
@@ -55,7 +55,7 @@ Pet 走语音合成和音频 sink，QQ 走文本发送。QQ 情绪可按配置�
 
 ## 记忆与持久化
 
-当前 SQLite user_version 为 16。基础表包括 chat_history、character_profile、episodic_memory、long_term_summary、relationship_state；多渠道之后增加 raw_events、memory_cursor、interactions、人物身份、claims 和群成员关系。完整字段以 MemoryManager::initDatabase 为准，v10 在 chat_history 中增加 state_updates、thought、thought_version、thought_result、review_after，并增加 thought_review_log 与索引；v15 增加 memory_chunks、memory_chunk_sources、memory_embeddings、memory_index_state。
+当前 SQLite user_version 为 33。基础表包括 chat_history、character_profile、episodic_memory、long_term_summary、relationship_state；多渠道之后增加 raw_events、memory_cursor、interactions、人物身份、claims 和群成员关系。完整字段以 MemoryManager::initDatabase 为准，v15 增加检索块与向量索引，后续版本增加事项修订、行动提案、Outbox、投递账本和认知活动状态。
 
 会话短期历史按 channel/session_id 分桶。稳定档案和关系可内联；tool 模式下历史事实主要按需检索。统一检索证据与 currentUnderstanding 另行接入最终请求前的上下文准备。原始事件、聊天轮次和派生证据有各自删除边界，删除聊天记录不会自动删除独立 raw_events。
 
