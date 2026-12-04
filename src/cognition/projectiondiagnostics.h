@@ -1,0 +1,93 @@
+#pragma once
+
+#include "cognitivecontext.h"
+#include <QDebug>
+#include <functional>
+
+inline CognitiveProjectionStats measureProjection(
+    const QJsonArray &messages, const CognitiveContext &shadowContext,
+    const CognitiveProjectionOptions &options, const CognitiveProjection &projection,
+    const QStringList &refs, const std::function<bool(const QString &)> &resolves,
+    int resolved, int promptChars, int promptBytes, const ShadowComparison &comparison)
+{
+    int inputChars = 0;
+    int inputBytes = 0;
+    QStringList finalContents;
+    for (const auto &value : messages) {
+        const QString content = value.toObject().value(QStringLiteral("content")).toString();
+        inputChars += content.size();
+        inputBytes += content.toUtf8().size();
+        finalContents.append(content);
+    }
+    const auto evidenceByKey = [&shadowContext](const QString &key) -> const CognitiveEvidence * {
+        for (const auto &evidence : shadowContext.evidence) {
+            if (evidence.identity.stableKey() == key) return &evidence;
+        }
+        return nullptr;
+    };
+    const auto textVisibleInFinal = [&finalContents](const QString &text) {
+        if (text.trimmed().isEmpty()) return true;
+        for (const QString &content : finalContents)
+            if (content.contains(text)) return true;
+        return false;
+    };
+    // A：引用出现次数（分母）与服务端解析（分子）分开。
+    int refOccurrences = 0;
+    int aResolvedOccurrences = 0;
+    int dAuthorizedOccurrences = 0;
+    for (const QString &ref : refs) {
+        int occurrences = 0;
+        for (const QString &content : finalContents)
+            occurrences += int(content.count(ref));
+        if (occurrences <= 0) occurrences = 1; // 引用出现在投影结构里至少一次
+        refOccurrences += occurrences;
+        if (resolves(ref)) aResolvedOccurrences += occurrences;
+        for (const auto &evidence : shadowContext.evidence) {
+            if (evidenceRefMatches(evidence, ref)) {
+                dAuthorizedOccurrences += occurrences;
+                break;
+            }
+        }
+    }
+    // B：只有记录了实际承载来源且正文确实出现在最终输入，才允许 dedup。
+    int bVisible = 0;
+    int bInvalid = 0;
+    QStringList invalidDedup;
+    for (const QString &key : projection.refOnlyKeys) {
+        const QString source = options.serializedSources.value(key);
+        const auto *evidence = evidenceByKey(key);
+        const bool sourceRecorded = !source.isEmpty()
+            || projection.dedupSources.contains(key);
+        if (sourceRecorded && evidence && textVisibleInFinal(evidence->text)) {
+            ++bVisible;
+        } else {
+            ++bInvalid;
+            if (invalidDedup.size() < 8) invalidDedup.append(key);
+        }
+    }
+    if (!invalidDedup.isEmpty()) {
+        qWarning().noquote() << "[Cognitive][Actual] invalid dedup (body not visible):"
+                             << invalidDedup.join(QLatin1Char(','));
+    }
+    CognitiveProjectionStats stats = projection.stats;
+    stats.baselineChars = promptChars;
+    stats.baselineBytes = promptBytes;
+    stats.inputChars = inputChars;
+    stats.inputBytes = inputBytes;
+    stats.savedChars = promptChars - inputChars;
+    stats.savedBytes = promptBytes - inputBytes;
+    stats.refsEmitted = int(refs.size());
+    stats.refsResolved = resolved;
+    stats.refsUnresolved = int(refs.size()) - resolved;
+    stats.aRefsTotal = refOccurrences;
+    stats.aRefsResolved = aResolvedOccurrences;
+    stats.bRefsTotal = int(projection.refOnlyKeys.size());
+    stats.bRefsVisible = bVisible;
+    stats.bRefsInvalid = bInvalid;
+    stats.dRefsTotal = refOccurrences;
+    stats.dRefsAuthorized = dAuthorizedOccurrences;
+    stats.refOccurrences = refOccurrences;
+    stats.privacyFiltered = comparison.privacyFiltered;
+    stats.privacyLeaks = comparison.privacyLeaks;
+    return stats;
+}

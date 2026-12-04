@@ -1,4 +1,5 @@
 #include "cognitivecontext.h"
+#include "historyprojection.h"
 
 #include "configmanager.h"
 
@@ -1246,7 +1247,7 @@ void CognitiveContextBuilder::ingestHistory(CognitiveContext &context,
     for (const HistoryTurn &turn : request.history) {
         const QDateTime at = turn.timestamp.isValid() ? turn.timestamp.toUTC()
                                                       : context.time.nowUtc;
-        if (!turn.userInput.isEmpty() && turn.id > 0) {
+        if (HistoryProjection::hasUserMessage(turn) && turn.id > 0) {
             CognitiveEvidence evidence;
             evidence.identity = evidenceIdentityForRef(QStringLiteral("chat/%1").arg(turn.id),
                                                        QString(), 0, QStringLiteral("user_statement"));
@@ -1260,13 +1261,14 @@ void CognitiveContextBuilder::ingestHistory(CognitiveContext &context,
             evidence.purpose = QStringLiteral("history");
             evidence.usages.append(QStringLiteral("history:user"));
             evidence.modelHandles.append(QStringLiteral("chat/%1").arg(turn.id));
-            evidence.text = truncateText(turn.userInput, 512);
+            evidence.text = turn.userInput.left(512);
             evidence.time.eventAtUtc = at;
             evidence.time.reportedAtUtc = at;
             evidence.time.eventTimeUnknown = false;
             addEvidence(context, evidence, nullptr);
         }
-        if (!turn.rawReply.trimmed().isEmpty() && turn.id > 0) {
+        const QString replyBody = HistoryProjection::replyBody(turn.rawReply);
+        if (!replyBody.isEmpty() && turn.id > 0) {
             CognitiveEvidence evidence;
             evidence.identity = evidenceIdentityForRef(QStringLiteral("reply/%1").arg(turn.id));
             evidence.kind = EvidenceKind::AssistantExpression;
@@ -1279,7 +1281,7 @@ void CognitiveContextBuilder::ingestHistory(CognitiveContext &context,
             evidence.purpose = QStringLiteral("history");
             evidence.usages.append(QStringLiteral("history:assistant"));
             evidence.modelHandles.append(QStringLiteral("reply/%1").arg(turn.id));
-            evidence.text = truncateText(turn.rawReply, 512);
+            evidence.text = replyBody.left(512);
             evidence.time.eventAtUtc = at;
             evidence.time.reportedAtUtc = at;
             evidence.time.eventTimeUnknown = false;
@@ -2403,7 +2405,6 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
     projection.stats.snapshotBudgetBytes = options.snapshotBudgetBytes;
 
     // 已由更原始/更权威消息完整序列化的身份：任何位置再次出现时只给引用。
-    QSet<QString> renderedStable = options.alreadySerialized;
     QHash<QString, QString> privateFullSources; // 本投影中私密证据完整行承载的身份
     int duplicateCount = 0;
     for (const auto &evidence : context.evidence) {
@@ -2451,7 +2452,7 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
             item.insert(QStringLiteral("ref"), evidence.identity.displayRef());
             item.insert(QStringLiteral("source_kind"), evidence.identity.sourceKind);
             const QString stableKey = evidence.identity.stableKey();
-            const QString dedupSource = options.serializedSources.value(stableKey);
+            const QString dedupSource = options.serializedSource(evidence);
             if (!dedupSource.isEmpty()) {
                 // 去重：只有服务端记录了“正文在最终输入中的实际来源”才允许；
                 // 只去重复正文，保留来源/时间/说话人/可见性等必要字段。
@@ -2473,8 +2474,8 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
                 projection.stats.dedupSavedChars += evidence.text.size();
             } else {
                 item.insert(QStringLiteral("text"), truncateText(evidence.text, 400));
-                renderedStable.insert(stableKey);
-                privateFullSources.insert(stableKey, QStringLiteral("private_evidence"));
+                if (item.value(QStringLiteral("text")).toString() == evidence.text)
+                    privateFullSources.insert(stableKey, QStringLiteral("private_evidence"));
                 projection.fullKeys.append(stableKey);
                 ++projection.stats.fullRows;
             }
@@ -2495,7 +2496,7 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
             QJsonArray rows = domains.value(domain);
             if (rows.size() >= 8) break;
             const QString stableKey = evidence.identity.stableKey();
-            QString dedupSource = options.serializedSources.value(stableKey);
+            QString dedupSource = options.serializedSource(evidence);
             if (dedupSource.isEmpty()) dedupSource = privateFullSources.value(stableKey);
             if (!dedupSource.isEmpty()) {
                 bool structuredKept = false;
@@ -2511,7 +2512,6 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
                 const QJsonObject row = projectionFullRow(evidence, domain,
                                                           projectionDomainCap(domain));
                 rows.append(row);
-                renderedStable.insert(stableKey);
                 projection.fullKeys.append(stableKey);
                 ++projection.stats.fullRows;
                 projection.stats.domainKept[domain] += 1;
@@ -2792,14 +2792,17 @@ CognitiveProjectionOptions foregroundProjectionOptions(
     options.snapshotBudgetBytes = snapshotBudgetBytes;
     for (const HistoryTurn &turn : history) {
         if (turn.id <= 0) continue;
-        options.markSerialized(
-            evidenceIdentityForRef(QStringLiteral("chat/%1").arg(turn.id), QString(), 0,
-                                   QStringLiteral("user_statement")).stableKey(),
-            QStringLiteral("history:user"));
-        if (!turn.rawReply.trimmed().isEmpty()) {
-            options.markSerialized(
-                evidenceIdentityForRef(QStringLiteral("reply/%1").arg(turn.id)).stableKey(),
-                QStringLiteral("history:assistant"));
+        if (HistoryProjection::hasUserMessage(turn)) {
+            const QString key = evidenceIdentityForRef(QStringLiteral("chat/%1").arg(turn.id),
+                QString(), 0, QStringLiteral("user_statement")).stableKey();
+            options.markSerialized(key, QStringLiteral("history:user"));
+            options.historyBodies.insert(key, turn.userInput);
+        }
+        const QString body = HistoryProjection::replyBody(turn.rawReply);
+        if (!body.isEmpty()) {
+            const QString key = evidenceIdentityForRef(QStringLiteral("reply/%1").arg(turn.id)).stableKey();
+            options.markSerialized(key, QStringLiteral("history:assistant"));
+            options.historyBodies.insert(key, body);
         }
     }
     for (const RecentContextItem &item : recent.items) {

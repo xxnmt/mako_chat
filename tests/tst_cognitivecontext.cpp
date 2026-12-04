@@ -96,6 +96,7 @@ class CognitiveContextTest : public QObject
 {
     Q_OBJECT
 private slots:
+    void historyProjectionUsesSpokenBody();
     void identityNormalization();
     void refSpellingEquivalence();
     void sameEventAcrossModulesDedups();
@@ -125,6 +126,35 @@ private slots:
     void t07ReceiptQueryStateDistinguishable();
     void t08LongMultiDomainKeepsRequiredSemantics();
 };
+
+void CognitiveContextTest::historyProjectionUsesSpokenBody()
+{
+    auto request = baseRequest();
+    auto turn = historyTurn(12, "unsent prompt",
+        R"({"sentences":[{"zh_text":"first"},{"zh_text":"second"}],"meta":"private metadata"})", nowUtc());
+    turn.turnKind = "proactive";
+    request.history.append(turn);
+    request.history.append(historyTurn(13, "question", R"({"sentences":[]})", nowUtc()));
+    const auto context = CognitiveContextBuilder(nullptr).buildShadow(request, nullptr);
+    const auto options = foregroundProjectionOptions(true, 4096, request.history, {},
+                                                    {}, {}, {}, {});
+    const auto messages = PromptAssembler::buildHistoryMessages(request.history, request.meta, nullptr);
+    const auto wire = QJsonDocument(messages).toJson();
+    QVERIFY(wire.contains("firstsecond"));
+    QVERIFY(!wire.contains("unsent prompt"));
+    QVERIFY(!wire.contains("private metadata"));
+    int historyCount = 0;
+    for (const auto &evidence : context.evidence) {
+        if (evidence.purpose != "history") continue;
+        ++historyCount;
+        QVERIFY(!options.serializedSource(evidence).isEmpty());
+        QVERIFY(wire.contains(evidence.text.toUtf8()));
+        auto other = evidence;
+        other.text = "other body with same identity";
+        QVERIFY(options.serializedSource(other).isEmpty());
+    }
+    QCOMPARE(historyCount, 2);
+}
 
 void CognitiveContextTest::identityNormalization()
 {
@@ -1101,9 +1131,9 @@ void CognitiveContextTest::projectionOriginKindDoesNotCrossMap()
             QJsonObject{{QStringLiteral("kind"), QStringLiteral("reflection")},
                         {QStringLiteral("owner_statement"), QStringLiteral("来源发言正文")}},
             QStringLiteral("reflection"), sharedId, 1, true, 4096);
-        QVERIFY(options.alreadySerialized.contains(chatKey));
-        QVERIFY(options.alreadySerialized.contains(reflectionKey));
-        QVERIFY(!options.alreadySerialized.contains(wakeKey));
+        QVERIFY(options.serializedSources.contains(chatKey));
+        QVERIFY(options.serializedSources.contains(reflectionKey));
+        QVERIFY(!options.serializedSources.contains(wakeKey));
         QCOMPARE(options.serializedSources.value(chatKey),
                  QStringLiteral("review_thread:source_turn"));
     }
@@ -1118,13 +1148,13 @@ void CognitiveContextTest::projectionOriginKindDoesNotCrossMap()
                              {QStringLiteral("turn"), 7},
                              {QStringLiteral("text"), QStringLiteral("后续更正")}}}}},
             QStringLiteral("concern"), sharedId, 2, true, 4096);
-        QVERIFY(!options.alreadySerialized.contains(chatKey));
-        QVERIFY(!options.alreadySerialized.contains(reflectionKey));
-        QVERIFY(options.alreadySerialized.contains(QStringLiteral("concern|concern/5")));
-        QVERIFY(options.alreadySerialized.contains(QStringLiteral("reflection|reflection/2#note")));
-        QVERIFY(options.alreadySerialized.contains(
+        QVERIFY(!options.serializedSources.contains(chatKey));
+        QVERIFY(!options.serializedSources.contains(reflectionKey));
+        QVERIFY(options.serializedSources.contains(QStringLiteral("concern|concern/5")));
+        QVERIFY(options.serializedSources.contains(QStringLiteral("reflection|reflection/2#note")));
+        QVERIFY(options.serializedSources.contains(
             QStringLiteral("chat|chat/7#user_statement")));
-        QVERIFY(!options.alreadySerialized.contains(wakeKey));
+        QVERIFY(!options.serializedSources.contains(wakeKey));
     }
     {
         const QJsonObject thread{
@@ -1136,10 +1166,10 @@ void CognitiveContextTest::projectionOriginKindDoesNotCrossMap()
                  {QStringLiteral("version"), 1}}}};
         const auto options = reviewProjectionOptions(
             thread, QStringLiteral("open_wake"), sharedId, 1, true, 4096);
-        QVERIFY(options.alreadySerialized.contains(wakeKey));
+        QVERIFY(options.serializedSources.contains(wakeKey));
         // OpenWake 数值 id 不得映射成 chat/reflection 身份。
-        QVERIFY(!options.alreadySerialized.contains(chatKey));
-        QVERIFY(!options.alreadySerialized.contains(reflectionKey));
+        QVERIFY(!options.serializedSources.contains(chatKey));
+        QVERIFY(!options.serializedSources.contains(reflectionKey));
         QCOMPARE(options.serializedSources.value(wakeKey),
                  QStringLiteral("review_thread:open_wake_origin"));
     }
@@ -1151,9 +1181,9 @@ void CognitiveContextTest::projectionOriginKindDoesNotCrossMap()
             {QStringLiteral("activity"), QJsonObject{}}};
         const auto options = reviewProjectionOptions(
             thread, QStringLiteral("activity"), sharedId, 1, true, 4096);
-        QVERIFY(options.alreadySerialized.contains(activityKey));
-        QVERIFY(!options.alreadySerialized.contains(chatKey));
-        QVERIFY(!options.alreadySerialized.contains(reflectionKey));
+        QVERIFY(options.serializedSources.contains(activityKey));
+        QVERIFY(!options.serializedSources.contains(chatKey));
+        QVERIFY(!options.serializedSources.contains(reflectionKey));
         QCOMPARE(options.serializedSources.value(activityKey),
                  QStringLiteral("review_thread:activity"));
     }

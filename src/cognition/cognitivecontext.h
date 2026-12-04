@@ -347,10 +347,18 @@ struct CognitiveProjectionOptions
     QString reviewKind;          // private_review 时：reflection/concern/open_wake/activity
     bool ownerPrivate = true;
     // 已经由更权威/更原始消息完整序列化的身份（stableKey）。投影遇到这些身份时只给 ref。
-    QSet<QString> alreadySerialized;
+    QHash<QString, QString> historyBodies;
     // 该身份在最终实际输入里的来源（history:user / review_thread / current_input ...），
     // 用于 B/C 可见性检查与报告，避免“服务端认为已序列化但实际没有注入”。
     QHash<QString, QString> serializedSources;
+    QString serializedSource(const CognitiveEvidence &evidence) const
+    {
+        const QString key = evidence.identity.stableKey();
+        const auto body = historyBodies.constFind(key);
+        if (body != historyBodies.cend() && !body.value().contains(evidence.text))
+            return {};
+        return serializedSources.value(key);
+    }
     int snapshotBudgetBytes = 4096;
     // 该入口是否真的会注入“跨渠道记忆资料/执行回执”消息块；没有注入时不得把其中的
     // 证据当成“已序列化”，否则会出现服务端认为可见但模型实际看不到的假阳性。
@@ -359,7 +367,6 @@ struct CognitiveProjectionOptions
     void markSerialized(const QString &stableKey, const QString &source)
     {
         if (stableKey.isEmpty()) return;
-        alreadySerialized.insert(stableKey);
         if (!source.isEmpty()) serializedSources.insert(stableKey, source);
     }
 };

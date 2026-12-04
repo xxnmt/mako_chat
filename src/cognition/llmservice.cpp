@@ -1,3 +1,4 @@
+#include "projectiondiagnostics.h"
 #include "evidenceaudit.h"
 #include "expressioncontract.h"
 #include "contactintentvalidation.h"
@@ -1183,7 +1184,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
         if (meta.subject=="user" && meta.persistTurn && options.enabled && meta.channel!=Channel::kQQGroup
             && options.targets.contains(qMakePair(meta.channel,meta.sessionId))) {
             const auto existing=m_memoryManager->pendingReminders(meta);
-            if (shadowEnabled) shadowReminders = existing;
+            if (shadowEnabled || actualEnabled) shadowReminders = existing;
             messagesArray.append(QJsonObject{{"role","system"},{"content",QStringLiteral(
                 "你能在当前私下会话安排未来消息。用户明确委托且你接受时，最终 JSON 必须附 reminder_plan 对象，"
                 "add 数组逐次给出 at、until（带时区的 ISO 日期时间，分别为发送时间和最晚仍有意义时间）及 message（届时实际发送的原话）。"
@@ -1195,7 +1196,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
         }
         const auto understanding = m_memoryManager->currentUnderstanding(
             meta, userInput, &m_run.catalogKeys, {}, true);
-        if (shadowEnabled) shadowUnderstanding = understanding;
+        if (shadowEnabled || actualEnabled) shadowUnderstanding = understanding;
         // 关注：先按当前话题解析"她尚未放下的事"（前台与后台回顾共用同一份解析器），
         // 再退回"最近一条想法"兜底，避免只注入离题的最新一条。
         QJsonArray concerns = m_memoryManager->matchedConcerns(meta, m_run.retrievalTerms, userInput, 0, 2);
@@ -1203,7 +1204,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
             const auto reflection = m_memoryManager->recentPrivateReflection(meta,rankedTurns);
             if (!reflection.isEmpty()) concerns.append(reflection);
         }
-        if (shadowEnabled) shadowConcerns = concerns;
+        if (shadowEnabled || actualEnabled) shadowConcerns = concerns;
         if (!concerns.isEmpty()) {
             QJsonArray providedRefs;
             QJsonArray visibleConcerns;
@@ -1237,7 +1238,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
             const auto activities = m_memoryManager->currentActivitiesForModel(
                 2, meta.channel, meta.sessionId, QStringLiteral("user"),
                 memoryPolicy.longTermMemoryEnabled && meta.longTermMemoryEnabled);
-            if (shadowEnabled) shadowActivities = activities;
+            if (shadowEnabled || actualEnabled) shadowActivities = activities;
             QJsonObject thought;
             if (!activities.isEmpty()) {
                 thought = activities.first().toObject();
@@ -1630,85 +1631,8 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
                                      + QString::fromUtf8(QJsonDocument(projection.receipts)
                                                              .toJson(QJsonDocument::Compact))}});
             }
-            int inputChars = 0;
-            int inputBytes = 0;
-            QStringList finalContents;
-            for (const auto &value : messagesArray) {
-                const QString content = value.toObject().value(QStringLiteral("content")).toString();
-                inputChars += content.size();
-                inputBytes += content.toUtf8().size();
-                finalContents.append(content);
-            }
-            const auto evidenceByKey = [&shadowContext](const QString &key) -> const CognitiveEvidence * {
-                for (const auto &evidence : shadowContext.evidence) {
-                    if (evidence.identity.stableKey() == key) return &evidence;
-                }
-                return nullptr;
-            };
-            const auto textVisibleInFinal = [&finalContents](const QString &text) {
-                if (text.trimmed().isEmpty()) return true;
-                for (const QString &content : finalContents)
-                    if (content.contains(text)) return true;
-                return false;
-            };
-            // A：引用出现次数（分母）与服务端解析（分子）分开。
-            int refOccurrences = 0;
-            int aResolvedOccurrences = 0;
-            int dAuthorizedOccurrences = 0;
-            for (const QString &ref : refs) {
-                int occurrences = 0;
-                for (const QString &content : finalContents)
-                    occurrences += int(content.count(ref));
-                if (occurrences <= 0) occurrences = 1; // 引用出现在投影结构里至少一次
-                refOccurrences += occurrences;
-                if (resolves(ref)) aResolvedOccurrences += occurrences;
-                for (const auto &evidence : shadowContext.evidence) {
-                    if (evidenceRefMatches(evidence, ref)) {
-                        dAuthorizedOccurrences += occurrences;
-                        break;
-                    }
-                }
-            }
-            // B：只有记录了实际承载来源且正文确实出现在最终输入，才允许 dedup。
-            int bVisible = 0;
-            int bInvalid = 0;
-            QStringList invalidDedup;
-            for (const QString &key : projection.refOnlyKeys) {
-                const QString source = options.serializedSources.value(key);
-                const auto *evidence = evidenceByKey(key);
-                const bool sourceRecorded = !source.isEmpty()
-                    || projection.dedupSources.contains(key);
-                if (sourceRecorded && evidence && textVisibleInFinal(evidence->text)) {
-                    ++bVisible;
-                } else {
-                    ++bInvalid;
-                    if (invalidDedup.size() < 8) invalidDedup.append(key);
-                }
-            }
-            if (!invalidDedup.isEmpty()) {
-                qWarning().noquote() << "[Cognitive][Actual] invalid dedup (body not visible):"
-                                     << invalidDedup.join(QLatin1Char(','));
-            }
-            CognitiveProjectionStats stats = projection.stats;
-            stats.baselineChars = promptChars;
-            stats.baselineBytes = promptBytes;
-            stats.inputChars = inputChars;
-            stats.inputBytes = inputBytes;
-            stats.savedChars = promptChars - inputChars;
-            stats.savedBytes = promptBytes - inputBytes;
-            stats.refsEmitted = int(refs.size());
-            stats.refsResolved = resolved;
-            stats.refsUnresolved = int(refs.size()) - resolved;
-            stats.aRefsTotal = refOccurrences;
-            stats.aRefsResolved = aResolvedOccurrences;
-            stats.bRefsTotal = int(projection.refOnlyKeys.size());
-            stats.bRefsVisible = bVisible;
-            stats.bRefsInvalid = bInvalid;
-            stats.dRefsTotal = refOccurrences;
-            stats.dRefsAuthorized = dAuthorizedOccurrences;
-            stats.refOccurrences = refOccurrences;
-            stats.privacyFiltered = comparison.privacyFiltered;
-            stats.privacyLeaks = comparison.privacyLeaks;
+            auto stats = measureProjection(messagesArray, shadowContext, options, projection, refs,
+                                           resolves, resolved, promptChars, promptBytes, comparison);
             stats.modelRequests = m_modelRequestCount;
             report.insert(QStringLiteral("actual_mode"), true);
             report.insert(QStringLiteral("projection"), stats.toJson());
@@ -3169,83 +3093,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                                 QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
                                             {QStringLiteral("content"), projection.unifiedTimeBlock}});
             }
-            int inputChars = 0;
-            int inputBytes = 0;
-            QStringList finalContents;
-            for (const auto &value : messages) {
-                const QString content = value.toObject().value(QStringLiteral("content")).toString();
-                inputChars += content.size();
-                inputBytes += content.toUtf8().size();
-                finalContents.append(content);
-            }
-            const auto evidenceByKey = [&shadowContext](const QString &key) -> const CognitiveEvidence * {
-                for (const auto &evidence : shadowContext.evidence) {
-                    if (evidence.identity.stableKey() == key) return &evidence;
-                }
-                return nullptr;
-            };
-            const auto textVisibleInFinal = [&finalContents](const QString &text) {
-                if (text.trimmed().isEmpty()) return true;
-                for (const QString &content : finalContents)
-                    if (content.contains(text)) return true;
-                return false;
-            };
-            int refOccurrences = 0;
-            int aResolvedOccurrences = 0;
-            int dAuthorizedOccurrences = 0;
-            for (const QString &ref : refs) {
-                int occurrences = 0;
-                for (const QString &content : finalContents)
-                    occurrences += int(content.count(ref));
-                if (occurrences <= 0) occurrences = 1;
-                refOccurrences += occurrences;
-                if (resolves(ref)) aResolvedOccurrences += occurrences;
-                for (const auto &evidence : shadowContext.evidence) {
-                    if (evidenceRefMatches(evidence, ref)) {
-                        dAuthorizedOccurrences += occurrences;
-                        break;
-                    }
-                }
-            }
-            int bVisible = 0;
-            int bInvalid = 0;
-            QStringList invalidDedup;
-            for (const QString &key : projection.refOnlyKeys) {
-                const QString source = options.serializedSources.value(key);
-                const auto *evidence = evidenceByKey(key);
-                const bool sourceRecorded = !source.isEmpty()
-                    || projection.dedupSources.contains(key);
-                if (sourceRecorded && evidence && textVisibleInFinal(evidence->text)) {
-                    ++bVisible;
-                } else {
-                    ++bInvalid;
-                    if (invalidDedup.size() < 8) invalidDedup.append(key);
-                }
-            }
-            if (!invalidDedup.isEmpty()) {
-                qWarning().noquote() << "[Cognitive][Actual] invalid dedup (review):"
-                                     << invalidDedup.join(QLatin1Char(','));
-            }
-            CognitiveProjectionStats stats = projection.stats;
-            stats.baselineChars = promptChars;
-            stats.baselineBytes = promptBytes;
-            stats.inputChars = inputChars;
-            stats.inputBytes = inputBytes;
-            stats.savedChars = promptChars - inputChars;
-            stats.savedBytes = promptBytes - inputBytes;
-            stats.refsEmitted = int(refs.size());
-            stats.refsResolved = resolved;
-            stats.refsUnresolved = int(refs.size()) - resolved;
-            stats.aRefsTotal = refOccurrences;
-            stats.aRefsResolved = aResolvedOccurrences;
-            stats.bRefsTotal = int(projection.refOnlyKeys.size());
-            stats.bRefsVisible = bVisible;
-            stats.bRefsInvalid = bInvalid;
-            stats.dRefsTotal = refOccurrences;
-            stats.dRefsAuthorized = dAuthorizedOccurrences;
-            stats.refOccurrences = refOccurrences;
-            stats.privacyFiltered = comparison.privacyFiltered;
-            stats.privacyLeaks = comparison.privacyLeaks;
+            auto stats = measureProjection(messages, shadowContext, options, projection, refs,
+                                           resolves, resolved, promptChars, promptBytes, comparison);
             stats.modelRequests = m_modelRequestCount;
             report.insert(QStringLiteral("actual_mode"), true);
             report.insert(QStringLiteral("projection"), stats.toJson());

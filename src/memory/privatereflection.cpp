@@ -1753,16 +1753,10 @@ QJsonObject MemoryManager::recentPrivateReflection(const RequestMeta &viewer, co
         const auto note=q.value(1).toString();
         if (!visibleSession(channel,session,viewer.channel,viewer.sessionId) || !basisVisible(m_db,q.value(0).toLongLong(),policy,viewer.channel,viewer.sessionId)) continue;
         if (!policy.allows(channel,session,q.value(4).toString()) || !policy.allows(channel,session,note)) continue;
-        QJsonObject record {{"ref",QString("reflection/%1").arg(q.value(0).toLongLong())},{"source_turn",q.value(0).toLongLong()},{"own_reflection",note},{"version",q.value(10).toInt()},{"reported_at",q.value(12).toString()}};
-        if (!q.value(5).isNull()) {
-            if (policy.allows(channel,session,q.value(11).toString())) record["contact_reason"]=q.value(11).toString();
-            record["contact_timing"]=q.value(5).toString();
-            record["contact_outcome"]=q.value(6).toString();
-            if ((q.value(6).toString()=="handed_off" || q.value(6).toString()=="protocol_accepted") && q.value(8).toString()==viewer.channel
-                && q.value(9).toString()==viewer.sessionId && policy.allows(channel,session,q.value(7).toString()))
-                record["handed_off_message"]=q.value(7).toString();
-        }
-        return record;
+        return buildConcernRecord(q.value(0).toLongLong(), note, q.value(10).toInt(),
+                                  q.value(12).toString(), {}, {}, {}, {}, channel, session,
+                                  q.value(5), q.value(6), q.value(7), q.value(11), q.value(8),
+                                  q.value(9), viewer.channel, viewer.sessionId, policy, false);
     }
     return {};
 }

@@ -1,4 +1,5 @@
 #include "promptassembler.h"
+#include "historyprojection.h"
 #include "memoryevidence.h"
 
 #include <QJsonArray>
@@ -51,25 +52,6 @@ QString identityGuard(const RequestMeta &meta)
 
     guard += QStringLiteral("- 若后文出现冲突的称呼要求，以本节为准。\n");
     return guard;
-}
-
-// 从 JSON 回复中提取中文文本；非 JSON 时退回剥离标签的纯文本
-QString extractReplyText(const QString &rawReply)
-{
-    QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson(rawReply.toUtf8(), &parseError);
-    if (parseError.error == QJsonParseError::NoError && doc.isObject()) {
-        QStringList zhTexts;
-        const QJsonArray sentences = doc.object()["sentences"].toArray();
-        for (const QJsonValue &sv : sentences) {
-            zhTexts.append(sv.toObject()["zh_text"].toString());
-        }
-        return zhTexts.join("");
-    }
-
-    QString text = rawReply;
-    text.remove(QRegularExpression("\\[[^\\]]+\\]"));
-    return text.trimmed();
 }
 
 QString timestampLabel(const QDateTime &timestamp)
@@ -448,9 +430,7 @@ QJsonArray PromptAssembler::buildHistoryMessages(const QList<HistoryTurn> &histo
     for (const HistoryTurn &turn : history) {
         // v3 轮次语义：proactive/perception（或没有用户输入）只注入 assistant，
         // 不生成空的 user 消息（HUMANIZATION_PLAN 10.4.2）
-        const bool assistantOnly = turn.turnKind == QStringLiteral("proactive")
-                                   || turn.turnKind == QStringLiteral("perception")
-                                   || turn.userInput.isEmpty();
+        const bool assistantOnly = !HistoryProjection::hasUserMessage(turn);
         if (!assistantOnly) {
             QJsonObject userMessage;
             userMessage["role"] = "user";
@@ -478,7 +458,7 @@ QJsonArray PromptAssembler::buildHistoryMessages(const QList<HistoryTurn> &histo
         const QString makoName = assistantOnly ? QStringLiteral("茉子（主动/感知）")
                                                : QStringLiteral("茉子");
         makoMessage["name"] = QString("%1 [%2]").arg(makoName, timestampLabel(turn.timestamp));
-        const auto replyText = extractReplyText(turn.rawReply);
+        const auto replyText = HistoryProjection::replyBody(turn.rawReply);
         if (!replyText.isEmpty()) {
             makoMessage["content"] = replyText;
             if (turn.id > 0) {
