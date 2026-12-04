@@ -805,19 +805,24 @@ QJsonObject MemoryManager::concernReviewContext(qint64 turn,int version) const
                                  {"reported_at",sinceQuery.value(4).toString()}});
         if (since.size()>=6) break;
     }
-    // 相关事项的最新认识：只用最新一条 revision，历史版本由 matter 表自己维护。
+    // 按本次回顾的会话选择最新可见修订，与前台读取使用同一权限口径。
     QJsonObject matter;
     if (!matterName.isEmpty()) {
-        QSqlQuery matterQuery(m_db);
-        matterQuery.prepare("SELECT r.topic,r.status,r.understanding,s.reported FROM matter_revision r "
-                            "JOIN cognitive_source s ON s.id=r.source WHERE r.matter=? "
-                            "ORDER BY r.version DESC LIMIT 1");
-        matterQuery.addBindValue(matterName);
-        if (matterQuery.exec() && matterQuery.next())
-            matter=QJsonObject{{"topic",matterQuery.value(0).toString()},
-                               {"status",matterQuery.value(1).toString()},
-                               {"understanding",matterQuery.value(2).toString()},
-                               {"reported",matterQuery.value(3).toString()}};
+        RequestMeta audience;
+        audience.subject = QStringLiteral("user");
+        audience.channel = channel;
+        audience.sessionId = session;
+        if (channel == Channel::kQQPrivate) audience.actorId = session;
+        const auto visible = currentUnderstanding(audience, {}, nullptr, {matterName}, true,
+                                                  localMatterScope(audience));
+        if (!visible.isEmpty()) {
+            const auto current = visible.first().toObject();
+            matter = QJsonObject{{"topic",current.value("topic")},
+                                 {"status",current.value("status")},
+                                 {"understanding",current.value("understanding")},
+                                 {"quote",current.value("quote")},
+                                 {"reported",current.value("reported_at")}};
+        }
     }
     // 时间概念分离：next_check_at 是茉子自己排的"再检查时间"，不是与主人的约定。
     // 键名改成 own_next_review_at 并配一句说明，避免模型把它当成"约定时间到了"而现在联系。

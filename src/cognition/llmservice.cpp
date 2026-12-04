@@ -3084,6 +3084,34 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     reviewMeta.channel = thread.value(QStringLiteral("source_channel")).toString();
     reviewMeta.sessionId = thread.value(QStringLiteral("source_session")).toString();
     reviewMeta.longTermMemoryEnabled = true;
+    // 没有来源会话的内部唤醒以桌宠为默认私下场景，避免关闭跨渠道后读取整个私聊域。
+    if (reviewMeta.channel.isEmpty()
+        && !ConfigManager::instance().getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
+        reviewMeta.channel = Channel::kPet;
+        reviewMeta.sessionId = Channel::kDefaultSession;
+    }
+    if (actualEnabled && m_memoryManager && modelThread.value("matter").toObject().isEmpty()) {
+        RequestMeta audience = reviewMeta;
+        if (audience.channel.isEmpty()) {
+            audience.channel = Channel::kPet;
+            audience.sessionId = Channel::kDefaultSession;
+        }
+        if (audience.channel == Channel::kQQPrivate) audience.actorId = audience.sessionId;
+        QString topic = modelThread.value("owner_statement").toString();
+        if (topic.isEmpty()) topic = modelThread.value("concern").toObject().value("topic").toString();
+        const auto visible = m_memoryManager->currentUnderstanding(audience, topic, nullptr, {}, true,
+                                                                    m_memoryManager->localMatterScope(audience));
+        QJsonArray current;
+        for (const auto &item : visible) {
+            if (current.size() == 4) break;
+            current.append(item);
+        }
+        if (!current.isEmpty()) {
+            modelThread.insert("current_understanding", current);
+            instruction += QStringLiteral(" current_understanding 是按本次会话权限读取的最新事项认识；"
+                                          "较早原话、回顾和关注可能描述已经改变的情况。");
+        }
+    }
     QString reviewTrigger = QStringLiteral("reflection/%1").arg(id);
     if (kind == QStringLiteral("concern")) {
         const auto concernRef =

@@ -211,11 +211,11 @@ public:
         });
     }
 
-    void respond(int index, const QString &content)
+    void respond(int index, const QString &content, const QString &finish = QStringLiteral("stop"))
     {
         if (index < 0 || index >= static_cast<int>(sockets.size()) || !sockets.at(index)) return;
         auto *socket = sockets.at(index);
-        const QJsonObject message{{QStringLiteral("finish_reason"), QStringLiteral("stop")},
+        const QJsonObject message{{QStringLiteral("finish_reason"), finish},
                                   {QStringLiteral("message"),
                                    QJsonObject{{QStringLiteral("content"), content}}}};
         const auto payload = QJsonDocument(
@@ -2691,6 +2691,87 @@ private slots:
         QCOMPARE(q.value(0).toString(),QString("no_change"));
     }
 
+    void observationRecoveryDoesNotOverwriteCorrection()
+    {
+        SemanticReviewConfigGuard config;
+        QVERIFY(config.enable());
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("observation-correction.db"));
+        RequestMeta pet;
+        pet.channel = Channel::kPet;
+        pet.sessionId = Channel::kDefaultSession;
+        pet.subject = "user";
+        pet.eventId = pet.runId = "original-plan";
+        const QString original = QStringLiteral("集合地点是甲码头。");
+        const auto proposal = [](const QJsonObject &head, const QString &quote,
+                                 const QString &understanding) {
+            return QJsonObject{{"outcome","updated"},{"changes",QJsonArray{QJsonObject{
+                {"matter",head.value("matter").toString()},{"version",head.value("version").toInt()},
+                {"topic",QStringLiteral("集合地点")},{"quote",quote},{"understanding",understanding},
+                {"kind","self_report"},{"semantics",QJsonObject{
+                    {"lifecycle","planned"},{"certainty","confirmed"},{"temporal_scope","occurrence"},
+                    {"completion_condition",""},{"time_expression",""}}}}}}};
+        };
+        QVERIFY(db.enqueueObservation(pet, original));
+        const auto initial = db.pendingObservation()["source"].toInteger();
+        QVERIFY(db.commitObservation(initial, proposal({}, original, original)));
+        const auto head = db.matterHeads("user").first().toObject();
+        const QString older = QStringLiteral("还是甲码头。");
+        pet.eventId = pet.runId = "old-job";
+        QVERIFY(db.enqueueObservation(pet, older));
+        const auto stale = db.pendingObservation()["source"].toInteger();
+        const auto oldProposal = proposal(head, older, QStringLiteral("过时结论：在甲码头集合"));
+
+        DeferredCompletionServer server;
+        QVERIFY(server.listen());
+        const auto &bodies = server.bodies;
+        const auto staleReply = QString::fromUtf8(QJsonDocument(oldProposal).toJson(QJsonDocument::Compact));
+        LLMService model("test", nullptr, QUrl(QString("http://127.0.0.1:%1/").arg(server.port())));
+        model.setMemoryManager(&db);
+        model.setCognitiveContextActualEnabled(true);
+        model.processObservation();
+        QTRY_COMPARE_WITH_TIMEOUT(bodies.size(), 1, 5000);
+        server.respond(0, staleReply, QStringLiteral("length"));
+        const QString staleRow = QStringLiteral(" FROM cognitive_source WHERE id=%1").arg(stale);
+        QTRY_COMPARE_WITH_TIMEOUT(scalarMemorySql("SELECT attempts" + staleRow), qint64(1), 5000);
+        QSqlQuery sql(QSqlDatabase::database("memory_db_connection"));
+        QVERIFY(sql.exec(QStringLiteral("UPDATE cognitive_source SET due=0 WHERE id=%1").arg(stale)));
+        model.processObservation();
+        QTRY_COMPARE_WITH_TIMEOUT(bodies.size(), 2, 5000);
+        QCOMPARE(QJsonDocument::fromJson(bodies[1]).object()["thinking"].toObject()["type"].toString(),
+                 QStringLiteral("disabled"));
+
+        pet.eventId = pet.runId = "new-correction";
+        const QString corrected = QStringLiteral("集合地点改成乙展馆。");
+        const auto turn = db.recordInput(corrected, pet, true);
+        QVERIFY(turn > 0);
+        QVERIFY(db.recordQuiet(turn, "close"));
+        const auto latest = scalarMemorySql("SELECT max(id) FROM cognitive_source");
+        QVERIFY(latest > stale);
+        const QString current = QStringLiteral("最新结论：在乙展馆集合");
+        QString error;
+        QVERIFY2(db.commitObservation(latest, proposal(head, corrected, current), &error), qPrintable(error));
+        QSignalSpy quiet(&model, &LLMService::replyQuiet);
+        const auto history = db.getHistoryTurn(10, pet.channel, pet.sessionId, 0);
+        model.askDeepSeek(QStringLiteral("恢复期间的集合地点？"), history, pet);
+        QTRY_COMPARE_WITH_TIMEOUT(bodies.size(), 3, 5000);
+        QVERIFY(bodies[2].contains(corrected.toUtf8()));
+        server.respond(2, QStringLiteral(R"({"conversation_action":"close","sentences":[]})"));
+        QTRY_COMPARE_WITH_TIMEOUT(quiet.size(), 1, 5000);
+        server.respond(1, staleReply);
+        QTRY_COMPARE_WITH_TIMEOUT(scalarMemorySql("SELECT attempts" + staleRow), qint64(2), 5000);
+        QCOMPARE(textMemorySql("SELECT last_error" + staleRow), QStringLiteral("base_mismatch"));
+        const auto finalHead = db.matterHeads("user").first().toObject();
+        QCOMPARE(finalHead["version"].toInteger(), latest);
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"), qint64(0));
+        model.askDeepSeek(QStringLiteral("现在的集合地点？"),
+                          db.getHistoryTurn(10, pet.channel, pet.sessionId, 0), pet);
+        QTRY_COMPARE_WITH_TIMEOUT(bodies.size(), 4, 5000);
+        QVERIFY(bodies.last().contains(current.toUtf8()));
+        QVERIFY(!bodies.last().contains("过时结论"));
+        server.respond(3, QStringLiteral(R"({"conversation_action":"close","sentences":[]})"));
+    }
+
     void visionEntersOnlyItsCurrentEvent_data()
     {
         QTest::addColumn<QString>("mode");
@@ -4934,8 +5015,16 @@ private slots:
     // R12-2b：allow_contact=true 时，OpenWake contact 必须先经服务端确定性核验 + 恰好一次
     // semantic verifier（coverage+entailment）通过，再 persist→proposed→verified→commit；
     // 提交只入 Outbox（不直接发送），wake 决策=contact，更不伪造 reflection/chat 行。
+    void openWakeContactVerifiedAndCommitted_data()
+    {
+        QTest::addColumn<QString>("outcome");
+        for (const auto *name : {"accepted", "rejected", "corrected-before-send"})
+            QTest::newRow(name) << QString::fromLatin1(name);
+    }
+
     void openWakeContactVerifiedAndCommitted()
     {
+        QFETCH(QString, outcome);
         OpenWakeConfigGuard config;
         auto openWakeConfig = openWakeTestJson(true, 12, 3);
         openWakeConfig.insert(QStringLiteral("allow_contact"), true);
@@ -5099,14 +5188,57 @@ private slots:
         QCOMPARE(scalarMemorySql(QStringLiteral("SELECT count(*) FROM chat_history")), qint64(0));
 
         // 唯一发送者语义：outbox 领取/结算与回执回写都由既有路径完成。
-        const auto job = db.claimOutbox(QStringLiteral("test"), 60);
-        QCOMPARE(job.value(QStringLiteral("action_key")).toString(), actionKey);
-        QVERIFY(db.settleOutboxAction(actionKey, QStringLiteral("handed_off")));
-        QVERIFY(db.recordActionReceipt(actionKey, QStringLiteral("handed_off"),
-                                       QStringLiteral("ok")));
+        if (outcome == "corrected-before-send") {
+            const auto job = db.claimOutbox(QStringLiteral("test"), 60);
+            QCOMPARE(job.value(QStringLiteral("action_key")).toString(), actionKey);
+            RequestMeta correction;
+            correction.subject = "user";
+            correction.channel = Channel::kPet;
+            correction.sessionId = Channel::kDefaultSession;
+            correction.eventId = correction.runId = "wake-contact-correction";
+            QVERIFY(db.recordInput(QStringLiteral("先不用联系我，计划已经取消。"), correction, true) > 0);
+            const auto fence = db.validateOutboxActionBeforeSend(actionKey);
+            QVERIFY(!fence.value("ok").toBool());
+            QCOMPARE(fence.value("reason").toString(), QStringLiteral("context_epoch_changed"));
+            QVERIFY(db.cancelOutboxAction(actionKey, fence.value("reason").toString()));
+            QVERIFY(db.claimOutbox("test-again", 60).isEmpty());
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM chat_history WHERE turn_kind='proactive'"), qint64(0));
+            return;
+        }
+        int sends = 0;
+        QString sentText;
+        ActionOutboxDispatcher dispatcher(&db);
+        dispatcher.setSender([&](const Utterance &utterance) {
+            ++sends;
+            sentText = utterance.text;
+            return outcome == "accepted";
+        });
+        connect(&dispatcher, &ActionOutboxDispatcher::actionSettled, &dispatcher,
+                [&](const QString &key, const QString &result) {
+            QVERIFY(db.recordActionReceipt(key, result));
+        });
+        dispatcher.pollOnce();
+        QCOMPARE(sends, 1);
+        if (outcome == "rejected") {
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM chat_history WHERE turn_kind='proactive'"), qint64(0));
+            return;
+        }
         QCOMPARE(textMemorySql(QStringLiteral(
                      "SELECT last_outcome FROM open_wake_state WHERE scope_key='owner'")),
                  QStringLiteral("contact_handed_off"));
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM chat_history WHERE turn_kind='proactive'"), qint64(1));
+        dispatcher.pollOnce();
+        QCOMPARE(sends, 1);
+        RequestMeta viewer;
+        viewer.subject = "user";
+        viewer.channel = Channel::kPet;
+        viewer.sessionId = Channel::kDefaultSession;
+        const auto requestsBefore = bodies.size();
+        model.askDeepSeek(QStringLiteral("你刚才说了什么？"),
+                          db.getHistoryTurn(10, viewer.channel, viewer.sessionId, 0), viewer);
+        QTRY_VERIFY_WITH_TIMEOUT(bodies.size() > requestsBefore, 8000);
+        QVERIFY(!sentText.isEmpty());
+        QVERIFY(bodies.at(requestsBefore).contains(sentText.toUtf8()));
     }
 
     void realActionAcceptance_data()
@@ -7729,9 +7861,9 @@ private slots:
         QVERIFY(config.enable());
         QTemporaryDir dir;
         const auto path = dir.filePath("contact-retention.db");
-        MemoryManager db(path);
+        auto store = std::make_unique<MemoryManager>(path);
         int version = 0;
-        const auto turn = seedDueConcernForSemanticReview(db, path, "contact-retention", &version);
+        const auto turn = seedDueConcernForSemanticReview(*store, path, "contact-retention", &version);
         QVERIFY(turn > 0);
         const QJsonObject proposal{{"concern_action","contact"},{"note","Consider the book later."},
             {"contact",QJsonObject{{"timing",timing},{"reason",reason},{"topic","book"},
@@ -7743,28 +7875,33 @@ private slots:
         serveCompletions(server,bodies,[&proposal](int) {
             return QString::fromUtf8(QJsonDocument(proposal).toJson(QJsonDocument::Compact));
         });
-        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
-        model.setMemoryManager(&db);
-        QSignalSpy finished(&model,&LLMService::privateReviewFinished);
-        model.requestPrivateReview(turn, version, QJsonObject{{"kind","concern"}});
+        auto model = std::make_unique<LLMService>(
+            "test", nullptr, QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model->setMemoryManager(store.get());
+        QSignalSpy finished(model.get(), &LLMService::privateReviewFinished);
+        model->requestPrivateReview(turn, version, QJsonObject{{"kind","concern"}});
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(),1,8000);
         QCOMPARE(bodies.size(),1);
         const auto result = finished.first().at(2).toJsonObject();
         QVERIFY(finished.first().at(3).toString().isEmpty());
         const auto contact = result.value("contact").toObject();
         QVERIFY(contact.value("semantic_status").toString() != QString("retained"));
-        const auto committed = db.finishConcernReview(turn,version,result);
+        const auto committed = store->finishConcernReview(turn,version,result);
         QVERIFY2(committed,qPrintable(committed.failure));
         QCOMPARE(committed.contactRejection,rejection);
         const bool kept = rejection.isEmpty() && timing != "none";
         QCOMPARE(textMemorySql("SELECT outcome FROM reflection_contact"),kept ? QString("retained") : QString());
+        QVERIFY(!store->hasProposedContact(turn,version));
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),qint64(0));
         if (kept) {
             RequestMeta viewer;
             viewer.channel = Channel::kPet;
             viewer.sessionId = Channel::kDefaultSession;
             viewer.subject = "user";
             viewer.longTermMemoryEnabled = true;
-            MemoryManager reopened(path, nullptr, "retained-intent-reader");
+            model.reset();
+            store.reset();
+            MemoryManager reopened(path);
             const auto prior = reopened.recentPrivateReflection(viewer, QJsonArray{turn}, true);
             QCOMPARE(prior.value("contact_timing").toString(),timing);
             QCOMPARE(prior.value("contact_outcome").toString(),QString("retained"));
@@ -7783,10 +7920,21 @@ private slots:
             QVERIFY(!requests.isEmpty());
             QVERIFY(requests.last().contains(reason.toString().toUtf8()));
             QVERIFY(requests.last().contains("retained"));
-
+            auto correction = viewer;
+            correction.eventId = correction.runId = "retained-intent-correction";
+            const QString cancel = QStringLiteral("之前看海的计划取消，不用再问了。");
+            const auto correctionTurn = reopened.recordInput(cancel, correction, true);
+            QVERIFY(correctionTurn > turn);
+            QVERIFY(reopened.recordQuiet(correctionTurn, "close"));
+            QVERIFY(reopened.resolveConcern(turn, correctionTurn, "cancelled", "current_input"));
+            foreground.askDeepSeek(QStringLiteral("之前的看海安排还有什么要处理吗？"),
+                                   reopened.getHistoryTurn(10, viewer.channel, viewer.sessionId, 0), viewer);
+            QTRY_COMPARE_WITH_TIMEOUT(spoken.size(), 2, 8000);
+            QVERIFY(requests.last().contains(cancel.toUtf8()));
+            QVERIFY(!requests.last().contains(reason.toString().toUtf8()));
+            QVERIFY(!reopened.hasProposedContact(turn, version));
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"), qint64(0));
         }
-        QVERIFY(!db.hasProposedContact(turn,version));
-        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),qint64(0));
     }
 
     void proactiveClaimAuthority_data()
@@ -8764,6 +8912,137 @@ private slots:
 
     // R12-1b 补充：Concern prompt 不再与 self_desire 冲突——自己想起来可以作为
     // self_desire 的动机，但不能声称用户的新证据/委托；授权/安静时段/证据核验边界保留。
+    void correctionAcrossCognitiveEntries_data()
+    {
+        QTest::addColumn<bool>("crossChannel");
+        QTest::newRow("local-only") << false;
+        QTest::newRow("cross-channel") << true;
+    }
+
+    void correctionAcrossCognitiveEntries()
+    {
+        QFETCH(bool, crossChannel);
+        OpenWakeConfigGuard config;
+        QVERIFY(config.write(openWakeTestJson(true, 30, 3), QJsonObject{
+            {"enabled", true}, {"private_writing", true},
+            {"quiet_hours", QJsonObject{{"start", "00:00"}, {"end", "00:00"}}}}));
+        auto &cfg = ConfigManager::instance();
+        QVERIFY(cfg.writeConfigDocument("setting.json", QJsonDocument(QJsonObject{
+            {"memory", QJsonObject{{"long_term_memory_enabled", true}, {"agent_enabled", false},
+                                  {"owner_cross_channel_private", crossChannel}}}}).toJson(), nullptr));
+        QTemporaryDir dir;
+        const auto path = dir.filePath("correction-matrix.db");
+        MemoryManager db(path);
+        int concernVersion = 0;
+        const auto concernTurn = seedDueConcernForSemanticReview(db, path, "correction-matrix",
+                                                               &concernVersion);
+        QVERIFY(concernTurn > 0);
+        {
+            RawSqlConnection raw(path, QStringLiteral("matrix-clock"));
+            QVERIFY(raw.open());
+            QVERIFY(raw.exec(QStringLiteral("UPDATE thought_review_log SET started_at=unixepoch()-120")));
+        }
+        RequestMeta pet;
+        pet.channel = Channel::kPet;
+        pet.sessionId = Channel::kDefaultSession;
+        pet.subject = "user";
+        pet.eventId = pet.runId = "matrix-local";
+        pet.receivedAtUtc = QDateTime::currentDateTimeUtc().addSecs(-15);
+        const QString old = QStringLiteral("原安排是去看海，地点是合成甲码头");
+        const auto localTurn = db.recordInput(old, pet, true);
+        QVERIFY(localTurn > 0);
+        QVERIFY(db.recordQuiet(localTurn, "close"));
+        QString failure;
+        const auto reflection = db.claimPrivateReflection(30, 0, &failure);
+        QVERIFY2(!reflection.isEmpty(), qPrintable(failure));
+        QCOMPARE(reflection.value("id").toInteger(), localTurn);
+        RequestMeta qq = pet;
+        qq.channel = Channel::kQQPrivate;
+        qq.sessionId = qq.actorId = "10001";
+        qq.eventId = qq.runId = "matrix-correction";
+        QFile identityFile(QDir(cfg.getConfigDirPath()).filePath("identity.json"));
+        QVERIFY(identityFile.open(QIODevice::ReadOnly));
+        auto identity = QJsonDocument::fromJson(identityFile.readAll()).object();
+        identityFile.close();
+        identity.insert("identity", QJsonObject{{"master", QJsonObject{{"qq", QJsonArray{qq.sessionId}}}}});
+        QVERIFY(cfg.writeConfigDocument("identity.json", QJsonDocument(identity).toJson(), nullptr));
+        qq.receivedAtUtc = pet.receivedAtUtc.addSecs(2);
+        const QString corrected = QStringLiteral("更正：不去合成甲码头了，改去合成乙展馆");
+        const auto correctionTurn = db.recordInput(corrected, qq, true);
+        QVERIFY(correctionTurn > localTurn);
+        QVERIFY(db.recordQuiet(correctionTurn, "close"));
+        const auto commitPlan = [&](const QString &run, const QString &quote,
+                                    const QString &understanding, const QJsonObject &base) {
+            const auto source = scalarMemorySql(QStringLiteral("SELECT id FROM cognitive_source WHERE run='%1'").arg(run));
+            return db.commitObservation(source, QJsonObject{{"outcome","updated"},{"changes",QJsonArray{QJsonObject{
+                {"matter",base.value("matter").toString()},{"version",base.value("version").toInt()},
+                {"topic",QStringLiteral("看海安排")},{"quote",quote},{"understanding",understanding},
+                {"kind","self_report"},{"status","confirmed"}}}}});
+        };
+        QVERIFY(commitPlan(pet.runId, old, QStringLiteral("本地认识：仍安排去码头"), {}));
+        const auto head = db.matterHeads("user").first().toObject();
+        QVERIFY(commitPlan(qq.runId, corrected, QStringLiteral("最新认识：取消看海，已经改约展馆"), head));
+        QVERIFY(db.ensureOpenWakeScheduled("owner", 0));
+        {
+            RawSqlConnection raw(path, QStringLiteral("matrix-wake"));
+            QVERIFY(raw.open());
+            QVERIFY(raw.exec(QStringLiteral("UPDATE open_wake_state SET next_due_at=unixepoch()-1")));
+            QVERIFY(raw.exec(QStringLiteral("UPDATE thought_review_log SET started_at=unixepoch()-120")));
+            QVERIFY(raw.exec(QStringLiteral("UPDATE private_reflection SET matter='%1' WHERE turn_id=%2")
+                                 .arg(head.value("matter").toString()).arg(concernTurn)));
+        }
+        PrivateReview openWakeReview(db);
+        QSignalSpy openWakeRequested(&openWakeReview, &PrivateReview::requested);
+        auto wakeConfig = cfg.getOpenWakeConfig();
+        wakeConfig.maxNonOpenJobsWhenDue = 0;
+        const auto wake = openWakeReview.wake(30, 0, wakeConfig);
+        QVERIFY2(wake.started, qPrintable(wake.reason));
+        QCOMPARE(wake.kind, QStringLiteral("open_wake"));
+        const auto wakeRequest = openWakeRequested.first();
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server, bodies, [&](int) -> QString {
+            const auto &body = bodies.last();
+            if (body.contains("【主动交谈表达】") || body.contains("【输出要求】"))
+                return QStringLiteral(R"({"conversation_action":"close","sentences":[]})");
+            if (body.contains("concern_action"))
+                return QStringLiteral(R"({"concern_action":"keep","forget":{"next_check_after_minutes":0}})");
+            if (body.contains("next_wake"))
+                return QStringLiteral(R"({"schema_version":1,"decision":"rest","next_wake":{"mode":"after","after_minutes":30}})");
+            return QStringLiteral(R"({"choice":"rest"})");
+        });
+        LLMService model("test", nullptr, QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        model.setCognitiveContextActualEnabled(true);
+        QSignalSpy reviewDone(&model, &LLMService::privateReviewFinished);
+        QSignalSpy proactiveDone(&model, &LLMService::proactiveExpressionFinished);
+        model.askDeepSeek(QStringLiteral("看海安排现在怎么样了？"),
+                          db.getHistoryTurn(10, pet.channel, pet.sessionId, 0), pet);
+        QTRY_COMPARE_WITH_TIMEOUT(bodies.size(), 1, 8000);
+        model.requestPrivateReview(localTurn, reflection.value("version").toInt(), reflection);
+        QTRY_COMPARE_WITH_TIMEOUT(reviewDone.size(), 1, 8000);
+        model.requestPrivateReview(concernTurn, concernVersion, QJsonObject{{"kind","concern"}});
+        QTRY_COMPARE_WITH_TIMEOUT(reviewDone.size(), 2, 8000);
+        model.requestPrivateReview(wakeRequest.at(0).toLongLong(), wakeRequest.at(1).toInt(),
+                                   wakeRequest.at(2).toJsonObject());
+        QTRY_COMPARE_WITH_TIMEOUT(reviewDone.size(), 3, 8000);
+        model.requestProactiveExpression(QJsonObject{
+            {"target", QJsonObject{{"channel", pet.channel}, {"session_id", pet.sessionId}}},
+            {"topic", QStringLiteral("看海安排")},
+            {"motivation", QJsonObject{{"type","self_desire"},{"summary",QStringLiteral("想到旧安排")}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(proactiveDone.size(), 1, 8000);
+        QCOMPARE(bodies.size(), 5);
+        const QStringList entries{"foreground", "reflection", "concern", "open_wake", "proactive"};
+        for (int i = 0; i < entries.size(); ++i) {
+            QVERIFY2(bodies[i].contains("合成乙展馆") == crossChannel, qPrintable(entries[i]));
+            QVERIFY2(bodies[i].contains(crossChannel ? "最新认识：取消看海" : "本地认识：仍安排去码头"),
+                     qPrintable(entries[i]));
+            if (!crossChannel) QVERIFY2(!bodies[i].contains("最新认识：取消看海"), qPrintable(entries[i]));
+        }
+    }
+
     void concernPromptSelfDesireMotivationConsistent()
     {
         SemanticReviewConfigGuard guard;
