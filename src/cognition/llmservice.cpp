@@ -213,13 +213,18 @@ QString reviewOutputSchema(const QString &kind)
         return QStringLiteral(
             "{\"choice\":\"rest|consider|consult\",\"note\":\"考虑时给出\","
             "\"prior_action\":\"可选：revise|resolve\",\"concern\":{...},"
-            "\"contact\":{\"timing\":\"private|next_chat|now\",...}}");
+            "\"contact\":{\"timing\":\"private|next_chat|now\","
+            "\"reason\":\"必填：≤240字，说明为什么想交流\","
+            "\"topic\":\"必填：≤120字，说明想交流什么\",...}}");
     }
     if (kind == QStringLiteral("concern")) {
         return QStringLiteral(
             "{\"concern_action\":\"keep|revise|resolve|drop|contact\",\"note\":\"可选\","
             "\"forget\":{\"next_check_after_minutes\":0到10080},"
-            "\"contact\":{\"timing\":...,\"motivation\":{...},\"claims\":[...]}}");
+            "\"contact\":{\"timing\":\"private|next_chat|now\","
+            "\"reason\":\"必填：≤240字，说明为什么想交流\","
+            "\"topic\":\"必填：≤120字，说明想交流什么\","
+            "\"motivation\":{...},\"claims\":[...]}}");
     }
     // R12-2b：OpenWake 的输出 schema 随 allow_contact 变化；contact 结构必须与服务端
     // 核验链一致（motivation+claims+message+reason），target/版本由服务端生成。
@@ -3234,7 +3239,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             // 回顾 thread 已完整携带来源/历史/prior/concern/consulted；快照数据块中同一身份
             // 只给 ref，避免来源发言在快照与 thread 里各序列化一遍。
             CognitiveProjectionOptions options = reviewProjectionOptions(
-                thread, kind, id, version, shadowContext.scene.ownerPrivate,
+                modelThread, kind, id, version, shadowContext.scene.ownerPrivate,
                 shadowContext.budget.snapshotBudgetBytes);
             const CognitiveProjection projection = projectModelInput(shadowContext, options);
             QStringList refs = projectionRefs(projection);

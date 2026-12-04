@@ -2,6 +2,7 @@
 
 #include "cognitivecontext.h"
 #include <QDebug>
+#include <QJsonDocument>
 #include <functional>
 
 inline CognitiveProjectionStats measureProjection(
@@ -31,6 +32,28 @@ inline CognitiveProjectionStats measureProjection(
             if (content.contains(text)) return true;
         return false;
     };
+    const auto reviewStatementVisible = [&finalContents](const CognitiveEvidence &evidence,
+                                                         const QString &source) {
+        const QString field = source.mid(QStringLiteral("review_thread:").size());
+        for (const auto &content : finalContents) {
+            const auto thread = QJsonDocument::fromJson(content.toUtf8()).object();
+            if (field == QStringLiteral("source_turn")) {
+                const auto ref = QStringLiteral("chat/%1").arg(thread.value("id").toInteger());
+                if (evidenceRefMatches(evidence, ref)
+                    && thread.value("owner_statement").toString().contains(evidence.text))
+                    return true;
+            } else {
+                for (const auto &value : thread.value(field).toArray()) {
+                    const auto row = value.toObject();
+                    const auto ref = QStringLiteral("chat/%1").arg(row.value("turn").toInteger());
+                    if (evidenceRefMatches(evidence, ref)
+                        && row.value("text").toString().contains(evidence.text))
+                        return true;
+                }
+            }
+        }
+        return false;
+    };
     // A：引用出现次数（分母）与服务端解析（分子）分开。
     int refOccurrences = 0;
     int aResolvedOccurrences = 0;
@@ -58,7 +81,10 @@ inline CognitiveProjectionStats measureProjection(
         const auto *evidence = evidenceByKey(key);
         const bool sourceRecorded = !source.isEmpty()
             || projection.dedupSources.contains(key);
-        if (sourceRecorded && evidence && textVisibleInFinal(evidence->text)) {
+        const bool visible = evidence && (key.endsWith(QStringLiteral("#user_statement"))
+                && source.startsWith(QStringLiteral("review_thread:"))
+            ? reviewStatementVisible(*evidence, source) : textVisibleInFinal(evidence->text));
+        if (sourceRecorded && visible) {
             ++bVisible;
         } else {
             ++bInvalid;

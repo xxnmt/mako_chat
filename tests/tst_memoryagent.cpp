@@ -8777,6 +8777,16 @@ private slots:
             db, path, QStringLiteral("self-desire"), &version);
         QVERIFY(turn > 0);
         QVERIFY(version > 0);
+        RequestMeta correction;
+        correction.channel = Channel::kPet;
+        correction.sessionId = Channel::kDefaultSession;
+        correction.subject = QStringLiteral("user");
+        correction.eventId = correction.runId = QStringLiteral("concern-multiline-correction");
+        correction.receivedAtUtc = QDateTime::currentDateTimeUtc().addSecs(2);
+        const QString corrected = QStringLiteral("看海计划改了。\n明天去看展。");
+        const auto correctionTurn = db.recordInput(corrected, correction, true);
+        QVERIFY(correctionTurn > turn);
+        QVERIFY(db.recordQuiet(correctionTurn, QStringLiteral("close")));
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost));
         QList<QByteArray> bodies;
@@ -8787,6 +8797,7 @@ private slots:
         LLMService model(QStringLiteral("test"), nullptr,
                          QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort())));
         model.setMemoryManager(&db);
+        model.setCognitiveContextActualEnabled(true);
         QSignalSpy finished(&model, &LLMService::privateReviewFinished);
         model.requestPrivateReview(turn, version,
                                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("concern")}});
@@ -8801,6 +8812,22 @@ private slots:
         QVERIFY(body.contains(QStringLiteral("服务端会逐条做确定性核验")));
         QVERIFY(body.contains(QStringLiteral("安静时段")));
         QVERIFY(body.contains(QStringLiteral("前台输出协议不适用于本次")));
+        const auto request = QJsonDocument::fromJson(bodies.first()).object();
+        bool sawCorrection = false;
+        for (const auto &message : request.value("messages").toArray()) {
+            const auto thread = QJsonDocument::fromJson(
+                message.toObject().value("content").toString().toUtf8()).object();
+            for (const auto &value : thread.value("since").toArray()) {
+                const auto row = value.toObject();
+                if (row.value("turn").toInteger() != correctionTurn) continue;
+                QCOMPARE(row.value("text").toString(), corrected);
+                sawCorrection = true;
+            }
+        }
+        QVERIFY(sawCorrection);
+        const auto projection = model.lastCognitiveShadowReport().value("projection").toObject();
+        QVERIFY(projection.value("b_refs_total").toInt() > 0);
+        QCOMPARE(projection.value("b_refs_invalid").toInt(-1), 0);
     }
 
 };

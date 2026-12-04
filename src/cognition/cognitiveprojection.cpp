@@ -716,12 +716,23 @@ CognitiveProjectionOptions reviewProjectionOptions(
         options.markSerialized(evidenceIdentityForRef(ref, QString(), ver, facet).stableKey(),
                                source);
     };
+    const auto markChatBody = [&options](qlonglong turn, const QString &body,
+                                        const QString &source) {
+        if (turn <= 0 || body.trimmed().isEmpty()) return;
+        const QString key = evidenceIdentityForRef(QStringLiteral("chat/%1").arg(turn),
+            QString(), 0, QStringLiteral("user_statement")).stableKey();
+        const auto previous = options.historyBodies.constFind(key);
+        if (previous != options.historyBodies.cend() && !body.contains(previous.value()))
+            return;
+        options.markSerialized(key, source);
+        options.historyBodies.insert(key, body);
+    };
     // 按真实 CognitiveOrigin 区分：OpenWake/Activity 的数值 id 不是 chat/reflection id。
     if (kind == QStringLiteral("reflection")) {
         // reflection thread 的 owner_statement 是来源发言原文；没有该字段时不得假设
         // “来源已序列化”，否则去重后正文会从模型输入消失。
         if (!thread.value(QStringLiteral("owner_statement")).toString().trimmed().isEmpty()) {
-            markIdentity(QStringLiteral("chat/%1").arg(id), 0, QStringLiteral("user_statement"),
+            markChatBody(id, thread.value(QStringLiteral("owner_statement")).toString(),
                          QStringLiteral("review_thread:source_turn"));
             markIdentity(QStringLiteral("reflection/%1").arg(id), 0, QString(),
                          QStringLiteral("review_thread:source_reflection"));
@@ -751,24 +762,14 @@ CognitiveProjectionOptions reviewProjectionOptions(
         markIdentity(ref, activityVersion, QString(), QStringLiteral("review_thread:activity"));
     }
     // thread 里实际携带的历史/consult/prior/concern/basis 来源。
-    for (const auto &value : thread.value(QStringLiteral("history")).toArray()) {
-        const qlonglong turn = value.toObject().value(QStringLiteral("turn")).toInteger();
-        if (turn > 0)
-            markIdentity(QStringLiteral("chat/%1").arg(turn), 0, QStringLiteral("user_statement"),
-                         QStringLiteral("review_thread:history"));
-    }
-    // 关注回顾的 `since` 是来源之后主人说过的话，thread 里有完整正文。
-    for (const auto &value : thread.value(QStringLiteral("since")).toArray()) {
-        const qlonglong turn = value.toObject().value(QStringLiteral("turn")).toInteger();
-        if (turn > 0)
-            markIdentity(QStringLiteral("chat/%1").arg(turn), 0, QStringLiteral("user_statement"),
-                         QStringLiteral("review_thread:since"));
-    }
-    for (const auto &value : thread.value(QStringLiteral("consulted")).toArray()) {
-        const qlonglong turn = value.toObject().value(QStringLiteral("turn")).toInteger();
-        if (turn > 0)
-            markIdentity(QStringLiteral("chat/%1").arg(turn), 0, QStringLiteral("user_statement"),
-                         QStringLiteral("review_thread:consulted"));
+    for (const auto &field : {QStringLiteral("history"), QStringLiteral("since"),
+                              QStringLiteral("consulted")}) {
+        const QString source = QStringLiteral("review_thread:") + field;
+        for (const auto &value : thread.value(field).toArray()) {
+            const auto row = value.toObject();
+            markChatBody(row.value(QStringLiteral("turn")).toInteger(),
+                         row.value(QStringLiteral("text")).toString(), source);
+        }
     }
     const QJsonObject prior = thread.value(QStringLiteral("prior")).toObject();
     const int priorVersion = prior.value(QStringLiteral("version")).toInt();

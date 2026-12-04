@@ -1154,6 +1154,18 @@ void CognitiveContextTest::projectionOriginKindDoesNotCrossMap()
         QVERIFY(options.serializedSources.contains(QStringLiteral("reflection|reflection/2#note")));
         QVERIFY(options.serializedSources.contains(
             QStringLiteral("chat|chat/7#user_statement")));
+        CognitiveEvidence statement;
+        statement.identity = evidenceIdentityForRef(QStringLiteral("chat/7"), QString(), 0,
+                                                     QStringLiteral("user_statement"));
+        statement.text = QStringLiteral("后续更正");
+        QCOMPARE(options.serializedSource(statement), QStringLiteral("review_thread:since"));
+        statement.text += QStringLiteral("，但完整原话还有下半句");
+        QVERIFY(options.serializedSource(statement).isEmpty());
+        statement.text = QStringLiteral("同一引用下的其他正文");
+        QVERIFY(options.serializedSource(statement).isEmpty());
+        statement.identity = evidenceIdentityForRef(QStringLiteral("chat/7"), QString(), 0,
+                                                     QStringLiteral("assistant_expression"));
+        QVERIFY(options.serializedSource(statement).isEmpty());
         QVERIFY(!options.serializedSources.contains(wakeKey));
     }
     {
