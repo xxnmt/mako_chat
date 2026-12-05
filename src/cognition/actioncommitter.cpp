@@ -24,10 +24,10 @@ QString ActionCommitter::shareActionKey(qlonglong activityId,int version)
 }
 
 QJsonObject ActionCommitter::commitReflectionContact(qlonglong turn,int version,
-                                                     const QString &policyReason)
+                                                     const QString &policyReason, const QString &personaRevision)
 {
     if (!m_memory) return QJsonObject{{QStringLiteral("error"),QStringLiteral("no_store")}};
-    const auto result=m_memory->commitReflectionContactAction(turn,version,policyReason);
+    const auto result=m_memory->commitReflectionContactAction(turn, version, policyReason, personaRevision);
     if (result.contains(QStringLiteral("error")))
         qInfo()<<"[ActionCommitter] contact rejected turn="<<turn<<"version="<<version
                <<"error="<<result.value(QStringLiteral("error")).toString()
@@ -48,10 +48,10 @@ QJsonObject ActionCommitter::commitReminderDelivery(qlonglong reminderId)
 }
 
 QJsonObject ActionCommitter::commitActivityShare(qlonglong activityId,int version,
-                                                 const QString &draft)
+                                                 const QString &draft, const QString &personaRevision)
 {
     if (!m_memory) return QJsonObject{{QStringLiteral("error"),QStringLiteral("no_store")}};
-    const auto result=m_memory->commitActivityShareAction(activityId,version,draft);
+    const auto result=m_memory->commitActivityShareAction(activityId, version, draft, personaRevision);
     if (result.contains(QStringLiteral("error")))
         qInfo()<<"[ActionCommitter] share rejected activity="<<activityId<<"version="<<version
                <<"error="<<result.value(QStringLiteral("error")).toString();

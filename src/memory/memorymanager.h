@@ -294,9 +294,11 @@ public:
     // 唯一发送，拿到回执再 settle。事务内绝不调用 QQ/网络。
     // 已有同 action_key 时幂等返回其当前状态（不再重复建 outbox）。
     QJsonObject commitReflectionContactAction(qlonglong turn,int version,
-                                              const QString &policyReason = {});
+                                              const QString &policyReason = {},
+                                              const QString &personaRevision = {});
     QJsonObject commitReminderDeliveryAction(qlonglong reminderId);
-    QJsonObject commitActivityShareAction(qlonglong activityId,int version,const QString &draft);
+    QJsonObject commitActivityShareAction(qlonglong activityId,int version,const QString &draft,
+                                         const QString &personaRevision = {});
     // outbox 领取：state='queued'（或失败的受控重试）→ dispatching，写租约并 attempts+1；
     // 同一行不会被第二个领取者拿到。返回 {action_key,kind,channel,session,payload,payload_json,...}。
     // R12-2c-2：领取时先做发送前最终复验（见 validateOutboxActionBeforeSend）。

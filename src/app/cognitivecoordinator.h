@@ -31,8 +31,8 @@ public:
     bool idleForAttention() const;
     void reviewIfDue();
 signals:
-    void contactProposed(qlonglong turn, int version);
-    void draftReadyToShare(const QString &ref, int version, const QString &draft);
+    void contactProposed(qlonglong turn, int version, const QString &personaRevision);
+    void draftReadyToShare(const QString &ref, int version, const QString &draft, const QString &personaRevision);
 private:
     PrivateReview review;
     QElapsedTimer idle;

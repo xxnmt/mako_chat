@@ -3370,9 +3370,11 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     auto *reply = m_extractManager->post(req,QJsonDocument(body).toJson(QJsonDocument::Compact));
     ++m_modelRequestCount;
     m_privateReviewReply = reply;
-    connect(reply,&QNetworkReply::finished,this,[this,reply,id,version,thread] {
+    connect(reply,&QNetworkReply::finished,this,
+            [this, reply, id, version, thread, generation = m_reviewGeneration,
+             personaRevision = m_reviewPersona.revision] {
         reply->deleteLater();
-        if (reply != m_privateReviewReply) return;
+        if (reply != m_privateReviewReply || generation != m_reviewGeneration) return;
         m_privateReviewReply.clear();
         auto &cfg = ConfigManager::instance();
         const auto policy = cfg.getMemoryPolicyConfig();
@@ -3473,6 +3475,9 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         // R12-1a：来源身份原样回显，供 PrivateReview 严格校验；模型不能修改/伪造它
         // （服务端覆盖写入，模型自填的同名字段会被这里替换）。
         proposal[QStringLiteral("_origin")] = originJson;
+        // Bind the accepted output to the persona used in the actual generation.
+        // Never accept a revision supplied by the model or sampled at commit time.
+        proposal.insert(QStringLiteral("_persona_revision"), personaRevision);
         finalizePrivateReview(id,version,thread,proposal,error);
     });
 
@@ -3888,7 +3893,8 @@ void LLMService::emitPrivateReviewResult(qlonglong id, int version, const QJsonO
 {
     // R12-0：所有 finalize/verifier/repair 的终态都从这里发出，统一记录 [Contact] proposal。
     QJsonObject result = proposal;
-    if (error.isEmpty() && m_reviewPersona.revision != PersonaSnapshot::load(m_localPromptPath).revision) {
+    const auto generationRevision = result.value(QStringLiteral("_persona_revision")).toString();
+    if (error.isEmpty() && generationRevision != PersonaSnapshot::load(m_localPromptPath).revision) {
         const bool hasIntent = result.contains("contact") || result.contains("_action")
             || result.value("share_with_owner").toBool() || result.contains("start_activity");
         if (hasIntent) {
@@ -3899,7 +3905,7 @@ void LLMService::emitPrivateReviewResult(qlonglong id, int version, const QJsonO
                 result.insert("decision", result.value("note").toString().trimmed().isEmpty() ? "rest" : "reflect");
             if (result.value("concern_action").toString() == "contact")
                 result.insert("concern_action", QStringLiteral("keep"));
-            qInfo() << "[Persona] intent_rejected reason=stale_persona revision=" << m_reviewPersona.revision;
+            qInfo() << "[Persona] intent_rejected reason=stale_persona revision=" << generationRevision;
         }
     }
     logContactProposal(id, result, error);
@@ -3914,7 +3920,9 @@ void LLMService::finalizePrivateReview(qlonglong id, int version, const QJsonObj
     QJsonObject guardedProposal = proposal;
     guardedProposal[QStringLiteral("_origin")] =
         thread.value(QStringLiteral("origin")).toObject();
-    if (!error.isEmpty() || m_reviewPersona.revision != PersonaSnapshot::load(m_localPromptPath).revision) {
+    if (!error.isEmpty()
+        || proposal.value(QStringLiteral("_persona_revision")).toString()
+            != PersonaSnapshot::load(m_localPromptPath).revision) {
         emitPrivateReviewResult(id, version, guardedProposal, error);
         return;
     }

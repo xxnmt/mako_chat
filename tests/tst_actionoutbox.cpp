@@ -684,6 +684,51 @@ private slots:
     }
 
     // 2. 同一 contact/reminder/share 重复 commit 幂等：action_key 唯一、outbox 只有一行。
+    void legacyActionCannotRebindAfterPersonaEdit()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        ProactiveIdentityGuard identity;
+        QVERIFY(identity.enableProactive());
+        const auto path = dir.filePath("legacy-persona.db");
+        const auto prompt = dir.filePath("prompt.txt");
+        const auto save = [&](const QByteArray &text) {
+            QFile file(prompt);
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                && file.write(text) == text.size();
+        };
+        QVERIFY(save("generation persona"));
+        MemoryManager db(path);
+        db.setPersonaPromptPath(prompt);
+        QVERIFY(db.synchronizePersonaActionContext());
+        const auto generatedRevision = db.attentionState("action_persona_revision");
+        QVERIFY(!generatedRevision.isEmpty());
+        ActionCommitter committer(&db);
+        const auto evidence = insertOwnerEvidenceTurn(db, QStringLiteral("昨天说过想跑步"));
+        const auto turn = seedOpenConcern(
+            db, actionMeta("legacy-persona-contact"), QStringLiteral("想跑步"), QStringLiteral("跑步"),
+            contactNow(QStringLiteral("新消息"), QStringLiteral("跑了吗"), ownerEvidenceBasis(evidence)));
+        QVERIFY(turn > 0);
+        int version = 0;
+        const QString draft = QStringLiteral("雨落在旧屋檐。");
+        const auto activity = seedCompletedActivity(
+            path, db, QStringLiteral("想写雨声"), R"({"personal_interest":"写雨声"})", draft, &version);
+        QVERIFY(activity > 0);
+        QVERIFY(save("updated persona"));
+
+        for (const auto &revision : {generatedRevision, QString{}}) {
+            QCOMPARE(committer.commitReflectionContact(turn, 1, {}, revision).value("error").toString(),
+                     QStringLiteral("stale_persona"));
+            QCOMPARE(committer.commitActivityShare(activity, version, draft, revision).value("error").toString(),
+                     QStringLiteral("stale_persona"));
+        }
+        QVERIFY(db.attentionState("action_persona_revision") != generatedRevision);
+        RawDb raw(path, "legacy-persona-check");
+        QVERIFY(raw.open());
+        QCOMPARE(raw.scalar("SELECT count(*) FROM cognitive_action").toInt(), 0);
+        QCOMPARE(raw.scalar("SELECT count(*) FROM action_outbox").toInt(), 0);
+    }
+
     void actionKeyUnique()
     {
         QTemporaryDir dir;

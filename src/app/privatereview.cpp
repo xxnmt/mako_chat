@@ -946,7 +946,7 @@ void PrivateReview::receive(qlonglong id, int version, const QJsonObject &propos
             // 依据被拒时只更新关注，不产生外部动作（也不再出现误导性的 withheld 日志）。
             if (choice=="consider" && contact["timing"].toString()=="now"
                 && store.hasProposedContact(id,version))
-                emit contactProposed(id,version);
+                emit contactProposed(id, version, proposal.value("_persona_revision").toString());
             store.clearReviewFailure(kindName(attempt.origin.kind), ref);
         }
         logReflectionCommit(decision, commit);
@@ -966,7 +966,7 @@ void PrivateReview::receive(qlonglong id, int version, const QJsonObject &propos
             // 被拒的联系没有 proposed 行，内部认识仍可提交。
             if (action == "contact" && contact["timing"].toString() == "now"
                 && store.hasProposedContact(id,version))
-                emit contactProposed(id,version);
+                emit contactProposed(id, version, proposal.value("_persona_revision").toString());
             store.clearReviewFailure(kindName(attempt.origin.kind), ref);
         }
         logReflectionCommit(decision, commit);
@@ -1070,7 +1070,7 @@ void PrivateReview::receive(qlonglong id, int version, const QJsonObject &propos
     const auto draft = proposal["draft"].toString().trimmed();
     if (!draft.isEmpty() && proposal[QStringLiteral("share_with_owner")].toBool()
         && store.canShareThought(attempt.origin.id, newVersion))
-        emit shareRequested(ref, newVersion, draft);
+        emit shareRequested(ref, newVersion, draft, proposal.value("_persona_revision").toString());
 }
 
 // R12-2b：内部活动分享提案的终态接线。LLMService 已完成确定性+coverage+一次语义核验、

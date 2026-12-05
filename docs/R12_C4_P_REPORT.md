@@ -18,3 +18,18 @@
 - 本轮未用真实模型验证所有自定义提示词，未逐项复现实际使用中的所有人设冲突。工具多轮和协议回退沿用现有回归，未单独编排跨每种协议的热编辑矩阵。建议关闭评审时以已覆盖的程序边界为依据。
 
 隔离产物目录为 `build/stage-b`，包括 `c4p-ctest.txt`、`c4p-request.txt`、`c4p-outbox.txt`、`c4p-prompt.txt` 与 `c4p-real.txt`。候选程序由本地提交重新构建并嵌入 Git 身份。
+
+## 最终评审兼容路径复核
+
+复核基线为 `2ed1f1a18446bca0f08da1b829ac060c8fd5234a`。
+
+| 接口 | 生产及历史兼容调用 | 测试调用 |
+| --- | --- | --- |
+| `commitReflectionContactAction` | Reflection / Concern 落库后发出 `contactProposed`，经协调器、AppController 和 ActionCommitter 入队。兼容存储接口仍服务于生产，新契约仍由共享主动表达生成和核验，旧 `contact.basis` 未恢复。 | `tst_memorymanager` 直接调用，`tst_actionoutbox` 通过 ActionCommitter 调用。 |
+| `commitActivityShareAction` | 现存 `thought/` 的活动回顾可发出 `shareRequested`，经协调器、AppController 和 ActionCommitter 入队。新 `activity/` 分享使用独立的已核验行动提案路径。 | `tst_memorymanager` 直接调用，`tst_actionoutbox` 通过 ActionCommitter 调用。 |
+
+旧实现会先同步当前配置，再用当前指纹标记提交的已有正文，存在把旧版本生成内容重新绑定到当前人设的窗口。现在模型请求回调携带服务器在开始生成时固定的指纹，覆盖模型返回的同名字段。两个兼容调用链全程传递该指纹。启用人设版本检查时，提交前先同步当前配置，缺少指纹或与生成指纹不一致则返回 `stale_persona`，不创建行动或 Outbox。发送前复验仍保留，用户明确委托的提醒保持独立。
+
+待恢复的内部活动分享只领取仍有效的成果和意图。源稿作为证据进入新的 `proactiveExpressionRequested` 请求，LLMService 在该请求读取当前角色 Prompt。模型可以暂缓，选择表达才继续进入核验。已有持久化行动的回执继续遵循原有去重和投递边界。
+
+最终隔离全量 CTest **24/24** 通过。专项验证了生成指纹随真实的模拟模型响应继续传递、过时与未绑定的两类兼容行动均未创建 Outbox、离线编辑后重启拦截旧投递，以及活动恢复请求读取新角色 Prompt 并能合法暂缓。专项日志为 `build/stage-b/c4p-close-outbox.txt` 与 `build/stage-b/c4p-close-requests.txt`，全量结果为 `build/stage-b/c4p-close-ctest.txt`。本轮未重复付费验收，也未访问生产数据库或改动生产配置、Prompt 和程序。停在 C4 人工关闭评审。

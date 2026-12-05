@@ -10262,11 +10262,13 @@ bool insertActionWithOutbox(const QSqlDatabase &db,const QString &actionKey,cons
 } // namespace
 
 QJsonObject MemoryManager::commitReflectionContactAction(qlonglong turn,int version,
-                                                         const QString &policyReason)
+                                                         const QString &policyReason, const QString &personaRevision)
 {
     if (!m_db.isOpen() || turn<=0 || version<=0)
         return actionError(QStringLiteral("invalid_args"));
     if (!synchronizePersonaActionContext()) return actionError(QStringLiteral("db_error"));
+    if (personaRevision != attentionState(QStringLiteral("action_persona_revision")))
+        return actionError(QStringLiteral("stale_persona"));
     const QString actionKey=QStringLiteral("reflection:%1:%2:contact").arg(turn).arg(version);
     // 幂等：同一联系意图只允许一次本地提交，重复调用返回已有 state（不重复建 outbox）。
     const auto existing=existingAction(m_db,actionKey);
@@ -10418,7 +10420,7 @@ QJsonObject MemoryManager::commitReflectionContactAction(qlonglong turn,int vers
         {QStringLiteral("channel"),target.channel},
         {QStringLiteral("session"),target.session}}).toJson(QJsonDocument::Compact));
     QJsonObject actionPayload=QJsonDocument::fromJson(outboxPayloadJson.toUtf8()).object();
-    actionPayload.insert(QStringLiteral("persona_revision"), attentionState(QStringLiteral("action_persona_revision")));
+    actionPayload.insert(QStringLiteral("persona_revision"), personaRevision);
     QJsonObject motivation;
     QJsonArray claims;
     if (newContract) {
@@ -10517,12 +10519,14 @@ QJsonObject MemoryManager::commitReminderDeliveryAction(qlonglong reminderId)
 }
 
 QJsonObject MemoryManager::commitActivityShareAction(qlonglong activityId,int version,
-                                                     const QString &draft)
+                                                     const QString &draft, const QString &personaRevision)
 {
     if (!m_db.isOpen() || activityId<=0 || version<0)
         return actionError(QStringLiteral("invalid_args"));
     if (draft.trimmed().isEmpty()) return actionError(QStringLiteral("empty_draft"));
     if (!synchronizePersonaActionContext()) return actionError(QStringLiteral("db_error"));
+    if (personaRevision != attentionState(QStringLiteral("action_persona_revision")))
+        return actionError(QStringLiteral("stale_persona"));
     const QString actionKey=QStringLiteral("thought:%1:%2:share").arg(activityId).arg(version);
     const auto existing=existingAction(m_db,actionKey);
     if (!existing.isEmpty()) return existing;
@@ -10563,7 +10567,7 @@ QJsonObject MemoryManager::commitActivityShareAction(qlonglong activityId,int ve
 
     const QString payloadJson=QString::fromUtf8(QJsonDocument(QJsonObject{
         {QStringLiteral("draft"),draft},
-        {QStringLiteral("persona_revision"),attentionState(QStringLiteral("action_persona_revision"))},
+        {QStringLiteral("persona_revision"),personaRevision},
         {QStringLiteral("channel"),target.channel},
         {QStringLiteral("session"),target.session}}).toJson(QJsonDocument::Compact));
     qlonglong actionId=0;

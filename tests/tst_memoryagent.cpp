@@ -3399,6 +3399,10 @@ private slots:
         QCOMPARE(verifierCalls, 2); // 第 2 轮（有声明事实）+ 第 3 轮（claims 为空）各一次
         QCOMPARE(contact.value(QStringLiteral("semantic_status")).toString(),
                  QStringLiteral("entailed_coverage"));
+        const auto expectedPersona = PersonaSnapshot::load(
+            QDir(cfg.getConfigDirPath()).filePath("prompt.txt")).revision;
+        QVERIFY(!expectedPersona.isEmpty());
+        QCOMPARE(proposal.value("_persona_revision").toString(), expectedPersona);
         QVERIFY(db.finishConcernReview(turn, versionC, proposal));
         QVERIFY(db.hasProposedContact(turn, versionC));
         {
@@ -4409,6 +4413,8 @@ private slots:
 
     void coordinatorSerializesRecoveredShares()
     {
+        TestPersonaFile persona;
+        QVERIFY(persona.save("PERSONA_WHEN_ACTIVITY_COMPLETED"));
         OpenWakeConfigGuard config;
         QVERIFY(config.write(openWakeTestJson(true, 6), {{"enabled",true},{"private_writing",true},
             {"quiet_hours",QJsonObject{{"start","00:00"},{"end","00:00"}}},
@@ -4424,6 +4430,7 @@ private slots:
                  {"activity_kind","writing"},{"share_with_owner",true}}, &error);
             QVERIFY2(!saved.isEmpty(), qPrintable(error));
         }
+        QVERIFY(persona.save("PERSONA_WHEN_SHARE_RECOVERED"));
         QVERIFY(db.ensureOpenWakeScheduled("owner",0));
         DeferredCompletionServer server;
         QVERIFY(server.listen());
@@ -4435,6 +4442,11 @@ private slots:
         QCOMPARE(requests.size(),0);
         coordinator.reviewIfDue();
         QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(),1,2000);
+        QVERIFY(server.bodies.first().contains("PERSONA_WHEN_SHARE_RECOVERED"));
+        QVERIFY(!server.bodies.first().contains("PERSONA_WHEN_ACTIVITY_COMPLETED"));
+        QVERIFY(server.bodies.first().contains("【主动交谈表达】"));
+        QVERIFY(server.bodies.first().contains("story"));
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"), qint64(0));
         coordinator.reviewIfDue();
         QCOMPARE(requests.size(),1);
         server.respond(0,QStringLiteral(R"({"conversation_action":"defer","sentences":[],"evidence_decision":{"claims":[]}})"));

@@ -62,10 +62,10 @@ public:
     int recoverPendingShareIntents(bool force = false);
 
 signals:
-    void contactProposed(qlonglong turn, int version);
+    void contactProposed(qlonglong turn, int version, const QString &personaRevision);
     void requested(qlonglong id, int version, const QJsonObject &context);
     void cancelled();
-    void shareRequested(const QString &ref, int version, const QString &draft);
+    void shareRequested(const QString &ref, int version, const QString &draft, const QString &personaRevision);
     // R12-2b：内部活动（internal activity）完成且 share_intent=requested 时，请求 LLMService
     // 做一次统一提案核验。request 里的 origin/target/payload 全部由服务端组装，模型不可伪造。
     void internalShareProposalReady(const QJsonObject &request);

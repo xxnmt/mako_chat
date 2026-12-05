@@ -456,7 +456,7 @@ AppController::AppController(QObject *parent)
     connect(m_qqClient, &QQProtocolClient::connected, this, [retryReplyDeliveries] {
         retryReplyDeliveries();
     });
-    connect(m_coordinator, &CognitiveCoordinator::contactProposed, this, [this](qlonglong turn,int version) {
+    connect(m_coordinator, &CognitiveCoordinator::contactProposed, this, [this](qlonglong turn, int version, const QString &personaRevision) {
         // 切片 B：不再直接发送。可达目标不存在或提交校验失败时把意图落 withheld（不写动作行），
         // 成功则等待 OutboxDispatcher 领取发送。
         if (!canContactNow() || !hasReachableProactiveTarget()) {
@@ -464,7 +464,7 @@ AppController::AppController(QObject *parent)
             qInfo() << "[ReflectionContact] withheld" << turn << version;
             return;
         }
-        const auto committed=m_actionCommitter->commitReflectionContact(turn,version);
+        const auto committed=m_actionCommitter->commitReflectionContact(turn, version, {}, personaRevision);
         if (committed.contains(QStringLiteral("error"))) {
             m_memoryManager->recordContactOutcome(turn,version,QStringLiteral("withheld"));
             qInfo() << "[ReflectionContact] withheld" << turn << version
@@ -490,7 +490,7 @@ AppController::AppController(QObject *parent)
             m_actionOutbox->onSendResult(echo,outcome);
     });
     connect(m_coordinator, &CognitiveCoordinator::draftReadyToShare, this,
-            [this](const QString &activityRef, int version, const QString &draft) {
+            [this](const QString &activityRef, int version, const QString &draft, const QString &personaRevision) {
         if (!canContactNow() || !hasReachableProactiveTarget())
             return;
         const qlonglong activityId = activityRef.startsWith(QStringLiteral("thought/"))
@@ -500,7 +500,7 @@ AppController::AppController(QObject *parent)
         // 切片 B：不再直接发送。canShareThought/artifact/版本/去重校验都在 commit 内完成；
         // 历史回写由 actionSettled（protocol_accepted，或 pet 的 handed_off）驱动，
         // unknown/rejected/withheld 不写，避免"没确认发出去就说她说过"。
-        const auto committed=m_actionCommitter->commitActivityShare(activityId,version,draft);
+        const auto committed=m_actionCommitter->commitActivityShare(activityId, version, draft, personaRevision);
         if (committed.contains(QStringLiteral("error")))
             qInfo() << "[Share] commit rejected" << activityId << version
                     << committed.value(QStringLiteral("error")).toString();
