@@ -22,7 +22,6 @@ class PromptAssembler
 public:
     struct MemoryContext {
         QList<CharacterProfile> userProfiles;
-        QList<CharacterProfile> makoProfiles;
         QList<EpisodicMemory> memories;
         QList<InteractionSummary> interactionSummaries;
         QList<MemoryClaim> claims;
@@ -32,8 +31,7 @@ public:
 
     // 基础 prompt + 过滤后的记忆上下文（桌宠输出与重构前保持一致）
     static QString buildSystemPrompt(const QString &basePrompt,
-                                     const RequestMeta &meta,
-                                     const MemoryContext &context);
+                                     const RequestMeta &meta);
 
     // 检索到的记忆（档案/情景/摘要/关系）作为独立不可信数据消息。
     // 无可披露内容时返回空对象。

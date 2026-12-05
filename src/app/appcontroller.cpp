@@ -164,6 +164,9 @@ AppController::AppController(QObject *parent)
     m_ttsService = new TTSService;
     m_chatWidget = new ChatWidget;
     m_memoryManager = new MemoryManager(ConfigManager::instance().getMemoryPath());
+    m_memoryManager->setPersonaPromptPath(
+        QDir(ConfigManager::instance().getConfigDirPath()).filePath(QStringLiteral("prompt.txt")));
+    m_memoryManager->synchronizePersonaActionContext();
     // R12-2c-3：LLMService 必须在 CognitiveCoordinator 构造之前拿到 MemoryManager——
     // 协调器启动恢复会立即发出 internalShareProposalReady，若此时 LLMService 还没有
     // memory（核验链会把请求直接 withheld/source_unavailable），有效分享意图会被误判成拒绝。
@@ -719,9 +722,9 @@ void AppController::handleMakoReply(const QList<SentenceText> &sentences, const 
     const int SUMMARY_THRESHOLD = ConfigManager::instance().getSummaryMemoryLength();
     if (unsummarizedTurns.size() >= SUMMARY_THRESHOLD) {
         qDebug()<<"[AppController]未摘要对话达到阈值，开始触发后台记忆提取...";
-        // 按本轮主体取已有档案（群聊=qq:<uin>；桌宠=user），并附上茉子人设
+        // 只提供当前主体可见的档案。旧自身档案不进入自动提取。
         QList<CharacterProfile> existingProfiles = m_memoryManager->getCharacterProfiles(meta.subject);
-        existingProfiles.append(m_memoryManager->getCharacterProfiles("mako"));
+        if (meta.channel == Channel::kQQGroup) existingProfiles.clear();
         QList<EpisodicMemory> existingMemories = m_memoryManager->getActiveEpisodicMemories(
             0.2, 20, meta.channel, QString(), meta.sessionId);
         m_llmService->extractMemoryAsync(unsummarizedTurns, lastEndId, sourceIds,
@@ -891,6 +894,10 @@ void AppController::initConnections()
             QString subject = obj["subject"].toString(meta.subject);
             QString key = obj["key"].toString();
             QString value = obj["value"].toString();
+            if (subject == QStringLiteral("mako")) {
+                qInfo() << "[Persona] update_rejected reason=protected_persona";
+                continue;
+            }
             if (!isAllowedExtractionSubject(subject, meta)) {
                 qDebug() << "[AppController]拒绝越权 profile subject:" << subject;
                 continue;

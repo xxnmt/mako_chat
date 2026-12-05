@@ -232,6 +232,33 @@ private:
     QList<QTcpSocket *> sockets; // socket 由 QTcpServer 托管，测试对象存活期内有效
 };
 
+class TestPersonaFile
+{
+public:
+    TestPersonaFile() : path(QDir(ConfigManager::instance().getConfigDirPath()).filePath("prompt.txt"))
+    {
+        QFile file(path);
+        existed = file.open(QIODevice::ReadOnly);
+        if (existed) original = file.readAll();
+    }
+
+    ~TestPersonaFile()
+    {
+        if (existed) save(original);
+        else QFile::remove(path);
+    }
+
+    bool save(const QByteArray &text) const
+    {
+        return ConfigManager::instance().writeConfigDocument("prompt.txt", text, nullptr);
+    }
+
+private:
+    QString path;
+    bool existed = false;
+    QByteArray original;
+};
+
 // 语义核验/主动联系用例的配置守卫：写 setting.json + identity.json，析构时恢复原文件。
 // 与 tst_actionoutbox 的 ProactiveIdentityGuard 同思路，但额外要求长期记忆与语义核验开启。
 class SemanticReviewConfigGuard
@@ -1328,6 +1355,8 @@ private slots:
     void unifiedContextActualReviewKinds()
     {
         QFETCH(QString, kind);
+        TestPersonaFile persona;
+        QVERIFY(persona.save("CURRENT_SHARED_PERSONA\n【交谈输出协议】\nFOREGROUND_ONLY_PROTOCOL"));
         std::unique_ptr<SemanticReviewConfigGuard> semanticGuard;
         std::unique_ptr<OpenWakeConfigGuard> openWakeGuard;
         if (kind == QStringLiteral("open_wake")) {
@@ -1466,6 +1495,8 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(finished.size() >= 1, 8000);
         const int requests = reviewRequestCount(bodies, reviewMarker);
         QCOMPARE(requests, 1); // 实际投影不增加模型请求
+        QVERIFY(bodies.last().contains("CURRENT_SHARED_PERSONA"));
+        QVERIFY(!bodies.last().contains("FOREGROUND_ONLY_PROTOCOL"));
         bool found = false;
         for (const auto &body : bodies) {
             if (!body.contains(reviewMarker)) continue;
@@ -8912,6 +8943,100 @@ private slots:
 
     // R12-1b 补充：Concern prompt 不再与 self_desire 冲突——自己想起来可以作为
     // self_desire 的动机，但不能声称用户的新证据/委托；授权/安静时段/证据核验边界保留。
+    void retiredPersonaCannotReturnThroughExtraction()
+    {
+        SemanticReviewConfigGuard config;
+        QVERIFY(config.enable());
+        TestPersonaFile persona;
+        QVERIFY(persona.save("PERSONA_BEFORE_EXTRACTION"));
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("persona-extraction.db");
+        MemoryManager db(path);
+        RawSqlConnection raw(path, "historical-persona");
+        QVERIFY(raw.open());
+        QVERIFY(raw.exec("INSERT INTO character_profile(subject,key,value,updated_at) "
+                         "VALUES('mako','custom','LEGACY_PRIVATE_PERSONA','2025-01-01')"));
+        DeferredCompletionServer server;
+        QVERIFY(server.listen());
+        LLMService model("test", nullptr, QUrl(QString("http://127.0.0.1:%1/").arg(server.port())));
+        model.setMemoryManager(&db);
+        QSignalSpy ready(&model, &LLMService::memoryExtractionReady);
+        RequestMeta meta;
+        meta.channel = Channel::kPet;
+        meta.sessionId = Channel::kDefaultSession;
+        meta.subject = "user";
+        HistoryTurn turn;
+        turn.userInput = "I speak French.";
+        model.extractMemoryAsync({turn}, 1, {1}, db.getCharacterProfiles("mako"), {}, meta);
+        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), 1, 5000);
+        QVERIFY(!server.bodies.first().contains("LEGACY_PRIVATE_PERSONA"));
+        QVERIFY(persona.save("PERSONA_AFTER_EXTRACTION"));
+        server.respond(0, QStringLiteral(
+            R"({"character_updates":[{"subject":"mako","key":"custom","value":"OBSOLETE"},)"
+            R"({"subject":"user","key":"language","value":"French"}],)"
+            R"("episodic_memories":[{"subject":"mako","content":"Wrote a poem"}]})"));
+        QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 1, 5000);
+        const auto result = ready.first().first().toJsonObject();
+        const auto updates = result.value("character_updates").toArray();
+        QCOMPARE(updates.size(), 1);
+        const auto profile = updates.first().toObject();
+        QVERIFY(db.upsertCharacterProfile(profile["subject"].toString(), profile["key"].toString(),
+                                           profile["value"].toString()));
+        QCOMPARE(db.getCharacterProfiles("user").first().value, QStringLiteral("French"));
+        QVERIFY(!db.upsertCharacterProfile("mako", "custom", "OBSOLETE"));
+        QCOMPARE(db.getCharacterProfiles("mako").first().value, QStringLiteral("LEGACY_PRIVATE_PERSONA"));
+        QCOMPARE(result.value("episodic_memories").toArray().size(), 1);
+
+        QSignalSpy quiet(&model, &LLMService::replyQuiet);
+        const QStringList channels{Channel::kPet, Channel::kQQGroup, Channel::kQQPrivate};
+        for (int i = 0; i < channels.size(); ++i) {
+            meta.channel = channels[i];
+            meta.sessionId = i == 0 ? QString(Channel::kDefaultSession) : QStringLiteral("10002");
+            meta.actorId = i == 0 ? QString{} : QStringLiteral("10003");
+            meta.subject = i == 0 ? QStringLiteral("user") : QStringLiteral("qq:10003");
+            meta.runId = meta.eventId = QStringLiteral("persona-visibility-%1").arg(i);
+            model.askDeepSeek(QStringLiteral("你好。"), {}, meta);
+            QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), i + 2, 5000);
+            QVERIFY(server.bodies.last().contains("PERSONA_AFTER_EXTRACTION"));
+            QVERIFY(!server.bodies.last().contains("LEGACY_PRIVATE_PERSONA"));
+            server.respond(i + 1, QStringLiteral(R"({"conversation_action":"close","sentences":[]})"));
+            QTRY_COMPARE_WITH_TIMEOUT(quiet.size(), i + 1, 5000);
+        }
+    }
+
+    void personaEditRejectsInFlightExpression()
+    {
+        SemanticReviewConfigGuard config;
+        QVERIFY(config.enable());
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        TestPersonaFile persona;
+        QVERIFY(persona.save("CURRENT_PERSONA_A"));
+        DeferredCompletionServer server;
+        QVERIFY(server.listen());
+        LLMService model("test", nullptr, QUrl(QString("http://127.0.0.1:%1/").arg(server.port())));
+        MemoryManager db(dir.filePath("persona-inflight.db"));
+        model.setMemoryManager(&db);
+        QSignalSpy finished(&model, &LLMService::proactiveExpressionFinished);
+        const QJsonObject intent{{"target", QJsonObject{{"channel","pet"},{"session_id","default"}}}};
+        model.requestProactiveExpression(intent);
+        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), 1, 5000);
+        QVERIFY(server.bodies.first().contains("CURRENT_PERSONA_A"));
+        QVERIFY(persona.save("CURRENT_PERSONA_B"));
+        server.respond(0, defaultProactiveExpressionReply());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
+        QCOMPARE(finished.first().first().toJsonObject().value("error").toString(), QStringLiteral("stale_persona"));
+
+        model.requestProactiveExpression(intent);
+        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(), 2, 5000);
+        QVERIFY(server.bodies.last().contains("CURRENT_PERSONA_B"));
+        QVERIFY(!server.bodies.last().contains("CURRENT_PERSONA_A"));
+        server.respond(1, defaultProactiveExpressionReply());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 2, 5000);
+        QCOMPARE(finished.last().first().toJsonObject().value("state").toString(), QStringLiteral("expressed"));
+    }
+
     void correctionAcrossCognitiveEntries_data()
     {
         QTest::addColumn<bool>("crossChannel");
@@ -8922,6 +9047,8 @@ private slots:
     void correctionAcrossCognitiveEntries()
     {
         QFETCH(bool, crossChannel);
+        TestPersonaFile persona;
+        QVERIFY(persona.save("CURRENT_SHARED_PERSONA\n【交谈输出协议】\nFOREGROUND_ONLY_PROTOCOL"));
         OpenWakeConfigGuard config;
         QVERIFY(config.write(openWakeTestJson(true, 30, 3), QJsonObject{
             {"enabled", true}, {"private_writing", true},
@@ -9036,6 +9163,8 @@ private slots:
         QCOMPARE(bodies.size(), 5);
         const QStringList entries{"foreground", "reflection", "concern", "open_wake", "proactive"};
         for (int i = 0; i < entries.size(); ++i) {
+            QVERIFY2(bodies[i].contains("CURRENT_SHARED_PERSONA"), qPrintable(entries[i]));
+            QCOMPARE(bodies[i].contains("FOREGROUND_ONLY_PROTOCOL"), i == 0 || i == 4);
             QVERIFY2(bodies[i].contains("合成乙展馆") == crossChannel, qPrintable(entries[i]));
             QVERIFY2(bodies[i].contains(crossChannel ? "最新认识：取消看海" : "本地认识：仍安排去码头"),
                      qPrintable(entries[i]));

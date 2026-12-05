@@ -166,6 +166,7 @@ CognitiveCoordinator::~CognitiveCoordinator()
 
 void CognitiveCoordinator::reviewIfDue()
 {
+    if (!store.synchronizePersonaActionContext()) return;
     // R12-2b：定时恢复入口。启动点之外再按 tick 有界推进 verified 提案；只入 Outbox，
     // 已 committed 的提案不会重发，安静/额度等可恢复失败保留 verified 等下一次。
     const auto proposalDrain = store.drainVerifiedActionProposals(4);

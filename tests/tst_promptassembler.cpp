@@ -3,6 +3,8 @@
 #include <QJsonObject>
 
 #include "promptassembler.h"
+#include "personasnapshot.h"
+#include <QTemporaryDir>
 #include "memoryagenttypes.h"
 #include "utterance.h"
 
@@ -11,6 +13,34 @@ class TestPromptAssembler : public QObject
     Q_OBJECT
 
 private slots:
+    void personaSnapshotSplitsSupportedProtocols()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("prompt.txt");
+        const auto save = [&](const QString &text) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                && file.write(text.toUtf8()) == text.toUtf8().size();
+        };
+        const QString persona = QStringLiteral("合成角色，十一岁。");
+        QVERIFY(save(persona));
+        const auto plain = PersonaSnapshot::load(path);
+        QCOMPARE(plain.persona, persona);
+        QVERIFY(!plain.ambiguousReviewProtocol);
+        const QString protocol = QStringLiteral("\n【最高指令：JSON 格式输出协议】\n{\"sentences\":[{\"zh_text\":\"\"}]}");
+        QVERIFY(save(persona + protocol));
+        const auto legacy = PersonaSnapshot::load(path);
+        QCOMPARE(legacy.persona.trimmed(), persona);
+        QCOMPARE(legacy.dialoguePrompt(), persona + protocol);
+        QVERIFY(!legacy.ambiguousReviewProtocol);
+        QVERIFY(plain.revision != legacy.revision);
+        QVERIFY(save(persona + QStringLiteral("\n自定义结构\n{\"sentences\":[{\"zh_text\":\"\"}]}")));
+        const auto ambiguous = PersonaSnapshot::load(path);
+        QVERIFY(ambiguous.ambiguousReviewProtocol);
+        QVERIFY(ambiguous.dialoguePrompt().startsWith(persona));
+    }
+
     void situationBlockDescribesFacts()
     {
         RequestMeta pet;
@@ -59,12 +89,6 @@ private slots:
         userProfile.value = QStringLiteral("欧尼酱");
         context.userProfiles.append(userProfile);
 
-        CharacterProfile makoProfile;
-        makoProfile.subject = QStringLiteral("mako");
-        makoProfile.key = QStringLiteral("性格");
-        makoProfile.value = QStringLiteral("温柔");
-        context.makoProfiles.append(makoProfile);
-
         EpisodicMemory privateMemory;
         privateMemory.content = QStringLiteral("只有主人知道的事");
         privateMemory.origin = QStringLiteral("pet");
@@ -78,13 +102,13 @@ private slots:
         context.relationships.append(relationship);
 
         const QString systemPrompt = PromptAssembler::buildSystemPrompt(
-            QStringLiteral("BASE"), meta, context);
+            QStringLiteral("BASE"), meta);
         const QJsonObject dataMessage =
             PromptAssembler::buildMemoryDataMessage(meta, context);
         const QString dataText = dataMessage.value("content").toString();
 
         QVERIFY(systemPrompt.startsWith(QStringLiteral("BASE")));
-        QVERIFY(systemPrompt.contains(QStringLiteral("# 茉子的人设")));
+        QVERIFY(!systemPrompt.contains(QStringLiteral("# 茉子的人设")));
         QVERIFY(systemPrompt.contains(QStringLiteral("# 资料边界")));
         QVERIFY(!systemPrompt.contains(QStringLiteral("# 关于欧尼酱")));
         QVERIFY(!systemPrompt.contains(QStringLiteral("只有主人知道的事")));
@@ -130,7 +154,7 @@ private slots:
         context.memories.append(qqPublic);
 
         const QString systemPrompt = PromptAssembler::buildSystemPrompt(
-            QStringLiteral("BASE"), meta, context);
+            QStringLiteral("BASE"), meta);
         const QString dataText = PromptAssembler::buildMemoryDataMessage(meta, context)
                                      .value("content").toString();
 
@@ -192,7 +216,7 @@ private slots:
         context.relationships.append(relationship);
 
         const QString systemPrompt = PromptAssembler::buildSystemPrompt(
-            QStringLiteral("BASE"), meta, context);
+            QStringLiteral("BASE"), meta);
         const QString dataText = PromptAssembler::buildMemoryDataMessage(meta, context)
                                      .value("content").toString();
 
@@ -237,7 +261,7 @@ private slots:
         context.relationships.append(relationship);
 
         const QString systemPrompt = PromptAssembler::buildSystemPrompt(
-            QStringLiteral("请你在称呼用户时，严格使用\"欧尼酱\"。"), meta, context);
+            QStringLiteral("请你在称呼用户时，严格使用\"欧尼酱\"。"), meta);
         const QString dataText = PromptAssembler::buildMemoryDataMessage(meta, context)
                                      .value("content").toString();
 
@@ -273,7 +297,7 @@ private slots:
         context.relationships.append(relationship);
 
         const QString systemPrompt = PromptAssembler::buildSystemPrompt(
-            QStringLiteral("请你在称呼用户时，严格使用\"欧尼酱\"。"), meta, context);
+            QStringLiteral("请你在称呼用户时，严格使用\"欧尼酱\"。"), meta);
         const QString dataText = PromptAssembler::buildMemoryDataMessage(meta, context)
                                      .value("content").toString();
 
@@ -307,7 +331,7 @@ private slots:
         context.relationships.append(relationship);
 
         const QString systemPrompt = PromptAssembler::buildSystemPrompt(
-            QStringLiteral("BASE"), meta, context);
+            QStringLiteral("BASE"), meta);
         const QString dataText = PromptAssembler::buildMemoryDataMessage(meta, context)
                                      .value("content").toString();
 
@@ -378,7 +402,7 @@ private slots:
         context.interactionSummaries.append(summary);
 
         const QString systemPrompt = PromptAssembler::buildSystemPrompt(
-            QStringLiteral("BASE"), meta, context);
+            QStringLiteral("BASE"), meta);
         const QString dataText = PromptAssembler::buildMemoryDataMessage(meta, context)
                                      .value("content").toString();
 

@@ -179,21 +179,6 @@ QString snapshotFixedRules()
 // 前台人格提示词（prompt.txt）里带着 sentences/zh_text/tags 的 JSON 输出协议；内部回顾
 // （reflection/concern/open_wake/activity）不是聊天回复，不能继承这套格式要求。
 // 这里只保留人格设定前缀（标记前的内容），回顾协议由 reviewOutputProtocol 单独给出。
-QString reviewPersonaFromFull(const QString &fullPrompt)
-{
-    static const QString marker = QStringLiteral("【最高指令：JSON 格式输出协议】");
-    const int markerIndex = fullPrompt.indexOf(marker);
-    // 标记存在时只保留前面的人格设定；自定义提示词没有该标记时保留全文，
-    // 后面的 reviewOutputProtocol 仍会显式覆盖前台输出协议。
-    const QString persona = markerIndex >= 0 ? fullPrompt.left(markerIndex).trimmed()
-                                             : fullPrompt.trimmed();
-    // 极端精简部署/测试环境可能没有 prompt 文件或资源；人格身份仍必须有确定回落，
-    // 但只回落到身份设定，不携带任何前台输出协议。
-    if (persona.isEmpty())
-        return QStringLiteral("你扮演桌宠角色，名字叫千岛茉子（Mako）。");
-    return persona;
-}
-
 // 各 review kind 的最终 schema。只描述字段形状/枚举/长度，不写词面回复模板。
 QString reviewOutputSchema(const QString &kind)
 {
@@ -496,7 +481,6 @@ LLMService::LLMService(const QString &apiKey,QObject *parent, QUrl endpoint)
     m_localPromptPath=QDir(configDirPath).filePath("prompt.txt");
 
     initializePromptFile();
-    m_systemPromptCache=loadSystemPrompt();
 }
 
 
@@ -918,7 +902,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
     SnapshotBuildStats shadowSnapshotStats;
     bool shadowSnapshotBuilt = false;
 
-    m_systemPromptCache=loadSystemPrompt();
+    m_foregroundPersona = loadPersona("foreground_reply");
 
     const MemoryPolicyConfig memoryPolicy =
         ConfigManager::instance().getMemoryPolicyConfig();
@@ -935,7 +919,6 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
             ? QStringLiteral("user")
             : m_run.meta.subject;
         context.userProfiles = m_memoryManager->getCharacterProfiles(profileSubject);
-        context.makoProfiles = m_memoryManager->getCharacterProfiles("mako");
         context.relationships = m_memoryManager->getRelationshipStates(m_run.meta.subject);
 
         // Inline：稳定档案与必要关系。
@@ -954,8 +937,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
         } else if (toolMode) {
             qDebug() << "[LLM]tool 模式：历史记忆不自动注入，改由 memory_recall 检索";
         }
-        qDebug()<<"[LLM]角色档案: subject="<<profileSubject<<context.userProfiles.size()
-                <<"mako="<<context.makoProfiles.size();
+        qDebug()<<"[LLM]角色档案: subject="<<profileSubject<<context.userProfiles.size();
         qDebug()<<"[LLM]情景记忆数量:"<<context.memories.size();
         qDebug()<<"[LLM]群聊片段摘要数量:"<<context.interactionSummaries.size();
         qDebug()<<"[LLM]摘要数量:"<<context.summaries.size();
@@ -1123,7 +1105,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
              << "truncated=" << recentBundle.truncated;
 
     const QString finalSystemPrompt = PromptAssembler::buildSystemPrompt(
-        m_systemPromptCache, m_run.meta, context);
+        m_foregroundPersona.dialoguePrompt(), m_run.meta);
 
     QJsonArray messagesArray;
     QJsonObject systemMessage;
@@ -1924,7 +1906,9 @@ QString LLMService::startProactiveExpression(QJsonObject intent, bool privateRev
                                          memoryPolicy, QDateTime::currentDateTime(), requestId);
     run->toolActive = memoryPolicy.longTermMemoryEnabled
         && MemoryAgentTools::canExposeTools(meta, agent);
-    run->messages = proactiveExpressionMessages(requestId, intent, meta, run->scope, run->evidence);
+    const auto persona = privateReview ? m_reviewPersona : loadPersona("proactive_expression");
+    run->personaRevision = persona.revision;
+    run->messages = proactiveExpressionMessages(requestId, intent, meta, run->scope, run->evidence, persona);
     if (!run->nativeProtocol && run->toolActive) {
         run->messages.insert(qMax(0, int(run->messages.size()) - 1),
                              QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
@@ -1986,7 +1970,8 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
                                                     const QJsonObject &intent,
                                                     const RequestMeta &meta,
                                                     const MemoryAgentScope &scope,
-                                                    QJsonObject &evidence)
+                                                    QJsonObject &evidence,
+                                                    const PersonaSnapshot &persona)
 {
     QJsonArray messages;
     const bool shadowEnabled = cognitiveShadowEnabled();
@@ -2010,13 +1995,12 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
         && !config.isBlindZone(meta.channel, meta.sessionId);
     if (privateMemory && config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
         context.userProfiles = m_memoryManager->getCharacterProfiles(QStringLiteral("user"));
-        context.makoProfiles = m_memoryManager->getCharacterProfiles(QStringLiteral("mako"));
         context.relationships = m_memoryManager->getRelationshipStates(QStringLiteral("user"));
     }
     messages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("system")},
         {QStringLiteral("content"),
-         PromptAssembler::buildSystemPrompt(loadSystemPrompt(), meta, context)}});
+         PromptAssembler::buildSystemPrompt(persona.dialoguePrompt(), meta)}});
     const QString situation = PromptAssembler::buildSituationBlock(
         meta, ConfigManager::instance().getTTSMode() == QStringLiteral("api"));
     if (!situation.isEmpty())
@@ -2613,6 +2597,11 @@ void LLMService::finishProactiveExpression(QJsonObject result)
                   m_proactiveExpression->intent.value(QStringLiteral("source_kind")));
     result.insert(QStringLiteral("target"),
                   m_proactiveExpression->intent.value(QStringLiteral("target")));
+    if (result.value("state").toString() == QStringLiteral("expressed")
+        && m_proactiveExpression->personaRevision != PersonaSnapshot::load(m_localPromptPath).revision) {
+        result.insert("state", QStringLiteral("failed"));
+        result.insert("error", QStringLiteral("stale_persona"));
+    }
     const qint64 requestedEpoch =
         m_proactiveExpression->intent.value(QStringLiteral("action_context_epoch")).toInteger();
     const qint64 currentEpoch =
@@ -2703,12 +2692,17 @@ void LLMService::cancelPrivateReview()
 void LLMService::requestPrivateReview(qlonglong id, int version, const QJsonObject &thread)
 {
     const auto generation=++m_reviewGeneration;
+    m_reviewPersona = loadPersona("private_review");
     // R12-1a：来源身份随 context 下发，早期错误也带 _origin，保证 PrivateReview 能识别
     // "这次回调属于哪次领取"；空 origin 只会在旧调用方（无 origin 的测试）出现。
     const auto originJson = thread.value(QStringLiteral("origin")).toObject();
     const auto errorProposal = [&originJson] {
         return QJsonObject{{QStringLiteral("_origin"), originJson}};
     };
+    if (m_reviewPersona.ambiguousReviewProtocol) {
+        emit privateReviewFinished(id, version, errorProposal(), QStringLiteral("persona_protocol_ambiguous"));
+        return;
+    }
     // 到期关注：上下文按 turn+version 从记忆层重新读取；关注回顾与向量检索无关，命中与否都不构成依据。
     if (thread["kind"]=="concern") {
         if (!m_memoryManager) {
@@ -3133,7 +3127,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     // 前台 sentences/zh_text/tags JSON 协议被显式覆盖，随后才是本次回顾的唯一 schema。
     QJsonArray messages{
         QJsonObject{{"role","system"},
-                    {"content",reviewPersonaFromFull(loadSystemPrompt())}}};
+                    {"content",m_reviewPersona.persona.trimmed()}}};
     const QJsonObject snapshotMessage =
         cognitiveSnapshotMessage(m_memoryManager, reviewMeta, reviewTrigger,
                                  QStringLiteral("private_review"),
@@ -3893,8 +3887,23 @@ void LLMService::emitPrivateReviewResult(qlonglong id, int version, const QJsonO
                                          const QString &error)
 {
     // R12-0：所有 finalize/verifier/repair 的终态都从这里发出，统一记录 [Contact] proposal。
-    logContactProposal(id, proposal, error);
-    emit privateReviewFinished(id, version, proposal, error);
+    QJsonObject result = proposal;
+    if (error.isEmpty() && m_reviewPersona.revision != PersonaSnapshot::load(m_localPromptPath).revision) {
+        const bool hasIntent = result.contains("contact") || result.contains("_action")
+            || result.value("share_with_owner").toBool() || result.contains("start_activity");
+        if (hasIntent) {
+            for (const auto &key : {"contact", "_action", "start_activity", "share_with_owner", "share_request"})
+                result.remove(key);
+            const auto decision = result.value("decision").toString();
+            if (decision == "contact" || decision == "start_activity")
+                result.insert("decision", result.value("note").toString().trimmed().isEmpty() ? "rest" : "reflect");
+            if (result.value("concern_action").toString() == "contact")
+                result.insert("concern_action", QStringLiteral("keep"));
+            qInfo() << "[Persona] intent_rejected reason=stale_persona revision=" << m_reviewPersona.revision;
+        }
+    }
+    logContactProposal(id, result, error);
+    emit privateReviewFinished(id, version, result, error);
 }
 
 void LLMService::finalizePrivateReview(qlonglong id, int version, const QJsonObject &thread,
@@ -3905,7 +3914,7 @@ void LLMService::finalizePrivateReview(qlonglong id, int version, const QJsonObj
     QJsonObject guardedProposal = proposal;
     guardedProposal[QStringLiteral("_origin")] =
         thread.value(QStringLiteral("origin")).toObject();
-    if (!error.isEmpty()) {
+    if (!error.isEmpty() || m_reviewPersona.revision != PersonaSnapshot::load(m_localPromptPath).revision) {
         emitPrivateReviewResult(id, version, guardedProposal, error);
         return;
     }
@@ -5123,15 +5132,19 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     request.setRawHeader("Authorization", ("Bearer " + m_apiKey).toUtf8());
 
-    // 构建已有角色档案上下文
+    // 旧自身档案及越权资料不进入提取请求。
+    const MemoryReadPolicy readPolicy;
+    if (!readPolicy.allowsSession(meta.channel, meta.sessionId)
+        || !meta.longTermMemoryEnabled || meta.sensitive)
+        return;
     QString existingProfilesText;
-    if (!existingProfiles.isEmpty()) {
-        for (const CharacterProfile &p : existingProfiles) {
+    for (const CharacterProfile &p : existingProfiles) {
+        if (p.subject == meta.subject && p.subject.trimmed().compare("mako", Qt::CaseInsensitive) != 0
+            && meta.channel != Channel::kQQGroup
+            && readPolicy.allows(meta.channel, meta.sessionId, p.key + QLatin1Char('\n') + p.value))
             existingProfilesText += QString("- %1: %2\n").arg(p.key).arg(p.value);
-        }
-    } else {
-        existingProfilesText = "（暂无）\n";
     }
+    if (existingProfilesText.isEmpty()) existingProfilesText = QStringLiteral("（暂无）\n");
 
     // 构建已有情景记忆上下文
     QString existingMemoriesText;
@@ -5174,13 +5187,13 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
 
 ## 1. character_updates（角色档案更新）
 长期稳定的事实，跨月仍然成立。
-- subject: "user"(主人) / "mako"(茉子) / "qq:<uin>"(群友/好友) / "group:<群号>"(群整体)
+- subject: "user"(主人) / "qq:<uin>"(群友/好友) / "group:<群号>"(群整体)
 - key:
   - 优先复用"已有角色档案"中出现的 key（避免信息碎片化）
   - 若语义确实独立于所有已有 key，可新建维度；新 key 必须是长期稳定维度（非临时状态），且语义不与已有 key 重叠
   - 推荐 key 参考（非强制，可按需扩展）：
     - user 主题: 称呼 / 职业 / 性格 / 基本性格 / 爱好 / 与AI关系 / 作息 / 家庭背景 / 教育经历
-    - mako 主题: 人设 / 性格 / 与用户关系
+    - 自身的经历只能作为历史资料或情景记忆。character_updates 不得写入 mako。
   - 维度区分说明（避免误并）：
     - 性格: 当前的心理与行为状态（可随互动演变）
     - 基本性格: 长期稳定的人格特质（跨月不变）
@@ -5233,8 +5246,7 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
 严格输出合法 JSON，不要包含 markdown 代码块包裹标记（如 ```json），格式如下：
 {
   "character_updates": [
-    {"subject": "user", "key": "occupation", "value": "AI开发者"},
-    {"subject": "mako", "key": "persona", "value": "温柔体贴的茉子"}
+    {"subject": "user", "key": "occupation", "value": "AI开发者"}
   ],
     "episodic_memories": [
     {"subject": "qq:10001", "content": "答应下周完成TTS修复", "type": "promise", "importance": 0.9, "event_time": "2026-08-05 14:00:00"},
@@ -5335,6 +5347,14 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
                                        << QString::fromUtf8(
                                               QJsonDocument(result).toJson(QJsonDocument::Indented));
                 }
+                QJsonArray accepted;
+                for (const auto &value : result.value("character_updates").toArray()) {
+                    if (value.toObject().value("subject").toString().trimmed().compare("mako", Qt::CaseInsensitive) == 0)
+                        qInfo() << "[Persona] update_rejected reason=protected_persona";
+                    else
+                        accepted.append(value);
+                }
+                result.insert("character_updates", accepted);
                 emit memoryExtractionReady(result, lastEndId, sourceIdsJson, meta);
             } else {
                 qDebug() << "[LLM]记忆提取返回的JSON格式解析失败: chars="
@@ -6313,29 +6333,13 @@ void LLMService::initializePromptFile()
     }
 }
 
-QString LLMService::loadSystemPrompt()
+PersonaSnapshot LLMService::loadPersona(const char *entry) const
 {
-    QFile file(m_localPromptPath);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        qDebug()<<"[LLM]无法读取本地prompt，使用内置默认prompt:"<<m_localPromptPath;
-        file.setFileName(":/prompts/system_prompt.txt");
-    }
-    QTextStream in(&file);
-    in.setEncoding(QStringConverter::Utf8);
-    QString content = in.readAll();
-    if (content.trimmed().isEmpty()) {
-        // 测试/精简部署可能没有配置目录 prompt，但资源里仍有默认人格；回落，避免回顾 persona 为空。
-        QFile fallback(QStringLiteral(":/image/default_config/prompt.txt"));
-        if (fallback.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            QTextStream resourceStream(&fallback);
-            resourceStream.setEncoding(QStringConverter::Utf8);
-            content = resourceStream.readAll();
-        }
-    }
-    // Adapt the stock v13-and-earlier instruction in existing installations.
-    content.remove(QStringLiteral("6. 即使当前没有特别想说的，也必须输出至少一个句子"));
-
-    return content;
+    const auto snapshot = PersonaSnapshot::load(m_localPromptPath);
+    qInfo() << "[Persona] prepared entry=" << entry << "source=" << snapshot.source
+            << "revision=" << snapshot.revision
+            << "ambiguous_review_protocol=" << snapshot.ambiguousReviewProtocol;
+    return snapshot;
 }
 
 QPair<QList<SentenceText>, QString> LLMService::parseJsonReply(const QString &replyText, QJsonObject &decision)

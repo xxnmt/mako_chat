@@ -58,7 +58,7 @@ QString ActionOutboxDispatcher::payloadText(const QJsonObject &payload) const
 
 void ActionOutboxDispatcher::pollOnce()
 {
-    if (!m_memory || !m_sender || m_polling) return;
+    if (!m_memory || !m_sender || m_polling || !m_memory->synchronizePersonaActionContext()) return;
     m_polling=true;
     auto resetPolling=qScopeGuard([this]{ m_polling=false; });
 

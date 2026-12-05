@@ -1,5 +1,6 @@
 #include "mattersemantics.h"
 #include "memorymanager.h"
+#include "personasnapshot.h"
 #include "actionorigin.h"
 #include "actionpolicy.h"
 #include "debuglog.h"
@@ -1003,7 +1004,20 @@ qint64 MemoryManager::actionContextEpoch() const
     return (ok && epoch >= 0) ? epoch : 0;
 }
 
+bool MemoryManager::synchronizePersonaActionContext()
+{
+    if (m_personaPromptPath.isEmpty()) return true;
+    const auto revision = PersonaSnapshot::load(m_personaPromptPath).revision;
+    if (attentionState(QStringLiteral("action_persona_revision")) == revision) return true;
+    return bumpActionContextEpoch(QStringLiteral("persona_changed"), revision) >= 0;
+}
+
 qint64 MemoryManager::bumpActionContextEpoch(const QString &reason)
+{
+    return bumpActionContextEpoch(reason, {});
+}
+
+qint64 MemoryManager::bumpActionContextEpoch(const QString &reason, const QString &personaRevision)
 {
     if (!m_db.isOpen()) return -1;
     if (!m_db.transaction()) return -1;
@@ -1046,7 +1060,9 @@ qint64 MemoryManager::bumpActionContextEpoch(const QString &reason)
     const QString auditReason = reason.trimmed().left(80);
     const QString nowText = QString::number(QDateTime::currentSecsSinceEpoch());
     if (!upsertState(QStringLiteral("action_context_updated_at"), nowText)
-        || !upsertState(QStringLiteral("action_context_reason"), auditReason)) {
+        || !upsertState(QStringLiteral("action_context_reason"), auditReason)
+        || (!personaRevision.isEmpty()
+            && !upsertState(QStringLiteral("action_persona_revision"), personaRevision))) {
         m_db.rollback();
         rollback.dismiss();
         return -1;
@@ -2336,6 +2352,8 @@ QList<HistoryTurn> MemoryManager::getUnsummarizedTurns(qlonglong &outLastEndId, 
 
 bool MemoryManager::upsertCharacterProfile(const QString &subject, const QString &key, const QString &value)
 {
+    if (subject.trimmed().compare(QStringLiteral("mako"), Qt::CaseInsensitive) == 0)
+        return false;
     if (!m_db.isOpen() && !m_db.open()) {
         qDebug() << "[MemoryManager]数据库打开失败:" << m_db.lastError();
         return false;
@@ -9917,6 +9935,12 @@ OutboxSendBlock outboxSendGuard(MemoryManager &memory,const QSqlDatabase &db,
         if (outboxState == QStringLiteral("failed")
             && (actionState != QStringLiteral("rejected") || outboxAttempts >= 2))
             return stop(true, QStringLiteral("outbox_terminal"));
+        const auto currentPersona = memory.attentionState(QStringLiteral("action_persona_revision"));
+        if (kind != QStringLiteral("ReminderDelivery") && !currentPersona.isEmpty()) {
+            const auto actionPayload = QJsonDocument::fromJson(actionPayloadJson.toUtf8()).object();
+            if (actionPayload.value(QStringLiteral("persona_revision")).toString() != currentPersona)
+                return stop(true, QStringLiteral("stale_persona"));
+        }
         if (!atChannel) return block;
         if (!actionReminderAllowed(channel, session))
             return stop(true, QStringLiteral("legacy_target_not_allowed"));
@@ -10242,6 +10266,7 @@ QJsonObject MemoryManager::commitReflectionContactAction(qlonglong turn,int vers
 {
     if (!m_db.isOpen() || turn<=0 || version<=0)
         return actionError(QStringLiteral("invalid_args"));
+    if (!synchronizePersonaActionContext()) return actionError(QStringLiteral("db_error"));
     const QString actionKey=QStringLiteral("reflection:%1:%2:contact").arg(turn).arg(version);
     // 幂等：同一联系意图只允许一次本地提交，重复调用返回已有 state（不重复建 outbox）。
     const auto existing=existingAction(m_db,actionKey);
@@ -10393,6 +10418,7 @@ QJsonObject MemoryManager::commitReflectionContactAction(qlonglong turn,int vers
         {QStringLiteral("channel"),target.channel},
         {QStringLiteral("session"),target.session}}).toJson(QJsonDocument::Compact));
     QJsonObject actionPayload=QJsonDocument::fromJson(outboxPayloadJson.toUtf8()).object();
+    actionPayload.insert(QStringLiteral("persona_revision"), attentionState(QStringLiteral("action_persona_revision")));
     QJsonObject motivation;
     QJsonArray claims;
     if (newContract) {
@@ -10496,6 +10522,7 @@ QJsonObject MemoryManager::commitActivityShareAction(qlonglong activityId,int ve
     if (!m_db.isOpen() || activityId<=0 || version<0)
         return actionError(QStringLiteral("invalid_args"));
     if (draft.trimmed().isEmpty()) return actionError(QStringLiteral("empty_draft"));
+    if (!synchronizePersonaActionContext()) return actionError(QStringLiteral("db_error"));
     const QString actionKey=QStringLiteral("thought:%1:%2:share").arg(activityId).arg(version);
     const auto existing=existingAction(m_db,actionKey);
     if (!existing.isEmpty()) return existing;
@@ -10536,6 +10563,7 @@ QJsonObject MemoryManager::commitActivityShareAction(qlonglong activityId,int ve
 
     const QString payloadJson=QString::fromUtf8(QJsonDocument(QJsonObject{
         {QStringLiteral("draft"),draft},
+        {QStringLiteral("persona_revision"),attentionState(QStringLiteral("action_persona_revision"))},
         {QStringLiteral("channel"),target.channel},
         {QStringLiteral("session"),target.session}}).toJson(QJsonDocument::Compact));
     qlonglong actionId=0;
@@ -10668,6 +10696,7 @@ QJsonObject MemoryManager::validateOutboxActionBeforeSend(const QString &actionK
                        {QStringLiteral("permanent"),false},
                        {QStringLiteral("reason"),QStringLiteral("db_error")}};
     if (!m_db.isOpen() || key.isEmpty()) return result;
+    if (!synchronizePersonaActionContext()) return result;
     const OutboxSendBlock block = outboxSendGuard(*this, m_db, key, atChannel);
     result[QStringLiteral("ok")] = !block.blocked;
     result[QStringLiteral("permanent")] = block.permanent;

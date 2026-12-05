@@ -130,7 +130,7 @@ void saveExtraction(MemoryManager &memory, const QJsonObject &extraction,
         const QString subject = object.value(QStringLiteral("subject")).toString(meta.subject);
         const QString key = object.value(QStringLiteral("key")).toString();
         const QString text = object.value(QStringLiteral("value")).toString();
-        if (!subject.isEmpty() && !key.isEmpty() && !text.isEmpty())
+        if (subject != QStringLiteral("mako") && !subject.isEmpty() && !key.isEmpty() && !text.isEmpty())
             memory.upsertCharacterProfile(subject, key, text);
     }
 
@@ -219,7 +219,6 @@ int runBenchmarkImport(const QStringList &args)
         const auto meta = turnMeta(turns.at(qMin(turns.size() - 1,
                                                  sourceIds.size() - 1)), 0);
         QList<CharacterProfile> profiles = memory.getCharacterProfiles(meta.subject);
-        profiles.append(memory.getCharacterProfiles(QStringLiteral("mako")));
         QList<EpisodicMemory> episodes = memory.getActiveEpisodicMemories(
             0.2, 20, meta.channel, QString(), meta.sessionId);
 

@@ -1,6 +1,8 @@
 #ifndef LLMSERVICE_H
 #define LLMSERVICE_H
 
+#include "personasnapshot.h"
+
 #include <QObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -166,7 +168,7 @@ private:
     bool takeLookup(const QString &purpose, const QJsonObject &arguments);
     bool expressionBasisCurrent() const;
     void initializePromptFile();
-    QString loadSystemPrompt();
+    PersonaSnapshot loadPersona(const char *entry) const;
     void sendChatRequest(const QJsonArray &messages,
                          bool withMemoryTool = false,
                          bool jsonResponse = true);
@@ -213,7 +215,8 @@ private:
     QJsonArray proactiveExpressionMessages(const QString &requestId,
                                            const QJsonObject &intent,
                                            const RequestMeta &meta,
-                                           const MemoryAgentScope &scope, QJsonObject &evidence);
+                                           const MemoryAgentScope &scope, QJsonObject &evidence,
+                                           const PersonaSnapshot &persona);
     void verifyActionProposal(const QJsonObject &request, ActionVerificationCallback done);
     void verifyActionProposalSemantics(const QJsonObject &request,
                                        const QJsonObject &deterministic,
@@ -249,6 +252,7 @@ private:
     struct ProactiveExpressionRun : ConversationLookups
     {
         QString requestId;
+        QString personaRevision;
         quint64 generation = 0;
         QJsonObject intent;
         RequestMeta meta;
@@ -300,7 +304,8 @@ private:
     QUrl m_endpoint;
 
     QString m_localPromptPath;
-    QString m_systemPromptCache;
+    PersonaSnapshot m_foregroundPersona;
+    PersonaSnapshot m_reviewPersona;
     std::function<QString()> m_stateProvider;
 
     MemoryManager *m_memoryManager = nullptr;

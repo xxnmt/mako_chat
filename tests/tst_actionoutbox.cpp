@@ -1980,6 +1980,47 @@ private slots:
     }
 
     // A15：verified 提案在停机期间过期；重启后 drain 只落 expired，绝不补发。
+    void promptEditedWhileOfflineFencesQueuedAction()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        ProactiveIdentityGuard config;
+        QVERIFY(config.enableOpenWakeContact(true));
+        const auto path = dir.filePath("persona-restart.db");
+        const auto prompt = dir.filePath("prompt.txt");
+        const auto save = [&](const QByteArray &value) {
+            QFile file(prompt);
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                && file.write(value) == value.size();
+        };
+        QVERIFY(save("original persona"));
+        QString action;
+        qint64 originalEpoch = 0;
+        {
+            MemoryManager db(path);
+            db.setPersonaPromptPath(prompt);
+            QVERIFY(db.synchronizePersonaActionContext());
+            originalEpoch = db.actionContextEpoch();
+            action = seedCommittedWakeContact(db, path, "persona-restart", QStringLiteral("旧表达"));
+            QVERIFY(!action.isEmpty());
+        }
+
+        QVERIFY(save("current persona"));
+        MemoryManager reopened(path);
+        reopened.setPersonaPromptPath(prompt);
+        ActionOutboxDispatcher dispatcher(&reopened);
+        int sends = 0;
+        dispatcher.setSender([&](const Utterance &) { ++sends; return true; });
+        dispatcher.pollOnce();
+        QCOMPARE(sends, 0);
+        QCOMPARE(reopened.actionContextEpoch(), originalEpoch + 1);
+        dispatcher.pollOnce();
+        QCOMPARE(sends, 0);
+        QCOMPARE(reopened.actionContextEpoch(), originalEpoch + 1);
+        QCOMPARE(reopened.actionProposal(action).value("cancel_reason").toString(),
+                 QStringLiteral("context_epoch_changed"));
+    }
+
     void expiredVerifiedProposalIsNotResentAfterRestart()
     {
         QTemporaryDir dir;

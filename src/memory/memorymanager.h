@@ -277,6 +277,8 @@ public:
     // 触发点只应是"与主人当前行动相关"的变化（主人私聊输入、成果撤回等），
     // 无关群聊/索引/摘要不得调用。
     qint64 bumpActionContextEpoch(const QString &reason = QString());
+    void setPersonaPromptPath(const QString &path) { m_personaPromptPath = path; }
+    bool synchronizePersonaActionContext();
     // 扫描进程中断遗留的 received 轮次，幂等入队 recovery 事件；返回新入队条数。
     int enqueueRecoveryEvents(int olderThanSeconds = 120);
     // 启动恢复：把租约已过期仍停在 pending 的关注回顾放回可重领状态。
@@ -820,6 +822,8 @@ signals:
     void searchChunksChanged();
 
 private:
+    QString m_personaPromptPath;
+    qint64 bumpActionContextEpoch(const QString &reason, const QString &personaRevision);
     // ActionPolicy 是主动联系策略的确定性校验器：它只读本类的连接做 ref 存在性/
     // authority/时序校验，不写库。friend 避免把整张库的查询接口暴露到公共 API。
     friend class ActionPolicy;
