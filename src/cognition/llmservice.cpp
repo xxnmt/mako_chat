@@ -258,7 +258,7 @@ QString proactiveExpressionInstruction()
         "conversation_action=reply 时才提供 sentences；close 表示意识到这件事不必再说，"
         "defer 表示留到以后，两者都是合法终态。不得把“可以联系”理解成“必须联系”。\n"
         "不要只把意图摘要改写成通知，也不要用模板问候填充。表达要接住最近交谈和已经说过的话，"
-        "避免重复；具体事实、用户承诺、当前状态和执行结果仍按共享输出契约声明。"
+        "回顾来源可能早于其后的交流；结合后来用户的态度、已交给渠道的表达，重新判断动机现在是否仍成立。具体事实、用户承诺、当前状态和执行结果仍按共享输出契约声明。"
         "可选 intent_reason 用一句不新增外部事实的话说明为什么此刻表达，"
         "它会与 message 一起接受证据覆盖检查。"
         "外发核验优先使用 action_claims [{id,type,text,refs,core}]。一项只说明一个事实或推断，"
@@ -3003,10 +3003,12 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                                               "经服务端确定性+语义核验，不通过只保留内部记录。");
             } else {
                 instruction += QStringLiteral("本片 open wake 的 allow_contact=false："
-                                              "以上目标仅只读展示，禁止输出 contact/activity。");
+                                              "以上目标仅只读展示，禁止输出 contact。");
             }
             // R12-1b：start_activity 只在私下写作开启时可选；false 时只能 rest/reflect。
-            instruction += writing
+            if (!thread.value(QStringLiteral("activity_slot_available")).toBool(true))
+                instruction += QStringLiteral("当前已有活动占用位置，本轮不能选择 start_activity。");
+            else instruction += writing
                 ? QStringLiteral("本次 private_writing=true：可以选择 decision=start_activity"
                                  "（只创建内部活动并安排回顾，不执行/不分享/不联系）。")
                 : QStringLiteral("本次 private_writing=false：不能 decision=start_activity。");
@@ -3551,7 +3553,7 @@ QString verifierRulesText(bool actionShare)
     QString rules = QStringLiteral(
                "独立检查 %1 全文的事实与承诺，逐项核对声明覆盖和来源支持。"
                "忠实转述不要求逐字一致。问句有事实前提时核验前提，纯问询无需声明。"
-               "计划及预计时间不能证明事已发生。过去的助手表达不能证明用户承诺、"
+               "涉及相对时间时按 now_local 对照所指事件及其发生时间。计划及预计时间不能证明事已发生。过去的助手表达不能证明用户承诺、"
                "当前环境或真实执行。推断须有依据并保持不确定。")
         .arg(body);
     if (actionShare) {
@@ -4167,6 +4169,7 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
     const QString actionKey = identity.value(QStringLiteral("action_key")).toString();
     const QJsonObject core{{QStringLiteral("message"), contact.value(QStringLiteral("message"))},
                            {QStringLiteral("reason"), contact.value(QStringLiteral("reason"))},
+                           {QStringLiteral("now_local"), QDateTime::currentDateTime().toString(Qt::ISODateWithMs)},
                            {QStringLiteral("rules"), verifierRulesText(false)}};
     // R12-2c-1：declared claims 与 sources 都是"核验成立所必需"的完整证据项——丢弃任一
     // claim 会让 entailed 无法覆盖该 claim，丢弃 source 会让 entailed 失去依据。因此全部
@@ -4645,6 +4648,7 @@ void LLMService::verifyActionProposalSemantics(const QJsonObject &request,
         {QStringLiteral("message"), payload.value(QStringLiteral("message"))},
         {QStringLiteral("reason"), payload.value(QStringLiteral("reason"))},
         {QStringLiteral("draft"), payload.value(QStringLiteral("draft"))},
+        {QStringLiteral("now_local"), QDateTime::currentDateTime().toString(Qt::ISODateWithMs)},
         {QStringLiteral("rules"), verifierRulesText(kind == QStringLiteral("activity_share"))}};
     const auto budget = allocateVerifierInput(identity, core, claims, sources,
                                               QJsonArray{}, QJsonArray{});

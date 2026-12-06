@@ -452,7 +452,12 @@ QJsonArray PromptAssembler::buildHistoryMessages(const QList<HistoryTurn> &histo
         makoMessage["name"] = QString("%1 [%2]").arg(makoName, timestampLabel(turn.timestamp));
         const auto replyText = HistoryProjection::replyBody(turn.rawReply);
         if (!replyText.isEmpty()) {
-            makoMessage["content"] = replyText;
+            if (turn.turnKind == QStringLiteral("proactive") && turn.state == QStringLiteral("handed_off")) {
+                makoMessage["content"] = QStringLiteral("[主动消息已交给渠道 %1，阅读状态未知]\n%2")
+                                             .arg(timestampLabel(turn.timestamp), replyText);
+            } else {
+                makoMessage["content"] = replyText;
+            }
             if (turn.id > 0) {
                 const auto ref = QString("reply/%1").arg(turn.id);
                 makoMessage["name"] = makoMessage["name"].toString() + " " + ref;

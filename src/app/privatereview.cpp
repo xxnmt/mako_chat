@@ -797,6 +797,7 @@ WakeResult PrivateReview::wakeOpenWake(const OpenWakeConfig &openWake, int daily
     // R12-1b：start_activity 还要求 private_writing=true。
     context.insert(QStringLiteral("private_writing"),
                    ConfigManager::instance().getProactiveConfig().privateWriting);
+    context.insert(QStringLiteral("activity_slot_available"), !store.hasActiveActivity(origin.scope));
     // 目标由服务端选：只给模型可读的授权摘要，模型不能自己指定 channel/session。
     if (allowContact) {
         QJsonArray targets;
@@ -1805,8 +1806,14 @@ void PrivateReview::receiveOpenWake(const Attempt &attempt, const QJsonObject &p
             logResult(decision, QStringLiteral("commit"), QString());
             return;
         }
-        // 活动创建失败（already_active/db_error/...）→ 整次 OpenWake 失败计数/退避，
-        // 不产生半活动；open_wake 行仍为 running，由失败状态机 defer。
+        // 活动占用属于领域冲突。沿用模型已给出的下一次唤醒间隔，不重领或累计技术失败。
+        if (commitError == QStringLiteral("already_active")) {
+            if (store.deferOpenWake(id, version, effectiveMinutes * 60, commitError)) {
+                logResult(decision, QStringLiteral("defer"), commitError);
+                return;
+            }
+            commitError = QStringLiteral("activity_conflict_defer_failed");
+        }
         const QString reason = commitError.isEmpty() ? QStringLiteral("invalid_or_stale_proposal")
                                                      : commitError;
         recordFailure(attempt, reason, QStringLiteral("commit"), errorCountsAsFailure(reason));

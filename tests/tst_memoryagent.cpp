@@ -3508,6 +3508,7 @@ private slots:
         QCOMPARE(verifierInput.value(QStringLiteral("message")).toString(),
                  QStringLiteral("半个小时到了，你答应过我要去睡觉"));
         QCOMPARE(verifierInput.value(QStringLiteral("reason")).toString(), QStringLiteral("到点了"));
+        QVERIFY(QDateTime::fromString(verifierInput.value("now_local").toString(), Qt::ISODateWithMs).isValid());
         QCOMPARE(verifierInput.value(QStringLiteral("declared_claims")).toArray().size(), 0);
         QCOMPARE(verifierInput.value(QStringLiteral("sources")).toArray().size(), 0);
         QVERIFY(verifierInput.value(QStringLiteral("rules")).toString()
@@ -4524,6 +4525,7 @@ private slots:
         QVERIFY(server.listen(QHostAddress::LocalHost));
         QList<QByteArray> bodies;
         serveCompletions(server, bodies, [&](int) -> QString {
+            if (bodies.size() == 3) return defaultProactiveExpressionReply();
             if (bodies.size() == 1) {
                 return QStringLiteral(
                     R"({"conversation_action":"reply","evidence_decision":{)"
@@ -4591,11 +4593,27 @@ private slots:
         QVERIFY(bodies.at(0).contains(correction.toUtf8()));
         QVERIFY(bodies.at(1).contains(QString::fromUtf8("我最近睡得早").toUtf8()));
         QVERIFY(bodies.at(1).contains(correction.toUtf8()));
+        bool foundDelivery = false;
+        for (const auto &value : QJsonDocument::fromJson(bodies.at(1)).object()["messages"].toArray()) {
+            const auto message = value.toObject();
+            const auto content = message["content"].toString();
+            if (message["role"] == QStringLiteral("assistant")
+                && content.startsWith(QStringLiteral("[主动消息已交给渠道"))
+                && content.endsWith(first["message"].toString()))
+                foundDelivery = true;
+        }
+        QVERIFY(foundDelivery);
         QVERIFY(bodies.at(1).contains(
             first.value(QStringLiteral("message")).toString().toUtf8()));
         QVERIFY(bodies.at(1).contains(QString::fromUtf8("【主动交谈表达】").toUtf8()));
         QVERIFY(bodies.at(1).contains(
             QString::fromUtf8("【服务端交谈输出契约 v1】").toUtf8()));
+        auto newIntent = intent(QStringLiteral("reflection/3"));
+        newIntent.insert("topic", QStringLiteral("想分享刚想到的故事标题"));
+        model.requestProactiveExpression(newIntent);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 8000);
+        QCOMPARE(finished.takeFirst().at(0).toJsonObject()["state"].toString(),
+                 QStringLiteral("expressed"));
     }
 
     void legacyContactBasisIsRetiredForNewProduction()
@@ -6226,6 +6244,7 @@ private slots:
             QVERIFY(rewindOpenWakeClock());
             const auto wake = review.wake(12, 60, openWake);
             QVERIFY2(wake.started, qPrintable(wake.reason));
+            QCOMPARE(requested.last().at(2).toJsonObject().value("activity_slot_available"), QJsonValue(false));
             const qlonglong id = requested.last().at(0).toLongLong();
             const int version = requested.last().at(1).toInt();
             const auto origin = requested.last().at(2).toJsonObject()
@@ -6247,9 +6266,12 @@ private slots:
                      QStringLiteral("deferred"));
             const auto failure = db.reviewFailure(
                 QStringLiteral("open_wake"), QStringLiteral("wake/%1").arg(id));
-            QCOMPARE(failure.value(QStringLiteral("last_reason")).toString(),
+            QCOMPARE(failure.value(QStringLiteral("consecutive_failures")).toInt(), 0);
+            QCOMPARE(textMemorySql(QStringLiteral(
+                         "SELECT error_code FROM open_wake WHERE id=%1").arg(id)),
                      QStringLiteral("already_active"));
-            QCOMPARE(failure.value(QStringLiteral("consecutive_failures")).toInt(), 1);
+            QVERIFY(scalarMemorySql(QStringLiteral(
+                "SELECT next_due_at-unixepoch() FROM open_wake WHERE id=%1").arg(id)) > 1700);
             QCOMPARE(scalarMemorySql(QStringLiteral(
                          "SELECT count(*) FROM chat_history WHERE thought IS NOT NULL")),
                      qint64(1));

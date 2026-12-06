@@ -2082,9 +2082,9 @@ QList<HistoryTurn> MemoryManager::getHistoryTurn(int N, const QString &channel, 
 
     QSqlQuery query(m_db);
     QString sql = R"(
-        SELECT id, user_input, raw_reply, timestamp, turn_kind, subject, speaker
+        SELECT id, user_input, raw_reply, timestamp, turn_kind, subject, speaker, turn_state
         FROM (
-            SELECT id, user_input, raw_reply, timestamp, turn_kind, subject, speaker
+            SELECT id, user_input, raw_reply, timestamp, turn_kind, subject, speaker, turn_state
             FROM chat_history
             WHERE channel = :channel AND session_id = :session_id
               AND sensitive=0 AND (:before=0 OR id<:before)
@@ -2106,6 +2106,7 @@ QList<HistoryTurn> MemoryManager::getHistoryTurn(int N, const QString &channel, 
         turn.userInput = query.value("user_input").toString();
         turn.rawReply = query.value("raw_reply").toString();
         turn.timestamp = query.value("timestamp").toDateTime();
+        turn.state = query.value("turn_state").toString();
         turn.turnKind = query.value("turn_kind").toString();
         turn.subject = query.value("subject").toString();
         turn.speaker = query.value("speaker").toString();
