@@ -1,9 +1,25 @@
 #pragma once
 
 #include "cognitivecontext.h"
+#include "cognitiveorigin.h"
 #include <QDebug>
 #include <QJsonDocument>
 #include <functional>
+
+inline bool reflectionSourceVisible(const CognitiveEvidence &evidence, const QJsonObject &thread)
+{
+    qint64 turn = thread.value("id").toInteger();
+    if (thread.contains("origin")) {
+        CognitiveOrigin origin;
+        if (!CognitiveOrigin::fromJson(thread.value("origin").toObject(), &origin)
+            || origin.kind != CognitiveOrigin::Reflection || (turn && turn != origin.id))
+            return false;
+        turn = origin.id;
+    }
+    return turn > 0 && !evidence.text.isEmpty()
+        && evidenceRefMatches(evidence, QStringLiteral("chat/%1").arg(turn))
+        && thread.value("owner_statement").toString().contains(evidence.text);
+}
 
 inline CognitiveProjectionStats measureProjection(
     const QJsonArray &messages, const CognitiveContext &shadowContext,
@@ -38,9 +54,7 @@ inline CognitiveProjectionStats measureProjection(
         for (const auto &content : finalContents) {
             const auto thread = QJsonDocument::fromJson(content.toUtf8()).object();
             if (field == QStringLiteral("source_turn")) {
-                const auto ref = QStringLiteral("chat/%1").arg(thread.value("id").toInteger());
-                if (evidenceRefMatches(evidence, ref)
-                    && thread.value("owner_statement").toString().contains(evidence.text))
+                if (reflectionSourceVisible(evidence, thread))
                     return true;
             } else if (field == QStringLiteral("concern_source")) {
                 const auto statement = thread["concern"].toObject()["source_statement"].toObject();

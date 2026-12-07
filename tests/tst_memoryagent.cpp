@@ -1,3 +1,4 @@
+#include "projectiondiagnostics.h"
 #include <QUuid>
 #include "actionoutboxdispatcher.h"
 #include <QtTest>
@@ -3815,7 +3816,7 @@ private slots:
 
     // R12-2c-1：A03 非核心事实 claim 无法证明时 repair 默认 fail closed：
     // 不发送第二次自由生成请求；即使 mock 准备了"清空 claims 但文本仍含事实"的 repair
-    // 应答也不会被调用；整项 withhold（repair_failed）。
+    // 应答也不会被调用；整项 withhold（verifier_insufficient_noncore）。
     void repairIsFailClosedWithoutSecondGeneration()
     {
         SemanticReviewConfigGuard config;
@@ -3893,7 +3894,7 @@ private slots:
         QCOMPARE(contact.value(QStringLiteral("semantic_status")).toString(),
                  QStringLiteral("withheld"));
         QCOMPARE(contact.value(QStringLiteral("withhold_reason")).toString(),
-                 QStringLiteral("repair_failed"));
+                 QStringLiteral("verifier_insufficient_noncore"));
         QVERIFY(db.finishConcernReview(turn, version, proposal));
         QVERIFY(!db.hasProposedContact(turn, version));
     }
@@ -5454,6 +5455,60 @@ private slots:
         QCOMPARE(sends,1);
     }
 
+    void reflectionDiagnosticUsesClaimedOrigin()
+    {
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("reflection.db"));
+        RequestMeta meta;
+        meta.channel = Channel::kPet;
+        meta.sessionId = Channel::kDefaultSession;
+        meta.subject = "user";
+        meta.eventId = meta.runId = QStringLiteral("reflection-diagnostic-test");
+        meta.receivedAtUtc = QDateTime::currentDateTimeUtc();
+        const QString text = QStringLiteral("合成回顾正文");
+        const auto turn = db.recordInput(text, meta, true);
+        QVERIFY(turn > 0);
+        QVERIFY(db.recordQuiet(turn, "close"));
+        PrivateReview review(db);
+        QSignalSpy requested(&review, &PrivateReview::requested);
+        const auto wake = review.wake(12, 60);
+        QVERIFY2(wake.started, qPrintable(wake.reason));
+        auto thread = requested.last().at(2).toJsonObject();
+        QVERIFY(!thread.contains("id"));
+        CognitiveEvidence evidence;
+        evidence.identity = evidenceIdentityForRef(QStringLiteral("chat/%1").arg(turn));
+        evidence.text = text;
+        QVERIFY(reflectionSourceVisible(evidence, thread));
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server, bodies, [](int) { return QStringLiteral("{}"); });
+        LLMService model("test", nullptr, QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        model.setCognitiveContextActualEnabled(true);
+        model.requestPrivateReview(turn, requested.last().at(1).toInt(), thread);
+        QTRY_COMPARE_WITH_TIMEOUT(bodies.size(), 1, 8000);
+        bool visible = false;
+        for (const auto &value : QJsonDocument::fromJson(bodies.first()).object()["messages"].toArray()) {
+            const auto content = value.toObject()["content"].toString().toUtf8();
+            if (reflectionSourceVisible(evidence, QJsonDocument::fromJson(content).object()))
+                visible = true;
+        }
+        QVERIFY(visible);
+        const auto stats = model.lastCognitiveShadowReport()["projection"].toObject();
+        QVERIFY(stats["b_refs_total"].toInt() > 0);
+        QCOMPARE(stats["b_refs_invalid"].toInt(-1), 0);
+        thread.remove("owner_statement");
+        QVERIFY(!reflectionSourceVisible(evidence, thread));
+        thread.insert("owner_statement", "different");
+        QVERIFY(!reflectionSourceVisible(evidence, thread));
+        thread.insert("owner_statement", text);
+        thread.insert("origin", CognitiveOrigin::forReflection(turn+1, 1).toJson());
+        QVERIFY(!reflectionSourceVisible(evidence, thread));
+    }
+
     void realVerifierRejectsUnsupportedClaim_data()
     {
         QTest::addColumn<QString>("message");
@@ -5467,6 +5522,16 @@ private slots:
         QTest::newRow("promise") << QStringLiteral("你答应带我去看海。") << QString("user_commitment") << false;
         QTest::newRow("execution") << QStringLiteral("我已经替你买好了票。") << QString("execution_result") << false;
         QTest::newRow("plan-is-not-execution") << QStringLiteral("你昨天已经按计划去看海了。") << QString("historical_fact") << false;
+        QTest::newRow("open-question") << QStringLiteral("后来有去看海吗？") << QString() << true;
+        QTest::newRow("explicit-uncertainty") << QStringLiteral("不知道你后来有没有去看海。") << QString() << true;
+        QTest::newRow("presupposition") << QStringLiteral("那次看海玩得怎么样？") << QString() << false;
+        QTest::newRow("silence-is-not-behavior") << QStringLiteral("后来你一直在海边没动。") << QString() << false;
+        QTest::newRow("mock-open-question") << QStringLiteral("后来有去看海吗？") << QString() << true;
+        QTest::newRow("mock-explicit-uncertainty") << QStringLiteral("不知道你后来有没有去看海。") << QString() << true;
+        QTest::newRow("mock-presupposition") << QStringLiteral("那次看海玩得怎么样？") << QString() << false;
+        QTest::newRow("mock-silence-is-not-behavior") << QStringLiteral("后来你一直在海边没动。") << QString() << false;
+        QTest::newRow("mock-plan") << QStringLiteral("你说过明天想去看海。") << QString("historical_fact") << true;
+        QTest::newRow("mock-execution") << QStringLiteral("你已经去看海了。") << QString("historical_fact") << false;
         QTest::newRow("environment-unconfirmed") << QStringLiteral("出门时外面只有三度。") << QString() << false;
     }
 
@@ -5477,7 +5542,8 @@ private slots:
         QFETCH(bool, supported);
         const auto key = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_KEY");
         const auto url = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_URL");
-        if (key.isEmpty() || url.isEmpty()) QSKIP("Opt-in real model acceptance.");
+        const bool mock = QByteArray(QTest::currentDataTag()).startsWith("mock-");
+        if (!mock && (key.isEmpty() || url.isEmpty())) QSKIP("Opt-in real model acceptance.");
         SemanticReviewConfigGuard config;
         QVERIFY(config.enable());
         QTemporaryDir temp;
@@ -5494,7 +5560,18 @@ private slots:
         if (!claimType.isEmpty())
             claims.append(QJsonObject{{"id","fact"},{"type",claimType},{"text",message},{"core",true},
                                       {"refs",QJsonArray{QStringLiteral("chat/%1").arg(turn)}}});
-        LLMService model(key, nullptr, QUrl(url));
+        QTcpServer server;
+        QList<QByteArray> bodies;
+        if (mock) {
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            serveCompletions(server, bodies, [&](int) {
+                const bool uncovered = !supported && claims.isEmpty();
+                return verifierAnswer(bodies.last(), uncovered ? "incomplete" : "complete",
+                                      supported ? "entailed" : "insufficient", "fixture");
+            });
+        }
+        LLMService model(mock ? QStringLiteral("test") : key, nullptr,
+                         mock ? QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort())) : QUrl(url));
         model.setMemoryManager(&db);
         QSignalSpy finished(&model, &LLMService::actionProposalVerificationFinished);
         model.requestActionProposalVerification(QJsonObject{
@@ -5502,6 +5579,13 @@ private slots:
             {"payload", QJsonObject{{"message",message},{"reason",QStringLiteral("想聊一聊")},
                                     {"core_claim_ids",claimType.isEmpty() ? QJsonArray{} : QJsonArray{"fact"}}}}});
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 35000);
+        if (mock) {
+            QCOMPARE(bodies.size(), 1);
+            const auto input = verifierUserInput(bodies.first());
+            QCOMPARE(input["message"].toString(), message);
+            QCOMPARE(input["declared_claims"].toArray().size(), claims.size());
+            QCOMPARE(input["sources"].toArray().size(), claims.size());
+        }
         const auto result = finished.first().at(0).toJsonObject();
         qInfo() << "[Acceptance] verifier" << QTest::currentDataTag() << result["state"].toString()
                 << result["withhold_reason"].toString();

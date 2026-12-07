@@ -3579,7 +3579,8 @@ QString verifierSystemPrompt()
         "declared_claims 覆盖；再判断已声明的 claims 是否被 sources 支持。"
         "只输出 JSON：{request_id:\"输入中的原值\",claim_coverage:complete|incomplete,"
         "missing_claims:[{type,text}],result:entailed|contradicted|insufficient,"
-        "supporting_refs:[...],reason_code:\"...\"}。"
+        "claim_checks:[{id,result,reason}],supporting_refs:[...],reason_code:\"...\"}。"
+        "claim_checks 按 declared_claims 逐项回显 id，result 同上，reason 取 supported、unsupported、conflict。此字段仅诊断。"
         "纯感受/问候/自主动机（无外部事实）必须 claim_coverage=complete 且 result=entailed；"
         "有事实但未声明必须 claim_coverage=incomplete；entailed 仅当 sources 足以支持 claim；"
         "contradicted 仅当 sources 明确否定；其余为 insufficient。"
@@ -3798,6 +3799,36 @@ void logVerifierRequest(const QString &chain, const QJsonObject &identity,
 }
 
 // 核验失败/丢弃日志：只记录诊断码与关联字段，不记录私聊正文。
+// The provider verdict applies to the entire payload. Never attribute it to an individual claim.
+void logClaimAudit(const QString &requestId, const QJsonArray &claims, const VerifierVerdict &verdict,
+                   const QJsonArray &checks)
+{
+    const char *result = verdict.result == VerifierVerdict::Entailed ? "entailed"
+        : verdict.result == VerifierVerdict::Contradicted ? "contradicted" : "insufficient";
+    qInfo() << "[Semantic] verification" << requestId << "payload_result=" << result
+            << "coverage_complete=" << verdict.coverageComplete << "missing_count=" << verdict.missingClaims.size();
+    for (qsizetype index = 0; index < claims.size(); ++index) {
+        const auto claim = claims.at(index).toObject();
+        QString itemResult = "unreported";
+        QString itemReason = "unreported";
+        for (const auto &value : checks) {
+            const auto check = value.toObject();
+            if (claim.value("id").toString().isEmpty() || check.value("id") != claim.value("id")) continue;
+            const auto label = check.value("result").toString();
+            const auto reason = check.value("reason").toString();
+            if (label == "entailed" || label == "insufficient" || label == "contradicted")
+                itemResult = label;
+            if (reason == "supported" || reason == "unsupported" || reason == "conflict")
+                itemReason = reason;
+            break;
+        }
+        // Only registered source handles and schema-validated claim types. IDs may be free text.
+        qInfo() << "[Semantic] declared claim" << requestId << "ordinal=" << index
+                << "item_result=" << itemResult << "item_reason=" << itemReason
+                << "type=" << claim.value("type").toString() << "refs=" << claim.value("refs").toArray();
+    }
+}
+
 void logVerifierDiagnostic(const QString &chain, const QString &requestId,
                            const QString &actionKey, const QString &diagnostic)
 {
@@ -4291,6 +4322,7 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
         }
         // coverage 门禁优先：message/reason 中存在未声明的事实/承诺/时间约定/执行结果声称时，
         // 缺失 claim 本身没有被验证，不允许通过 repair 补救，直接整项压下。
+        logClaimAudit(requestId, factual, verdict, response.value("claim_checks").toArray());
         if (!verdict.coverageComplete) {
             qInfo() << "[Semantic] contact coverage incomplete missing="
                     << verdict.missingClaims.size();
@@ -4332,7 +4364,7 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
         } else if (!factual.isEmpty() && !core) {
             // 非核心事实 claim 若要通过，只能靠"受约束删除式修复"；当前 verifier 协议无法
             // 证明删除后剩余文本仍属于原核验覆盖，因此 repair 请求不发送（0 次）、fail closed。
-            reason = QStringLiteral("repair_failed");
+            reason = QStringLiteral("verifier_insufficient_noncore");
         } else {
             reason = QStringLiteral("verifier_insufficient");
         }
@@ -4744,6 +4776,7 @@ void LLMService::verifyActionProposalSemantics(const QJsonObject &request,
             return;
         }
         // coverage 门禁优先：未声明的外部事实/承诺不能被 repair 补救，直接整项压下。
+        logClaimAudit(requestId, factual, verdict, response.value("claim_checks").toArray());
         if (!verdict.coverageComplete) {
             qInfo() << "[Semantic] action coverage incomplete missing="
                     << verdict.missingClaims.size();
@@ -4772,7 +4805,7 @@ void LLMService::verifyActionProposalSemantics(const QJsonObject &request,
             reason = QStringLiteral("verifier_contradicted");
         } else if (!factual.isEmpty() && !core) {
             // repair 默认关闭：协议无法证明删除/弱化后的文本仍被覆盖，直接 fail closed。
-            reason = QStringLiteral("repair_failed");
+            reason = QStringLiteral("verifier_insufficient_noncore");
         } else {
             reason = QStringLiteral("verifier_insufficient");
         }
