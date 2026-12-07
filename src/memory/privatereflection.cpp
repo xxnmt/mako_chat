@@ -828,6 +828,10 @@ QJsonObject MemoryManager::concernReviewContext(qint64 turn,int version) const
     // 键名改成 own_next_review_at 并配一句说明，避免模型把它当成"约定时间到了"而现在联系。
     QJsonObject concernRecord{{"ref",QStringLiteral("concern/%1").arg(root>0 ? root : turn)},
                               {"head",QStringLiteral("reflection/%1").arg(turn)},
+                              {"source_statement",QJsonObject{
+                                  {"ref",QStringLiteral("chat/%1").arg(turn)},
+                                  {"text",input.left(512)}, {"excerpt_truncated",input.size()>512},
+                                  {"reported_at",reported}}},
                               {"topic",topic},
                               {"watch",watch},
                               {"own_reflection",note},

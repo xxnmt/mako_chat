@@ -214,7 +214,7 @@ public:
                             qlonglong concernTurn, const QJsonArray &claims) const;
 
     // 单条 ref 的文本摘要（无文本时 ref 仍保留，text 为空）。供审计/调试。
-    QString refExcerpt(const QString &ref, int maxChars = 512) const;
+    QString refExcerpt(const QString &ref, int maxChars, QString &reportedAt) const;
 
     // ===== R12-2c-1：verifier 协议严格解析 / 服务端语义状态映射 =====
     // 只接受封闭枚举：claim_coverage ∈ {complete,incomplete}；

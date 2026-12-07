@@ -1149,8 +1149,9 @@ QString ActionPolicy::validateMotivation(const QString &channel, const QString &
     return {};
 }
 
-QString ActionPolicy::refExcerpt(const QString &ref, int maxChars) const
+QString ActionPolicy::refExcerpt(const QString &ref, int maxChars, QString &reportedAt) const
 {
+    reportedAt.clear();
     if (!m_memory || ref.isEmpty()) return {};
     const auto truncate = [maxChars](const QString &text) { return text.left(qMax(0, maxChars)); };
     if (ref.startsWith(QStringLiteral("reply/"))) {
@@ -1162,25 +1163,32 @@ QString ActionPolicy::refExcerpt(const QString &ref, int maxChars) const
     if (ref.startsWith(QStringLiteral("chat/"))) {
         const auto turn = ref.mid(5).section(':', 0, 0).toLongLong();
         QSqlQuery row(m_memory->m_db);
-        row.prepare("SELECT coalesce(user_input,''),coalesce(raw_reply,'') FROM chat_history WHERE id=?");
+        row.prepare("SELECT h.user_input,h.raw_reply,coalesce(s.reported,h.timestamp) FROM chat_history h "
+                    "LEFT JOIN cognitive_source s ON s.event=h.cognitive_event AND s.channel=h.channel "
+                    "AND s.session=h.session_id AND s.subject=h.subject AND s.input=h.user_input WHERE h.id=?");
         row.addBindValue(turn);
         if (!row.exec() || !row.next()) return {};
         const auto input = row.value(0).toString();
+        if (!input.isEmpty()) reportedAt = row.value(2).toString();
         return truncate(input.isEmpty() ? replyText(row.value(1).toString()) : input);
     }
     if (ref.startsWith(QStringLiteral("source/"))) {
         const auto id = ref.mid(QStringLiteral("source/").size()).section(':', 0, 0).toLongLong();
         QSqlQuery row(m_memory->m_db);
-        row.prepare("SELECT input FROM cognitive_source WHERE id=?");
+        row.prepare("SELECT input,reported FROM cognitive_source WHERE id=?");
         row.addBindValue(id);
-        return row.exec() && row.next() ? truncate(row.value(0).toString()) : QString();
+        if (!row.exec() || !row.next()) return {};
+        reportedAt = row.value(1).toString();
+        return truncate(row.value(0).toString());
     }
     if (ref.startsWith(QStringLiteral("raw_event/"))) {
         const auto id = ref.mid(QStringLiteral("raw_event/").size()).section(':', 0, 0).toLongLong();
         QSqlQuery row(m_memory->m_db);
-        row.prepare("SELECT coalesce(content,'') FROM raw_events WHERE id=?");
+        row.prepare("SELECT content,occurred_at FROM raw_events WHERE id=?");
         row.addBindValue(id);
-        return row.exec() && row.next() ? truncate(row.value(0).toString()) : QString();
+        if (!row.exec() || !row.next()) return {};
+        reportedAt = row.value(1).toString();
+        return truncate(row.value(0).toString());
     }
     if (ref.startsWith(QStringLiteral("reflection/"))) {
         const auto turn = ref.mid(QStringLiteral("reflection/").size()).section(':', 0, 0).toLongLong();
@@ -1256,6 +1264,7 @@ bool ActionPolicy::proposalEvidence(const QJsonArray &claims, QJsonArray *source
     QJsonArray evidence;
     for (auto ref = references.cbegin(); ref != references.cend(); ++ref) {
         QString excerpt;
+        QString reportedAt;
         if (ref.value() && ref.key().startsWith(QStringLiteral("chat/"))) {
             QSqlQuery row(m_memory->m_db);
             row.prepare("SELECT raw_reply FROM chat_history WHERE id=? AND turn_state='handed_off'");
@@ -1263,11 +1272,12 @@ bool ActionPolicy::proposalEvidence(const QJsonArray &claims, QJsonArray *source
             if (!row.exec() || !row.next()) return false;
             excerpt = replyText(row.value(0).toString());
         } else {
-            excerpt = refExcerpt(ref.key(), std::numeric_limits<int>::max());
+            excerpt = refExcerpt(ref.key(), std::numeric_limits<int>::max(), reportedAt);
         }
         if (excerpt.trimmed().isEmpty()) return false;
-        evidence.append(QJsonObject{{QStringLiteral("ref"), ref.key()},
-                                    {QStringLiteral("text"), excerpt}});
+        QJsonObject source{{"ref", ref.key()}, {"text", excerpt}};
+        if (!reportedAt.isEmpty()) source.insert("reported_at", reportedAt);
+        evidence.append(source);
     }
     *sources = evidence;
     return true;
@@ -1287,11 +1297,13 @@ QJsonArray ActionPolicy::claimSources(const QString &channel, const QString &ses
             const auto ref = refValue.toString().trimmed();
             if (ref.isEmpty() || seen.contains(ref)) continue;
             seen.insert(ref);
-            QString text = refExcerpt(ref, 512);
+            QString reportedAt;
+            QString text = refExcerpt(ref, 512, reportedAt);
             if (text.size() > budget) text = text.left(qMax(0, budget));
             budget -= text.size();
-            sources.append(QJsonObject{{QStringLiteral("ref"), ref},
-                                       {QStringLiteral("text"), text}});
+            QJsonObject source{{"ref", ref}, {"text", text}};
+            if (!reportedAt.isEmpty()) source.insert("reported_at", reportedAt);
+            sources.append(source);
             if (sources.size() >= 4) return sources;
             if (budget <= 0) return sources;
         }

@@ -738,9 +738,13 @@ CognitiveProjectionOptions reviewProjectionOptions(
                          QStringLiteral("review_thread:source_reflection"));
         }
     } else if (kind == QStringLiteral("concern")) {
-        // 关注 thread 不携带来源发言原文（只有自己的 note/后续 since）；不能把 chat/<head>
-        // 当成已序列化。只登记 thread 里确实有正文的 note/concern/since 身份。
         const QJsonObject concernRecord = thread.value(QStringLiteral("concern")).toObject();
+        const auto statement = concernRecord.value("source_statement").toObject();
+        if (statement.value("ref").toString() == QStringLiteral("chat/%1").arg(id)
+            && !statement.value("excerpt_truncated").toBool(true)) {
+            markChatBody(id, statement.value("text").toString(),
+                         QStringLiteral("review_thread:concern_source"));
+        }
         const QString concernRef = concernRecord.value(QStringLiteral("ref")).toString();
         if (!concernRef.isEmpty()) {
             markIdentity(concernRef, 0, QString(), QStringLiteral("review_thread:concern"));

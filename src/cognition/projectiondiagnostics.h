@@ -42,6 +42,12 @@ inline CognitiveProjectionStats measureProjection(
                 if (evidenceRefMatches(evidence, ref)
                     && thread.value("owner_statement").toString().contains(evidence.text))
                     return true;
+            } else if (field == QStringLiteral("concern_source")) {
+                const auto statement = thread["concern"].toObject()["source_statement"].toObject();
+                if (!statement["excerpt_truncated"].toBool(true)
+                    && evidenceRefMatches(evidence, statement["ref"].toString())
+                    && statement["text"].toString().contains(evidence.text))
+                    return true;
             } else {
                 for (const auto &value : thread.value(field).toArray()) {
                     const auto row = value.toObject();
