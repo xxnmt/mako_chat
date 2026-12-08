@@ -7,7 +7,8 @@ namespace ProjectionText {
 inline QString truncateText(const QString &text, int maxChars)
 {
     if (maxChars <= 0 || text.size() <= maxChars) return text;
-    return text.left(maxChars) + QStringLiteral("…");
+    if (maxChars == 1) return QStringLiteral("…");
+    return text.left(maxChars - 1) + QStringLiteral("…");
 }
 
 inline QString projectionIso(const QDateTime &value)

@@ -360,6 +360,7 @@ add_phase0_test(tst_cognitivecontext
     ${PROJECT_SOURCE_DIR}/src/cognition/cognitivecontext.h
     ${PROJECT_SOURCE_DIR}/src/cognition/cognitivecontext.cpp
     ${PROJECT_SOURCE_DIR}/src/cognition/cognitiveprojection.cpp
+    ${PROJECT_SOURCE_DIR}/src/cognition/projectiontext.h
     ${PROJECT_SOURCE_DIR}/src/cognition/cognitivesnapshot.h
     ${PROJECT_SOURCE_DIR}/src/cognition/cognitivesnapshot.cpp
     ${PROJECT_SOURCE_DIR}/src/cognition/promptassembler.h

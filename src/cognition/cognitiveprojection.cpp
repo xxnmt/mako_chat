@@ -384,16 +384,17 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
         for (const QString &key : bodyFields) total += row.value(key).toString().size();
         return total;
     };
-    const auto truncateRowBody = [&bodyFields](QJsonObject &row, int target) {
-        int removed = 0;
+    const auto truncateRowBody = [&bodyFields, &rowBodyChars](QJsonObject &row, int target) {
+        const int before = rowBodyChars(row);
         for (const QString &key : bodyFields) {
             const QString value = row.value(key).toString();
             if (value.size() <= target) continue;
-            removed += value.size() - target;
             row.insert(key, truncateText(value, target));
             row.insert(QStringLiteral("truncated"), true);
         }
-        return removed;
+        // 预算循环以实际缩短量为进度依据。不能把“目标长度”误当成最终长度，
+        // 否则目标处恰好带省略号时会出现 removed>0 但序列化大小不变，导致主线程死循环。
+        return before - rowBodyChars(row);
     };
     const auto findByDisplayRef = [&context](const QString &ref) -> const CognitiveEvidence * {
         for (const auto &evidence : context.evidence) {

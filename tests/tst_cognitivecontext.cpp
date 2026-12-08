@@ -12,6 +12,7 @@
 #include "configmanager.h"
 #include "memorymanager.h"
 #include "promptassembler.h"
+#include "projectiontext.h"
 #include "sentencedata.h"
 
 namespace {
@@ -114,6 +115,7 @@ private slots:
     void projectionDedupesAndKeepsRefs();
     void projectionKeepsFullForUnserialized();
     void projectionBudgetTrimsExplicitly();
+    void projectionBudgetTrimAlwaysMakesProgress();
     void projectionGroupHasNoPrivateDomains();
     void projectionStructuredFieldsPreserved();
     void projectionOriginKindDoesNotCrossMap();
@@ -924,6 +926,42 @@ void CognitiveContextTest::projectionBudgetTrimsExplicitly()
     QVERIFY2(bytes <= options.snapshotBudgetBytes,
              qPrintable(QStringLiteral("snapshot projection bytes=%1").arg(bytes)));
     QVERIFY(projection.stats.snapshotBudgetBytes == 900);
+}
+
+void CognitiveContextTest::projectionBudgetTrimAlwaysMakesProgress()
+{
+    using ProjectionText::truncateText;
+
+    // 41 -> 40 必须真的缩短一个字符。旧实现生成“40 字 + 省略号”，
+    // 长度仍为 41，却向预算循环报告删除了 1 字，形成无限重试。
+    QCOMPARE(truncateText(QString(41, QLatin1Char('x')), 40).size(), 40);
+
+    const QDateTime at = nowUtc();
+    CognitiveContextRequest request = baseRequest();
+    request.currentInput = QStringLiteral("在吗");
+    request.meta.receivedAtUtc = at;
+    request.hasSnapshot = true;
+    request.snapshot.builtAtUtc = at;
+    request.snapshot.activities.append(QJsonObject{
+        {QStringLiteral("ref"), QStringLiteral("activity/41")},
+        {QStringLiteral("version"), 3},
+        {QStringLiteral("status"), QStringLiteral("active")},
+        {QStringLiteral("goal"), QString(1200, QLatin1Char('g'))},
+        {QStringLiteral("draft"), QString(41, QLatin1Char('x'))},
+        {QStringLiteral("summary"), QString(35, QLatin1Char('y'))}});
+    CognitiveContextBuilder builder(nullptr);
+    const CognitiveContext context = builder.buildShadow(request);
+
+    CognitiveProjectionOptions options;
+    options.entry = QStringLiteral("foreground_reply");
+    options.ownerPrivate = true;
+    options.snapshotBudgetBytes = 900;
+    const CognitiveProjection projection = projectModelInput(context, options);
+    const int bytes = QJsonDocument(projection.snapshotJson)
+                          .toJson(QJsonDocument::Compact).size();
+    QVERIFY2(bytes <= options.snapshotBudgetBytes,
+             qPrintable(QStringLiteral("snapshot projection bytes=%1").arg(bytes)));
+    QVERIFY(projection.stats.snapshotBudgetTrimmed);
 }
 
 void CognitiveContextTest::projectionGroupHasNoPrivateDomains()

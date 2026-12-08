@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QJsonArray>
+
 #include "cognitiveorigin.h"
 
 #include <QDateTime>
@@ -76,6 +78,8 @@ private:
     struct Attempt {
         CognitiveOrigin origin;      // runId 在领取时生成/来自 open_wake.run_id，必填
         bool contactAllowed = false;
+        QJsonArray pausedActivities;
+        qint64 activityEpoch = -1;
     };
 
     static QString kindTag(CognitiveOrigin::Kind kind);

@@ -380,7 +380,8 @@ public:
                               QString *reason=nullptr,QDateTime *nextEligibleAt=nullptr,
                               const QString &scopeKey=QStringLiteral("owner"));
     bool finishOpenWake(qlonglong id,int version,const QString &decision,const QString &note,
-                        const QJsonObject &intent,int nextWakeMinutes,QString *error=nullptr);
+                        const QJsonObject &intent,int nextWakeMinutes,QString *error=nullptr,
+                        const QJsonObject &activityAction={});
     // R12-1b：OpenWake 的 start_activity 提交。与 finishOpenWake 一样是带 version CAS 的
     // 单一事务：先创建 internal 活动（origin_kind=open_wake、origin_ref=wake/<id>、
     // run_id=open_wake.run_id，单 active 跨存储检查），再完成 open_wake/更新调度状态；
@@ -824,6 +825,9 @@ signals:
     void searchChunksChanged();
 
 private:
+    QJsonObject applyActivityActionImpl(const QString &ref, int expectedVersion, const QString &action,
+                                        int afterMinutes, const QString &reason, QString *error,
+                                        bool inTransaction);
     QString m_personaPromptPath;
     qint64 bumpActionContextEpoch(const QString &reason, const QString &personaRevision);
     // ActionPolicy 是主动联系策略的确定性校验器：它只读本类的连接做 ref 存在性/

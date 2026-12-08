@@ -6827,7 +6827,7 @@ QJsonObject MemoryManager::claimOpenWake(int dailyLimit, int cooldownSeconds,
 
 bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &decision,
                                    const QString &note, const QJsonObject &intent,
-                                   int nextWakeMinutes, QString *error)
+                                   int nextWakeMinutes, QString *error, const QJsonObject &activityAction)
 {
     if (error) error->clear();
     const auto fail = [error](const QString &code) {
@@ -6836,7 +6836,7 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
     };
     if (!m_db.isOpen()) return fail(QStringLiteral("db_error"));
     if (decision != QStringLiteral("rest") && decision != QStringLiteral("reflect")
-        && decision != QStringLiteral("contact"))
+        && decision != QStringLiteral("contact") && decision != QStringLiteral("activity_action"))
         return fail(QStringLiteral("invalid_decision"));
     const QString trimmedNote = note.trimmed();
     if (trimmedNote.size() > 240) return fail(QStringLiteral("invalid_note"));
@@ -6851,6 +6851,23 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
     if (!q.next()) return fail(QStringLiteral("cas_conflict"));
     const QString scope = q.value(0).toString();
     q.finish();
+    const bool changesActivity = decision == QStringLiteral("activity_action");
+    const auto action = activityAction.value("action").toString();
+    if (changesActivity) {
+        if (scope != "owner" || !ConfigManager::instance().getProactiveConfig().privateWriting)
+            return fail(QStringLiteral("writing_disabled"));
+        if (action != "resume" && action != "abandon")
+            return fail(QStringLiteral("invalid_action"));
+        const auto activityRef = activityAction.value("activity_ref").toString();
+        const auto expectedVersion = activityAction.value("expected_version").toInt(-1);
+        const auto view = activityByRef(activityRef);
+        if (view.value("version").toInt(-1) != expectedVersion || view.value("status") != "paused")
+            return fail(QStringLiteral("cas_conflict"));
+        QString activityError;
+        if (applyActivityActionImpl(activityRef, expectedVersion, action, -1,
+                                    activityAction.value("reason").toString(), &activityError, true).isEmpty())
+            return fail(activityError);
+    }
     // nextWakeMinutes 由调用方按分钟给出；内存层夹紧 5..1440（0 按最小值 5 处理）。
     const int minutes = qBound(5, nextWakeMinutes, 1440);
     const qlonglong now = QDateTime::currentSecsSinceEpoch();
@@ -6889,6 +6906,8 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
     if (!q.exec()) return fail(QStringLiteral("db_error"));
     if (!m_db.commit()) return fail(QStringLiteral("db_error"));
     rollback.dismiss();
+    if (changesActivity && action == "abandon")
+        bumpActionContextEpoch(QStringLiteral("activity_abandoned"));
     qInfo() << "[OpenWake] finished id=" << id << "decision=" << decision
             << "next_due=" << nextDue;
     return true;
@@ -8533,6 +8552,14 @@ QJsonObject MemoryManager::applyActivityAction(const QString &ref, int expectedV
                                                const QString &action, int afterMinutes,
                                                const QString &reason, QString *error)
 {
+    return applyActivityActionImpl(ref, expectedVersion, action, afterMinutes, reason, error, false);
+}
+
+QJsonObject MemoryManager::applyActivityActionImpl(const QString &ref, int expectedVersion,
+                                                   const QString &action, int afterMinutes,
+                                                   const QString &reason, QString *error,
+                                                   bool inTransaction)
+{
     if (error) error->clear();
     const auto fail = [error](const QString &code) {
         if (error) *error = code;
@@ -8576,8 +8603,8 @@ QJsonObject MemoryManager::applyActivityAction(const QString &ref, int expectedV
                            {QStringLiteral("version"), view.value(QStringLiteral("version"))}};
     }
     const qlonglong now = QDateTime::currentSecsSinceEpoch();
-    if (!m_db.transaction()) return fail(QStringLiteral("db_error"));
-    auto rollback = qScopeGuard([this] { m_db.rollback(); });
+    if (!inTransaction && !m_db.transaction()) return fail(QStringLiteral("db_error"));
+    auto rollback = qScopeGuard([this, inTransaction] { if (!inTransaction) m_db.rollback(); });
     QSqlQuery current(m_db);
     current.prepare(QStringLiteral("SELECT * FROM internal_activity WHERE id=?"));
     current.addBindValue(parsed.id);
@@ -8684,11 +8711,11 @@ QJsonObject MemoryManager::applyActivityAction(const QString &ref, int expectedV
     update.addBindValue(expectedVersion);
     if (!update.exec()) return fail(QStringLiteral("db_error"));
     if (update.numRowsAffected() != 1) return fail(QStringLiteral("cas_conflict"));
-    if (!m_db.commit()) return fail(QStringLiteral("db_error"));
+    if (!inTransaction && !m_db.commit()) return fail(QStringLiteral("db_error"));
     rollback.dismiss();
     // R12-2c-3：成果撤回（放弃活动）是行动语境变化：旧在途分享/联系提案按 fence epoch 失效，
     // 历史活动/成果行保留不删除。完成/暂停/resume 等生命周期常规推进不额外 bump。
-    if (newStatus == QStringLiteral("abandoned"))
+    if (!inTransaction && newStatus == QStringLiteral("abandoned"))
         bumpActionContextEpoch(QStringLiteral("activity_abandoned"));
     QJsonObject result{{QStringLiteral("ref"), parsed.ref()},
                        {QStringLiteral("origin"), QStringLiteral("internal")},

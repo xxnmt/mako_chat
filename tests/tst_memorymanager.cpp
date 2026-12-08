@@ -8263,6 +8263,43 @@ private slots:
 
     // R12-1b：OpenWake start_activity 与完成 wake 在同一事务：成功同时落活动+committed；
     // 活动冲突时整体失败，不产生半写（wake 仍 running，无内部活动）。
+    void openWakeResumesPausedActivity()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("openwake-resume.db");
+        ProactiveIdentityGuard identity;
+        QVERIFY(identity.writeIdentity(R"({"proactive":{"private_writing":true}})"));
+        MemoryManager db(path);
+        QString error;
+        const auto activity = db.createActivity("owner", Channel::kPet, Channel::kDefaultSession,
+                                                "Notebook", "Finish the page", "foreground",
+                                                "chat/1", "resume-test", &error);
+        QVERIFY2(!activity.isEmpty(), qPrintable(error));
+        const auto ref = activity["ref"].toString();
+        const auto paused = db.applyActivityAction(ref, activity["version"].toInt(), "pause", -1, {}, &error);
+        QVERIFY2(!paused.isEmpty(), qPrintable(error));
+        QVERIFY(db.ensureOpenWakeScheduled("owner", 0));
+        QVERIFY(makeOpenWakeDue(path, "resume-due"));
+        QVERIFY(rewindReviewCooldown(path, "resume-clock"));
+        const auto wake = db.claimOpenWake(12, 60, 12, 100, 4, &error);
+        QVERIFY2(!wake.isEmpty(), qPrintable(error));
+        const auto id = wake["id"].toInteger();
+        const auto version = wake["version"].toInt();
+        QJsonObject action{{"action", "resume"}, {"activity_ref", ref},
+                           {"expected_version", activity["version"]}};
+        QVERIFY(!db.finishOpenWake(id, version, "activity_action", {}, {}, 30, &error, action));
+        QCOMPARE(error, QStringLiteral("cas_conflict"));
+        QCOMPARE(db.activityByRef(ref)["status"].toString(), QStringLiteral("paused"));
+        action["expected_version"] = paused["version"];
+        QVERIFY2(db.finishOpenWake(id, version, "activity_action", {}, {}, 30, &error, action),
+                 qPrintable(error));
+        const auto resumed = db.activityByRef(ref);
+        QCOMPARE(resumed["status"].toString(), QStringLiteral("active"));
+        QCOMPARE(resumed["goal"].toString(), QStringLiteral("Finish the page"));
+        QVERIFY(!db.finishOpenWake(id, version, "activity_action", {}, {}, 30, &error, action));
+    }
+
     void openWakeStartActivityTransactional()
     {
         QTemporaryDir dir;

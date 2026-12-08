@@ -810,7 +810,22 @@ WakeResult PrivateReview::wakeOpenWake(const OpenWakeConfig &openWake, int daily
     context.insert(QStringLiteral("time_context"), openWakeTimeContext(store, options));
     context.insert(QStringLiteral("recent_open_wake_notes"),
                    store.recentOpenWakeNotes(2, QStringLiteral("owner")));
-    active = Attempt{origin, false};
+    QJsonArray pausedActivities;
+    if (context.value("private_writing").toBool()) {
+        for (const auto &entry : store.currentActivitiesUnified(8)) {
+            const auto raw = entry.toObject();
+            if (raw.value("status") != "paused") continue;
+            const auto channel = raw.value("channel").toString();
+            const auto session = raw.value("session").toString();
+            if (!((channel == Channel::kPet && session == Channel::kDefaultSession)
+                  || (channel == Channel::kQQPrivate && ConfigManager::instance().isMasterQQ(session))))
+                continue;
+            const auto view = store.activityForModel(raw.value("ref").toString(), channel, session, "user", true);
+            if (!view.isEmpty()) pausedActivities.append(view);
+        }
+    }
+    context.insert("paused_activities", pausedActivities);
+    active = Attempt{origin, false, pausedActivities, store.actionContextEpoch()};
     qInfo() << "[OpenWake] reviewing" << id << version << "run=" << runId
             << "scope=" << origin.scope;
     qInfo().noquote()
@@ -1457,6 +1472,7 @@ void PrivateReview::receiveOpenWake(const Attempt &attempt, const QJsonObject &p
     QString decision;
     QString note;
     QJsonObject startActivityProposal;
+    QJsonObject activityAction;
     QJsonObject openWakeContact;
     if (rejectReason.isEmpty()) {
         const int schemaVersion = proposal.contains(QStringLiteral("schema_version"))
@@ -1503,6 +1519,7 @@ void PrivateReview::receiveOpenWake(const Attempt &attempt, const QJsonObject &p
             }
             if (decision != QStringLiteral("rest") && decision != QStringLiteral("reflect")
                 && decision != QStringLiteral("start_activity")
+                && decision != QStringLiteral("activity_action")
                 && decision != QStringLiteral("contact")) {
                 rejectReason = QStringLiteral("schema");
             } else if (decision == QStringLiteral("contact")) {
@@ -1530,6 +1547,23 @@ void PrivateReview::receiveOpenWake(const Attempt &attempt, const QJsonObject &p
             } else {
                 note = proposal.value(QStringLiteral("note")).toString().trimmed();
                 if (note.size() > 240) rejectReason = QStringLiteral("schema");
+            }
+            if (rejectReason.isEmpty() && decision == "activity_action") {
+                activityAction = proposal.value("activity_action").toObject();
+                const auto action = activityAction.value("action").toString();
+                bool offered = false;
+                for (const auto &entry : attempt.pausedActivities) {
+                    const auto row = entry.toObject();
+                    if (row.value("ref") == activityAction.value("activity_ref")
+                        && row.value("version") == activityAction.value("expected_version"))
+                        offered = true;
+                }
+                if (!offered || (action != "resume" && action != "abandon"))
+                    rejectReason = QStringLiteral("schema");
+                else if (attempt.activityEpoch != store.actionContextEpoch())
+                    rejectReason = QStringLiteral("cas_conflict");
+            } else if (proposal.contains("activity_action")) {
+                rejectReason = QStringLiteral("schema");
             }
             // R12-1b：start_activity 的接受条件与提案 schema。它只表示"产生意愿并开始安排"，
             // 不接受任何完成/产物/联系字段。
@@ -1820,7 +1854,7 @@ void PrivateReview::receiveOpenWake(const Attempt &attempt, const QJsonObject &p
         logResult(decision, QStringLiteral("commit"), reason);
         return;
     }
-    if (store.finishOpenWake(id, version, decision, note, intent, effectiveMinutes, &commitError)) {
+    if (store.finishOpenWake(id, version, decision, note, intent, effectiveMinutes, &commitError, activityAction)) {
         store.clearReviewFailure(QStringLiteral("open_wake"), ref);
         const qint64 nextDue = QDateTime::currentSecsSinceEpoch() + qint64(effectiveMinutes) * 60;
         qInfo().noquote()
