@@ -277,7 +277,7 @@ QJsonArray normalizedProactiveClaims(const QJsonObject &decision,
         *error = reason;
         return QJsonArray{};
     };
-    const auto resolve = [&](QJsonObject &claim) {
+    const auto resolve = [&](QJsonObject &claim, qsizetype claimOrdinal) {
         EvidencePurpose purpose;
         if (!ActionPolicy::purposeForClaimType(claim.value("type").toString(), &purpose)
             || !claim.value("id").isString() || claim.value("id").toString().trimmed().isEmpty()
@@ -293,11 +293,18 @@ QJsonArray normalizedProactiveClaims(const QJsonObject &decision,
                 && (ref == "artifact" || ref == "activity" || ref == "current_activity"
                     || ref == "activity_ref")) ref = artifactRef;
             if (!evidence.contains(ref)) {
+                static const QRegularExpression handle(QStringLiteral("^[a-z_]{1,24}/[0-9]{1,18}$"));
+                qInfo() << "[ProactiveExpression] unresolved claim" << "ordinal=" << claimOrdinal
+                        << "ref=" << (handle.match(ref).hasMatch() ? ref : QStringLiteral("unrecognized_handle"));
                 *error = QStringLiteral("expression_ref_unregistered");
                 return false;
             }
             const auto origin = evidence.value(ref).toObject();
-            const auto stableRef = origin.value("action_ref").toString(ref);
+            if (origin.contains("state_ref") && purpose != EvidencePurpose::CurrentState) {
+                *error = QStringLiteral("expression_ref_purpose_mismatch");
+                return false;
+            }
+            const auto stableRef = origin.value("state_ref").toString(origin.value("action_ref").toString(ref));
             if (stableRef.isEmpty()) {
                 *error = QStringLiteral("expression_ref_not_action_evidence");
                 return false;
@@ -327,7 +334,7 @@ QJsonArray normalizedProactiveClaims(const QJsonObject &decision,
     if (!explicitClaims.toArray().isEmpty()) {
         for (const auto &value : explicitClaims.toArray()) {
             auto claim = value.toObject();
-            if (!resolve(claim)) return {};
+            if (!resolve(claim, claims.size())) return {};
             const auto id = claim.value("id").toString();
             if (ids.contains(id)) return fail(QStringLiteral("duplicate_action_claim_id"));
             ids.insert(id);
@@ -355,7 +362,7 @@ QJsonArray normalizedProactiveClaims(const QJsonObject &decision,
             {"text", declaration.value("text").toString(sentence)},
             {"refs", declaration.value("refs")},
             {"core", false}};
-        if (!resolve(claim)) return {};
+        if (!resolve(claim, claims.size())) return {};
         claims.append(claim);
     }
     return claims;
@@ -376,7 +383,8 @@ QJsonObject cognitiveSnapshotMessage(MemoryManager *memory, const RequestMeta &m
                                      const QString &triggerRef, const QString &purpose,
                                      CognitiveSnapshot *outSnapshot = nullptr,
                                      SnapshotBuildStats *outStats = nullptr,
-                                     QJsonObject *actionEvidence = nullptr)
+                                     QJsonObject *actionEvidence = nullptr,
+                                     QJsonArray *visibleActivities = nullptr)
 {
     if (!memory) return {};
     // R12-1a：盲区不注入任何认知快照。前台入口已在调用前过滤；回顾/其它调用路径
@@ -385,6 +393,7 @@ QJsonObject cognitiveSnapshotMessage(MemoryManager *memory, const RequestMeta &m
     CognitiveSnapshotBuilder builder(memory);
     const auto snapshot=builder.build(meta,meta.runId,triggerRef,purpose);
     auto prompt=builder.toPromptJson(snapshot);
+    if (visibleActivities) *visibleActivities = prompt.value("activities").toArray();
     if (actionEvidence) {
         for (const auto &value : prompt.value("observations").toArray())
             registerActionEvidence(*actionEvidence, value.toObject(), "ref", "text");
@@ -1991,6 +2000,7 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
     auto &config = ConfigManager::instance();
     const bool ownerSurface = m_memoryManager && ((meta.channel == Channel::kPet && meta.sessionId == Channel::kDefaultSession)
         || (meta.channel == Channel::kQQPrivate && config.isMasterQQ(meta.sessionId)));
+    QJsonArray visibleActivities;
     const bool privateMemory = ownerSurface && meta.longTermMemoryEnabled
         && !config.isBlindZone(meta.channel, meta.sessionId);
     if (privateMemory && config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
@@ -2013,7 +2023,7 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
                 QStringLiteral("proactive_expression"),
                 shadowEnabled || actualEnabled ? &shadowSnapshot : nullptr,
                 shadowEnabled || actualEnabled ? &shadowSnapshotStats : nullptr,
-                &evidence);
+                &evidence, &visibleActivities);
             shadowSnapshotBuilt = shadowEnabled || actualEnabled;
             if (!snapshot.isEmpty()) {
                 messages.append(snapshot);
@@ -2176,6 +2186,7 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
                               QJsonDocument(projection.snapshotJson)
                                   .toJson(QJsonDocument::Compact)));
                 messages[shadowSnapshotMsgIndex] = snapshotMessage;
+                visibleActivities = projection.snapshotJson.value("activities").toArray();
             }
             messages.insert(
                 qMax(0, int(messages.size()) - 3),
@@ -2218,6 +2229,15 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
             m_cognitiveShadowReports.removeFirst();
     }
 
+    for (const auto &value : visibleActivities) {
+        const auto row = value.toObject();
+        const auto ref = row.value("ref").toString();
+        const auto version = row.value("version").toInt(-1);
+        if (!ref.startsWith("activity/") || version < 0 || row.value("status").toString().isEmpty()) continue;
+        auto entry = evidence.value(ref).toObject();
+        entry.insert("state_ref", QStringLiteral("activity_state/%1/%2").arg(ref.mid(9)).arg(version));
+        evidence.insert(ref, entry);
+    }
     registerActionEvidence(evidence, intent.value("evidence").toObject(), "activity_ref", "draft");
     QJsonObject expressionIntent = intent;
     expressionIntent.insert(QStringLiteral("request_id"), requestId);

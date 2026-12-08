@@ -647,7 +647,35 @@ RefEvidence readArtifactRef(const QSqlDatabase &db, const QString &ref)
 }
 
 // purpose → 单条 ref 的确定性读取。失败 reason 即对外可审计的原因码。
-RefEvidence readPurposeRef(const QSqlDatabase &db, EvidencePurpose purpose, const QString &ref,
+RefEvidence readActivityState(const MemoryManager *memory, const QString &ref,
+                              const QString &channel, const QString &session)
+{
+    RefEvidence result;
+    result.reason = QStringLiteral("activity_state_unavailable");
+    const auto parts = ref.split('/');
+    if (!memory || parts.size() != 3 || parts.first() != "activity_state") return result;
+    const bool ownerTarget = (channel == Channel::kPet && session == Channel::kDefaultSession)
+        || (channel == Channel::kQQPrivate && ConfigManager::instance().isMasterQQ(session));
+    if (!ownerTarget) return result;
+    const auto activityRef = QStringLiteral("activity/") + parts.at(1);
+    const auto row = memory->activityForModel(activityRef, channel, session, QStringLiteral("user"), true);
+    if (row.isEmpty() || !visibleSession(row["channel"].toString(), row["session"].toString(), channel, session))
+        return result;
+    if (row["ref"].toString() != activityRef || !row["version"].isDouble()
+        || QString::number(row["version"].toInt()) != parts.last()) {
+        result.reason = QStringLiteral("activity_state_changed");
+        return result;
+    }
+    QJsonObject facts;
+    for (const auto key : {"status", "version", "interest", "goal", "progress", "draft"})
+        if (row.contains(key)) facts.insert(key, row.value(key));
+    result.text = QString::fromUtf8(QJsonDocument(facts).toJson(QJsonDocument::Compact));
+    result.ok = true;
+    result.reason.clear();
+    return result;
+}
+
+RefEvidence readPurposeRef(const MemoryManager *memory, const QSqlDatabase &db, EvidencePurpose purpose, const QString &ref,
                             const QString &originReported, const QString &channel,
                             const QString &session)
 {
@@ -693,6 +721,7 @@ RefEvidence readPurposeRef(const QSqlDatabase &db, EvidencePurpose purpose, cons
         return readOwnerSourceRef(db, ref, originReported, QStringLiteral("stale_ref"),
                                   true, false, channel, session);
     case EvidencePurpose::CurrentState:
+        if (ref.startsWith("activity_state/")) return readActivityState(memory, ref, channel, session);
         // 当前状态：必须有当前/较新证据；没有来源基准时要求落在最近窗口内。
         return readOwnerSourceRef(db, ref, originReported,
                                   QStringLiteral("current_state_not_current"), true, true, channel, session);
@@ -725,7 +754,7 @@ RefEvidence readPurposeRef(const QSqlDatabase &db, EvidencePurpose purpose, cons
 // R12-2c-final-1：失败时把"第一个失败 ref / 它的 report 时间 / 来源基准时间"带回
 // ClaimValidation（只用于诊断日志；不改变判定结果），便于区分 claim type→purpose 映射问题
 // 与真正的来源缺失/时序问题。
-ClaimValidation validateClaimRefsWithOrigin(const QSqlDatabase &db, EvidencePurpose purpose,
+ClaimValidation validateClaimRefsWithOrigin(const MemoryManager *memory, const QSqlDatabase &db, EvidencePurpose purpose,
                                             const QJsonObject &claim,
                                             const QString &originReported,
                                             const QString &channel, const QString &session)
@@ -780,7 +809,7 @@ ClaimValidation validateClaimRefsWithOrigin(const QSqlDatabase &db, EvidencePurp
     validation.originReported = originReported;
     for (const auto &value : refs) {
         const QString ref = value.toString().trimmed();
-        const RefEvidence evidence = readPurposeRef(db, purpose, ref, originReported, channel, session);
+        const RefEvidence evidence = readPurposeRef(memory, db, purpose, ref, originReported, channel, session);
         if (!evidence.ok)
             return insufficient(evidence.reason, ref, evidence.reported);
         if (purpose == EvidencePurpose::ArtifactResult) {
@@ -1026,7 +1055,7 @@ ClaimValidation ActionPolicy::validateClaimForPurpose(const QString &channel, co
         originReported = originReportedText(origin);
         if (originReported.isEmpty()) return insufficient(QStringLiteral("origin_not_found"));
     }
-    ClaimValidation validation = validateClaimRefsWithOrigin(m_memory->m_db, purpose, claim,
+    ClaimValidation validation = validateClaimRefsWithOrigin(m_memory, m_memory->m_db, purpose, claim,
                                                               originReported, channel, session);
     if (validation.result == ClaimValidation::Entailed && validation.purpose.isEmpty())
         validation.purpose = evidencePurposeName(purpose);
@@ -1055,7 +1084,7 @@ ClaimValidation ActionPolicy::validateEvidenceRef(const QString &channel, const 
     }
     Q_UNUSED(channel);
     Q_UNUSED(session);
-    const RefEvidence evidence = readPurposeRef(m_memory->m_db, purpose, ref, originReported, channel, session);
+    const RefEvidence evidence = readPurposeRef(m_memory, m_memory->m_db, purpose, ref, originReported, channel, session);
     if (!evidence.ok) return insufficient(evidence.reason);
     ClaimValidation validation;
     validation.result = ClaimValidation::Entailed;
@@ -1087,7 +1116,7 @@ ClaimValidation ActionPolicy::validateClaimDeterministic(const QString &channel,
         if (!reader.originReason().isEmpty()) return insufficient(reader.originReason());
         originReported = reader.originReported();
     }
-    return validateClaimRefsWithOrigin(m_memory->m_db, purpose, claim, originReported, channel, session);
+    return validateClaimRefsWithOrigin(m_memory, m_memory->m_db, purpose, claim, originReported, channel, session);
 }
 
 QString ActionPolicy::validateMotivation(const QString &channel, const QString &session,
@@ -1154,6 +1183,10 @@ QString ActionPolicy::refExcerpt(const QString &ref, int maxChars, QString &repo
     reportedAt.clear();
     if (!m_memory || ref.isEmpty()) return {};
     const auto truncate = [maxChars](const QString &text) { return text.left(qMax(0, maxChars)); };
+    if (ref.startsWith("activity_state/")) {
+        const auto raw = m_memory->activityByRef(QStringLiteral("activity/") + ref.section('/', 1, 1));
+        return truncate(readActivityState(m_memory, ref, raw["channel"].toString(), raw["session"].toString()).text);
+    }
     if (ref.startsWith(QStringLiteral("reply/"))) {
         QSqlQuery row(m_memory->m_db);
         row.prepare("SELECT raw_reply FROM chat_history WHERE id=? AND sensitive=0 AND turn_state='handed_off'");

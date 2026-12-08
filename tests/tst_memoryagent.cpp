@@ -4470,6 +4470,13 @@ private slots:
         QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),qint64(0));
     }
 
+    void proactiveExpressionUsesConversationContinuityAndAllowsSilence_data()
+    {
+        QTest::addColumn<bool>("actual");
+        QTest::newRow("snapshot") << false;
+        QTest::newRow("actual-projection") << true;
+    }
+
     void proactiveExpressionUsesConversationContinuityAndAllowsSilence()
     {
         SemanticReviewConfigGuard config;
@@ -4524,6 +4531,14 @@ private slots:
         privateMeta.eventId = privateMeta.runId = QStringLiteral("continuity-private-correction");
         QVERIFY(db.saveQATurn(correction, "{}", {}, privateMeta));
 
+        QString activityError;
+        const auto activity = db.createActivity("owner", Channel::kPet, Channel::kDefaultSession,
+            "短篇", "写开头", "foreground", "chat/1", "expression-state-test", &activityError);
+        QVERIFY2(!activity.isEmpty(), qPrintable(activityError));
+        const QString ref = activity["ref"].toString();
+        const auto paused = db.applyActivityAction(ref, activity["version"].toInt(), "pause", -1,
+                                                  "稍后继续", &activityError);
+        QVERIFY2(!paused.isEmpty(), qPrintable(activityError));
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost));
         QList<QByteArray> bodies;
@@ -4535,8 +4550,8 @@ private slots:
                     R"("question":"是否开口","question_type":"fact","used_evidence":[],)"
                     R"("evidence_status":"sufficient","basis":"自发动机",)"
                     R"("unresolved_conflicts":[],"consult_required":false,"claims":[]},)"
-                    R"("sentences":[{"zh_text":"在吗？","ja_text":"いる？"}],)"
-                    R"("action_claims":[]})");
+                    R"("sentences":[{"zh_text":"我的短篇暂停了。","ja_text":"ひと休みだよ。"}],)"
+                    R"("action_claims":[{"id":"state","type":"current_state","text":"短篇暂停了","refs":["%1"]}]})").arg(ref);
             }
             return QStringLiteral(
                 R"({"conversation_action":"defer","evidence_decision":{)"
@@ -4547,6 +4562,8 @@ private slots:
         });
         LLMService model(QStringLiteral("test"), nullptr,
                          QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort())));
+        QFETCH(bool, actual);
+        model.setCognitiveContextActualEnabled(actual);
         model.setMemoryManager(&db);
         QSignalSpy finished(&model, &LLMService::proactiveExpressionFinished);
         const auto intent = [&db](const QString &ref) {
@@ -4580,6 +4597,24 @@ private slots:
         QCOMPARE(first.value(QStringLiteral("state")).toString(),
                  QStringLiteral("expressed"));
         QVERIFY(!first.value(QStringLiteral("message")).toString().isEmpty());
+        const QString stateRef = QStringLiteral("activity_state/%1/%2").arg(activity["id"].toInteger()).arg(paused["version"].toInt());
+        const auto claims = first["claims"].toArray();
+        QVERIFY(!claims.isEmpty());
+        QCOMPARE(claims.first().toObject()["refs"].toArray(), QJsonArray{stateRef});
+        ActionPolicy statePolicy(&db);
+        QJsonArray sources;
+        QVERIFY(statePolicy.proposalEvidence(claims, &sources));
+        QVERIFY(sources.first().toObject()["text"].toString().contains("paused"));
+        const auto origin = ActionOrigin::forReflection(turn, 1, "owner", Channel::kPet, Channel::kDefaultSession);
+        const auto check = [&](const QString &channel, const QString &session) {
+            return statePolicy.validateClaimForPurpose(channel, session, origin, EvidencePurpose::CurrentState,
+                                                       claims.first().toObject()).result;
+        };
+        QCOMPARE(check(Channel::kPet, Channel::kDefaultSession), ClaimValidation::Entailed);
+        QCOMPARE(check(Channel::kQQGroup, "123"), ClaimValidation::Insufficient);
+        QVERIFY(!db.applyActivityAction(ref, paused["version"].toInt(), "resume", -1, "继续", &activityError).isEmpty());
+        QVERIFY(!statePolicy.proposalEvidence(claims, &sources));
+        QCOMPARE(check(Channel::kPet, Channel::kDefaultSession), ClaimValidation::Insufficient);
         QVERIFY(db.recordProactiveMessage(
                     Channel::kPet, Channel::kDefaultSession,
                     first.value(QStringLiteral("message")).toString(),
