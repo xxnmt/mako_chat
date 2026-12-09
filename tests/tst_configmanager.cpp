@@ -192,6 +192,7 @@ private slots:
         time.insert("blush_lasting", 45);
         time.insert("emotion_lasting", 20);
         time.insert("distance_lasting", 25);
+        time.insert("bubble_lasting", 18);
         QJsonObject root;
         root.insert("memory", memory);
         root.insert("time", time);
@@ -206,6 +207,7 @@ private slots:
         QCOMPARE(cfg.getBlushLasting(), 45);
         QCOMPARE(cfg.getEmotionLasting(), 20);
         QCOMPARE(cfg.getDistanceLasting(), 25);
+        QCOMPARE(cfg.getBubbleLasting(), 18);
     }
 
     void timeConfigFallsBackToDefaults()
@@ -224,6 +226,7 @@ private slots:
         QCOMPARE(cfg.getBlushLasting(), 30);
         QCOMPARE(cfg.getEmotionLasting(), 15);
         QCOMPARE(cfg.getDistanceLasting(), 15);
+        QCOMPARE(cfg.getBubbleLasting(), 15);
     }
 
     void configValuesAreClamped()
@@ -232,6 +235,7 @@ private slots:
         time.insert("blush_lasting", 0);
         time.insert("emotion_lasting", 99999);
         time.insert("distance_lasting", -5);
+        time.insert("bubble_lasting", -5);
         QJsonObject root;
         root.insert("time", time);
         writeSettingFile(root);
@@ -241,6 +245,7 @@ private slots:
         QCOMPARE(cfg.getBlushLasting(), 1);
         QCOMPARE(cfg.getEmotionLasting(), 3600);
         QCOMPARE(cfg.getDistanceLasting(), 1);
+        QCOMPARE(cfg.getBubbleLasting(), 1);
     }
 
     void memoryPolicyDefaultsAreConservative()

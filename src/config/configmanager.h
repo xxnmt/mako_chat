@@ -152,6 +152,8 @@ public:
     void setEmotionLasting(int seconds);
     int getDistanceLasting() const;
     void setDistanceLasting(int seconds);
+    int getBubbleLasting() const;
+    void setBubbleLasting(int seconds);
 
     QString getConfigDirPath()const;
     QString getConfigFilePath()const;
@@ -223,6 +225,7 @@ private:
     int m_blushLasting=30;                 // 脸红退火（秒）
     int m_emotionLasting=15;               // 表情退火（秒）
     int m_distanceLasting=15;              // 距离退火（秒）
+    int m_bubbleLasting=15;                // 桌宠气泡退火（秒）
 
     // identity.json 懒加载缓存（mutable：只读接口内部触发加载）
     mutable bool m_identityLoaded = false;

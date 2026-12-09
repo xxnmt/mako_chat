@@ -815,6 +815,7 @@ void AppController::applyTimeSettings()
     m_timeManager->setBlushTime(cfg.getBlushLasting());
     m_timeManager->setBackIdleTime(cfg.getEmotionLasting());
     m_timeManager->setDistanceTime(cfg.getDistanceLasting());
+    m_bubble->setDisplayDurationSeconds(cfg.getBubbleLasting());
 }
 
 void AppController::applyPetTags(const QMap<QString, QString> &tags)

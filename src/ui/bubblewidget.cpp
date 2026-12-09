@@ -7,6 +7,10 @@
 BubbleWidget::BubbleWidget(QWidget *parent)
     : QWidget(parent)
     , ui(new Ui::BubbleWidget)
+    , m_timer(nullptr)
+    , m_hideTimer(nullptr)
+    , m_idex(0)
+    , m_displayDurationSeconds(15)
 {
     ui->setupUi(this);
 
@@ -15,9 +19,15 @@ BubbleWidget::BubbleWidget(QWidget *parent)
 
     hide();
 
-    m_timer=new QTimer;
+    m_timer = new QTimer(this);
     connect(m_timer,&QTimer::timeout,this,&BubbleWidget::typeWriteEffect);
 
+    m_hideTimer = new QTimer(this);
+    m_hideTimer->setSingleShot(true);
+    connect(m_hideTimer, &QTimer::timeout, this, [this]() {
+        hide();
+        emit bubbleHidden();
+    });
 }
 
 BubbleWidget::~BubbleWidget()
@@ -27,6 +37,7 @@ BubbleWidget::~BubbleWidget()
 
 void BubbleWidget::showMessage(const QString& text)
 {
+    m_hideTimer->stop();
     m_text=text;
     m_idex=0;
     ui->label_text->clear();
@@ -37,6 +48,13 @@ void BubbleWidget::showMessage(const QString& text)
     m_timer->start(50);
 
 
+}
+
+void BubbleWidget::setDisplayDurationSeconds(int seconds)
+{
+    m_displayDurationSeconds = qBound(1, seconds, 3600);
+    if (isVisible() && !m_timer->isActive())
+        m_hideTimer->start(m_displayDurationSeconds * 1000);
 }
 
 
@@ -61,6 +79,7 @@ void BubbleWidget::typeWriteEffect()
     }
     else{
         m_timer->stop();
+        m_hideTimer->start(m_displayDurationSeconds * 1000);
     }
 }
 

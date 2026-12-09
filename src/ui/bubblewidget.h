@@ -18,12 +18,14 @@ public:
     ~BubbleWidget();
 
     void showMessage(const QString& text);
+    void setDisplayDurationSeconds(int seconds);
 
 protected:
     void paintEvent(QPaintEvent* event);
 
 signals:
     void bubbleShown();
+    void bubbleHidden();
     
 private slots:
     void typeWriteEffect();
@@ -34,8 +36,10 @@ private:
 
 
     QTimer* m_timer;
+    QTimer* m_hideTimer;
     QString m_text;
     int m_idex;
+    int m_displayDurationSeconds;
 };
 
 #endif // BUBBLEWIDGET_H

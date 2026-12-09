@@ -113,6 +113,7 @@ QString settingHelp(const Field &field)
         {"cognition.open_wake.max_non_open_jobs_when_due", "内部唤醒到期后，先让出多少次普通回顾任务再执行唤醒。"},
         {"cognition.review_backoff_seconds", "回顾连续失败后的退避秒数列表（最多 5 个，每个 30 至 86400）。例如 120, 300, 900。"},
         {"cognition.max_review_failures", "连续失败多少次后暂停回顾；达到后退避列表用尽即 suspended。"},
+        {"time.bubble_lasting", "桌宠气泡文字完整显示后保留的秒数。新气泡会取消旧计时并重新开始。"},
     };
     const auto path = field.path.join('.');
     QString help = explanations.value(path);
@@ -862,6 +863,7 @@ QList<Page> pages()
                 field("time.blush_lasting", "脸红（秒）", 30, "num:1:3600"),
                 field("time.emotion_lasting", "表情（秒）", 15, "num:1:3600"),
                 field("time.distance_lasting", "距离（秒）", 15, "num:1:3600"),
+                field("time.bubble_lasting", "气泡（秒）", 15, "num:1:3600"),
             }},
         }},
         {"角色设定", "修改茉子的人格与表达设定。", "prompt.txt", {

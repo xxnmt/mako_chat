@@ -235,6 +235,7 @@ bool ConfigManager::loadSetting()
     m_blushLasting = 30;
     m_emotionLasting = 15;
     m_distanceLasting = 15;
+    m_bubbleLasting = 15;
     if (rootObj.contains("time") && rootObj["time"].isObject()) {
         QJsonObject timeObj = rootObj["time"].toObject();
         const QTime nightStart = QTime::fromString(
@@ -250,6 +251,7 @@ bool ConfigManager::loadSetting()
         m_blushLasting = qBound(1, timeObj.value("blush_lasting").toInt(30), 3600);
         m_emotionLasting = qBound(1, timeObj.value("emotion_lasting").toInt(15), 3600);
         m_distanceLasting = qBound(1, timeObj.value("distance_lasting").toInt(15), 3600);
+        m_bubbleLasting = qBound(1, timeObj.value("bubble_lasting").toInt(15), 3600);
     }
     // QQ 协议端（OneBot WS）
     m_qqEnabled = false;
@@ -407,6 +409,7 @@ QJsonObject ConfigManager::effectiveSettings() const
     timeObj.insert("blush_lasting", m_blushLasting);
     timeObj.insert("emotion_lasting", m_emotionLasting);
     timeObj.insert("distance_lasting", m_distanceLasting);
+    timeObj.insert("bubble_lasting", m_bubbleLasting);
 
     QJsonObject qqObj;
     qqObj.insert("enabled", m_qqEnabled);
@@ -802,6 +805,16 @@ int ConfigManager::getDistanceLasting() const
 void ConfigManager::setDistanceLasting(int seconds)
 {
     m_distanceLasting = qBound(1, seconds, 3600);
+}
+
+int ConfigManager::getBubbleLasting() const
+{
+    return m_bubbleLasting;
+}
+
+void ConfigManager::setBubbleLasting(int seconds)
+{
+    m_bubbleLasting = qBound(1, seconds, 3600);
 }
 
 QString ConfigManager::getConfigDirPath() const

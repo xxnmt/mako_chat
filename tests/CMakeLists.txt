@@ -269,6 +269,18 @@ add_phase0_test(tst_globalmoodstate
     ${PROJECT_SOURCE_DIR}/src/ui/globalmoodstate.h
     ${PROJECT_SOURCE_DIR}/src/ui/globalmoodstate.cpp
 )
+
+add_phase0_test(tst_bubblewidget
+    tst_bubblewidget.cpp
+    ${PROJECT_SOURCE_DIR}/src/ui/bubblewidget.h
+    ${PROJECT_SOURCE_DIR}/src/ui/bubblewidget.cpp
+    ${PROJECT_SOURCE_DIR}/src/ui/bubblewidget.ui
+)
+target_link_libraries(tst_bubblewidget PRIVATE Qt6::Widgets)
+set_tests_properties(tst_bubblewidget PROPERTIES
+    ENVIRONMENT "PATH=${_test_path_escaped};QT_QPA_PLATFORM=offscreen"
+)
+
 add_phase0_test(tst_ttslifecycle
     tst_ttslifecycle.cpp
     ${PROJECT_SOURCE_DIR}/src/audio/ttsservice.cpp

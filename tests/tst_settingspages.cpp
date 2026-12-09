@@ -164,6 +164,12 @@ private slots:
             QCOMPARE(box->minimum(), item.minimum);
             QCOMPARE(box->maximum(), item.maximum);
         }
+        search->setText(QStringLiteral("气泡"));
+        auto *bubbleLasting = root->findChild<QSpinBox *>("time.bubble_lasting");
+        QVERIFY(bubbleLasting);
+        QCOMPARE(bubbleLasting->minimum(), 1);
+        QCOMPARE(bubbleLasting->maximum(), 3600);
+        QCOMPARE(bubbleLasting->value(), 15);
         search->setText(QStringLiteral("历史会话"));
         QCOMPARE(stack->currentWidget(), history);
     }
