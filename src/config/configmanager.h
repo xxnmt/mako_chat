@@ -107,10 +107,6 @@ public:
 
     QString getApiKey() const;
     void setApiKey(const QString &apiKey);
-    // DeepSeek 请求地址。留空 = 官方默认 https://api.deepseek.com/chat/completions；
-    // 填 http://127.0.0.1:8787 即把请求交给本地中转（tools/llm_relay）。
-    QString getDeepSeekBaseUrl() const;
-    void setDeepSeekBaseUrl(const QString &baseUrl);
     bool visionEnabled() const { return m_visionEnabled; }
     QString visionModel() const { return m_visionModel; }
     QString getDashScopeApiKey() const;
@@ -202,7 +198,6 @@ private:
     void initAppDataPath();
 
     QString m_apiKey;
-    QString m_deepseekBaseUrl;
     bool m_visionEnabled=false;
     QString m_visionModel="qwen3-vl-plus";
     QString m_dashscopeApiKey;

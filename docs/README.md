@@ -1,4 +1,4 @@
-# 文档索引
+﻿# 文档索引
 
 > 更新：2026-11-13。**先读 [当前状态](STATUS.md)**；本文只负责“去哪找”。
 
@@ -49,3 +49,15 @@
 - 历史文档只追加、不重写结论；过期内容在文首加“历史”横幅。
 - 新工作不再使用 PR 编号；需要追溯旧 R3 工作时才引用。
 - 新文档与代码一样通过 Git 审查；构建目录和运行时 `app_data` 不作为仓库开发说明维护。
+## 本地归档（2026-12-10 清理）
+
+历史报告与一次性清单已移到本地归档，**不在仓库内**：
+
+| 归档 | 位置 | 内容 |
+|---|---|---|
+| 历史文档（19 份） | `build/archive/docs-historical-20261210/` | R12 各阶段报告、B5 清单、R12-3A 设计/来源清单等；目录内有 manifest 与恢复说明 |
+| LLM 请求治理 / 本地中继 | `build/archive/llm-request-governor-20261210/` | 中继工具（含 A/B 实验数据）、审查报告、P1 计划、功能提交补丁；该方向已整体回滚 |
+
+恢复任一归档：把对应目录下的文件复制回 `docs/`（或按归档内 README 的说明操作）。
+
+现行文档仍为 19 份：索引、STATUS、ROADMAP、ARCHITECTURE、CONFIG_REFERENCE、MEMORY_RECALL_TOOL、GPT_SOVITS_REFERENCE、HISTORY、MEMORY_V5_R3_BASELINE、AGENT_WORKLOG、R12_OPEN_WAKE、R12_C4_REPORT、B_STAGE_*、RETRIEVAL_REFACTOR_*。
