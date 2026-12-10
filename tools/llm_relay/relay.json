@@ -1,0 +1,14 @@
+{
+  "listen": "127.0.0.1:8787",
+  "upstream": "https://api.deepseek.com/chat/completions",
+  "api_key": "",
+  "timeout_sec": 90,
+  "max_attempts": 3,
+  "start_level": 1,
+  "auto_scope": true,
+  "temperature_step": 0.15,
+  "max_temperature": 1.3,
+  "log_file": "relay-log.jsonl",
+  "log_content": true,
+  "upstream_extra_headers": {}
+}

@@ -157,7 +157,19 @@ AppController::AppController(QObject *parent)
 {
     m_character = new CharacterWidget;
     m_bubble = new BubbleWidget;
-    m_llmService = new LLMService(ConfigManager::instance().getApiKey());
+    // 请求地址：配置为空走官方默认；填本地地址即交给 tools/llm_relay 中转（改写 + 拒答重试）
+    QUrl chatEndpoint(QStringLiteral("https://api.deepseek.com/chat/completions"));
+    const QString deepseekBase = ConfigManager::instance().getDeepSeekBaseUrl();
+    if (!deepseekBase.isEmpty()) {
+        QString base = deepseekBase;
+        if (!base.endsWith(QStringLiteral("/chat/completions"))) {
+            if (!base.endsWith(QLatin1Char('/'))) base += QLatin1Char('/');
+            base += QStringLiteral("chat/completions");
+        }
+        chatEndpoint = QUrl(base);
+        qInfo().noquote() << "[LLM] 请求地址改用配置:" << chatEndpoint.toString();
+    }
+    m_llmService = new LLMService(ConfigManager::instance().getApiKey(), nullptr, chatEndpoint);
     m_appearance = new AppearanceManager;
     m_globalMood = new GlobalMoodState(this);
     m_globalMood->setFollowExternalMood(ConfigManager::instance().getFollowExternalMood());

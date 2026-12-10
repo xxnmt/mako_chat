@@ -66,6 +66,7 @@ bool ConfigManager::loadSetting()
         m_apiKey = apiObj.value("deepseek_api_key").toString("sk-placeholder-key");
         m_dashscopeApiKey = apiObj.value("dashscope_api_key").toString();
         m_dashscopeBaseUrl = apiObj.value("dashscope_base_url").toString();
+        m_deepseekBaseUrl = apiObj.value("deepseek_base_url").toString().trimmed();
         m_ttsUrl = apiObj.value("gpt_sovits_url").toString("http://127.0.0.1:9880");
     }
     else
@@ -74,6 +75,7 @@ bool ConfigManager::loadSetting()
         m_apiKey = "sk-placeholder-key";
         m_dashscopeApiKey.clear();
         m_dashscopeBaseUrl.clear();
+        m_deepseekBaseUrl.clear();
         m_ttsUrl = "http://127.0.0.1:9880";
     }
 
@@ -335,6 +337,7 @@ QJsonObject ConfigManager::effectiveSettings() const
     apiObj.insert("deepseek_api_key", m_apiKey);
     apiObj.insert("dashscope_api_key", m_dashscopeApiKey);
     apiObj.insert("dashscope_base_url", m_dashscopeBaseUrl);
+    apiObj.insert("deepseek_base_url", m_deepseekBaseUrl);
     apiObj.insert("vision_enabled",m_visionEnabled);
     apiObj.insert("vision_model",m_visionModel);
     apiObj.insert("gpt_sovits_url", m_ttsUrl);
@@ -635,6 +638,16 @@ QString ConfigManager::getApiKey() const
 void ConfigManager::setApiKey(const QString &apiKey)
 {
     m_apiKey=apiKey;
+}
+
+QString ConfigManager::getDeepSeekBaseUrl() const
+{
+    return m_deepseekBaseUrl;
+}
+
+void ConfigManager::setDeepSeekBaseUrl(const QString &baseUrl)
+{
+    m_deepseekBaseUrl = baseUrl.trimmed();
 }
 
 QString ConfigManager::getDashScopeApiKey() const

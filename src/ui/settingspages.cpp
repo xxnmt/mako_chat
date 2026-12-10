@@ -696,6 +696,7 @@ QList<Page> pages()
         {"模型与服务", "配置对话和语义检索所用的服务。", "setting.json", {
             {"DeepSeek", {
                 field("api.deepseek_api_key", "API 密钥", "", "secret"),
+                field("api.deepseek_base_url", "请求地址", "", "text"),
             }},
             {"阿里云百炼", {
                 field("api.dashscope_api_key", "API 密钥", "", "secret"),
