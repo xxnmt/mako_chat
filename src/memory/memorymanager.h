@@ -9,6 +9,8 @@
 #include <QDateTime>
 #include <QStringList>
 #include <QSet>
+#include <QHash>
+#include <QMutex>
 #include <QJsonArray>
 #include <QJsonObject>
 #include "sentencedata.h"
@@ -93,6 +95,9 @@ public:
     // these records directly into the audience-facing prompt.
     QJsonArray internalMatters(const RequestMeta &meta, const QStringList &terms,
                                const QStringList &historyOf = {}, bool localOnly = false) const;
+    // P0-B.2 任务 B：最近一次上下文查询的形状（只读统计，供测试与诊断使用）。
+    // path ∈ {matter_heads, internal_matters, current_understanding}；各路径独立记录，不互相推断。
+    QJsonObject contextShape(const QString &path) const;
     bool localMatterScope(const RequestMeta &audience) const;
     QJsonArray currentUnderstanding(const RequestMeta &audience, const QString &input,
                                     QStringList *keys = nullptr, const QStringList &only = {},
@@ -868,6 +873,14 @@ private:
     QSqlDatabase m_db;
     QString m_databasePath;
     QSet<QString> m_masterUserIds;
+    // P0-B.2 任务 B：各上下文查询路径最近一次的形状统计（只读、仅运行期）。
+    // 语义：**只代表该路径最近一次调用**（last-writer-wins），被下一次调用覆盖；
+    // 与任何 run/认知轮次无关，不能用来回溯历史轮次。写入用互斥量保护，
+    // 但读到的值仍可能是"别的线程刚刚写入的那一次"。
+    mutable QHash<QString, QJsonObject> m_contextShape;
+    mutable QMutex m_contextShapeLock;
+    mutable qint64 m_contextShapeSeq = 0;
+    void noteContextShape(const QString &path, const QJsonObject &shape) const;
 };
 
 #endif // MEMORYMANAGER_H

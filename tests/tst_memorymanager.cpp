@@ -763,6 +763,11 @@ class TestMemoryManager : public QObject
     Q_OBJECT
 
 private slots:
+    // P0-B.2：观测与 disputed 端到端
+    void commitShapeAuditRecordsTimeFieldCombination();
+    void contextShapeStatsPerPath();
+    void disputedRevisionHistoryIsAppendOnly();
+    void commitShapeAuditFailureDoesNotBlockCommit();
     void malformedReviewCommit_defersUntilEligible_data()
     {
         QTest::addColumn<bool>("concern");
@@ -9427,6 +9432,266 @@ private slots:
     }
 
 };
+
+
+// ===== P0-B.2 =====
+
+// 任务 A：commit_shape 审计必须区分五种时间字段组合，且不含任何原文。
+void TestMemoryManager::commitShapeAuditRecordsTimeFieldCombination()
+{
+    QTemporaryDir dir;
+    const auto path = dir.filePath("shape.db");
+    RawDb raw(path, "shape");
+    {
+        MemoryManager db(path);
+        RequestMeta meta;
+        meta.channel = Channel::kPet;
+        meta.actorId = "actor";
+        // quote 必须是 input 的子串（提交校验要求），所以每个用例单独给 quote。
+        struct Case { const char *input; const char *quote; const char *eventTime; const char *expression; };
+        const QVector<Case> cases{
+            {"周六和周末都行", "周六", "周六", "周六"},
+            {"周六和周末都行", "周六", "周六", "周末"},
+            {"周六去看展", "周六", "周六", ""},
+            {"明天去看展", "明天", "", "明天"},
+            {"看展吧", "看展", "", ""}};
+        int index = 0;
+        for (const auto &item : cases) {
+            meta.eventId = QString("shape%1").arg(index);
+            QVERIFY(db.enqueueObservation(meta, QString::fromUtf8(item.input)));
+            const auto source = db.pendingObservation()["source"].toInteger();
+            QJsonObject semantics{{"lifecycle","active"},{"certainty","confirmed"},
+                                  {"temporal_scope","occurrence"},{"completion_condition",""},
+                                  {"time_expression",QString::fromUtf8(item.expression)}};
+            QJsonObject change{{"matter",""},{"version",0},{"topic","看展"},
+                               {"quote",QString::fromUtf8(item.quote)},
+                               {"status","confirmed"},{"understanding",QString::fromUtf8(item.quote)},
+                               {"kind","self_report"},
+                               {"event_time",QString::fromUtf8(item.eventTime)},{"semantics",semantics}};
+            QVERIFY2(db.commitObservation(source, QJsonObject{{"outcome","updated"},
+                                                              {"changes",QJsonArray{change}}}),
+                     qPrintable(QString("case %1 rejected").arg(index)));
+            ++index;
+        }
+    }
+    QVERIFY(raw.open());
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("tst_raw_shape")));
+    QVERIFY(q.exec("SELECT data FROM cognitive_audit WHERE kind='commit_shape' ORDER BY id"));
+    QStringList shapes;
+    QStringList payloads;
+    while (q.next()) {
+        const QString data = q.value(0).toString();
+        payloads.append(data);
+        const auto changes = QJsonDocument::fromJson(data.toUtf8()).object()["changes"].toArray();
+        QCOMPARE(changes.size(), 1);
+        const auto row = changes.first().toObject();
+        shapes.append(row["time_field_shape"].toString());
+        QCOMPARE(row["source_id"].toInteger() > 0, true);
+        QCOMPARE(row["outcome"].toString(), QString("updated"));
+        QVERIFY(row["reject_reason"].isNull());
+        QVERIFY(row["matter"].toString().startsWith("m"));
+    }
+    QCOMPARE(shapes, QStringList({"both_equal","both_differ","event_only","expression_only","both_empty"}));
+    // 同一 source 含多个 change：一条审计行内应包含两个 change_index。
+    {
+        MemoryManager db(path);
+        RequestMeta meta;
+        meta.channel = Channel::kPet;
+        meta.actorId = "actor";
+        meta.eventId = "shape-multi";
+        QVERIFY(db.enqueueObservation(meta, QStringLiteral("周六去看展，周日也在")));
+        const auto source = db.pendingObservation()["source"].toInteger();
+        QJsonObject first{{"matter",""},{"version",0},{"topic","看展"},{"quote","周六去看展"},
+                          {"status","confirmed"},{"understanding","周六去看展"},{"kind","self_report"},
+                          {"event_time","周六"}};
+        QJsonObject second{{"matter",""},{"version",0},{"topic","看展二"},{"quote","周日也在"},
+                           {"status","confirmed"},{"understanding","周日也在"},{"kind","self_report"},
+                           {"event_time",""}};
+        QVERIFY(db.commitObservation(source, QJsonObject{{"outcome","updated"},
+                                                         {"changes",QJsonArray{first,second}}}));
+    }
+    {
+        QSqlQuery multi(QSqlDatabase::database(QStringLiteral("tst_raw_shape")));
+        QVERIFY(multi.exec("SELECT data FROM cognitive_audit WHERE kind='commit_shape' ORDER BY id DESC LIMIT 1"));
+        QVERIFY(multi.next());
+        const auto changes = QJsonDocument::fromJson(multi.value(0).toString().toUtf8())
+                                 .object()["changes"].toArray();
+        QCOMPARE(changes.size(), 2);
+        QCOMPARE(changes.at(0).toObject()["change_index"].toInt(), 0);
+        QCOMPARE(changes.at(1).toObject()["change_index"].toInt(), 1);
+        QCOMPARE(changes.at(0).toObject()["time_field_shape"].toString(), QString("event_only"));
+        QCOMPARE(changes.at(1).toObject()["time_field_shape"].toString(), QString("both_empty"));
+    }
+    for (const auto &data : payloads) {
+        QVERIFY2(!data.contains(QString::fromUtf8("看展")), "审计不得写入原文");
+        QVERIFY2(!data.contains(QString::fromUtf8("周六")), "审计不得写入原文");
+        QVERIFY2(!data.contains(QString::fromUtf8("明天")), "审计不得写入原文");
+    }
+}
+
+// 任务 B：三条上下文路径各自记录候选/返回/截断，且不合并统计。
+void TestMemoryManager::contextShapeStatsPerPath()
+{
+    QTemporaryDir dir;
+    MemoryManager db(dir.filePath("shape2.db"));
+    RequestMeta meta;
+    meta.channel = Channel::kPet;
+    meta.actorId = "actor";
+    const auto addMatter = [&db, &meta](int index) {
+        meta.eventId = QString("ctx%1").arg(index);
+        const QString text = QString("第%1件事都记着").arg(index);
+        if (!db.enqueueObservation(meta, text)) return false;
+        const auto source = db.pendingObservation()["source"].toInteger();
+        QJsonObject change{{"matter",""},{"version",0},{"topic",QString("事%1").arg(index)},
+                           {"quote",QString("第%1件事").arg(index)},{"status","confirmed"},
+                           {"understanding",text},{"kind","self_report"},{"event_time",""}};
+        return db.commitObservation(source, QJsonObject{{"outcome","updated"},
+                                                        {"changes",QJsonArray{change}}});
+    };
+    for (int i = 0; i < 3; ++i) QVERIFY(addMatter(i));
+    db.matterHeads(meta.subject);
+    auto shape = db.contextShape(QStringLiteral("matter_heads"));
+    QCOMPARE(shape["query_path"].toString(), QString("matter_heads"));
+    QCOMPARE(shape["candidate_count"].toInt(), 3);
+    QCOMPARE(shape["selected_count"].toInt(), 3);
+    QCOMPARE(shape["truncated"].toBool(), false);
+
+    for (int i = 3; i < 48; ++i) QVERIFY(addMatter(i));
+    db.matterHeads(meta.subject);
+    shape = db.contextShape(QStringLiteral("matter_heads"));
+    QCOMPARE(shape["candidate_count"].toInt(), 48);
+    QCOMPARE(shape["selected_count"].toInt(), 48);
+    QCOMPARE(shape["truncated"].toBool(), false);
+
+    for (int i = 48; i < 50; ++i) QVERIFY(addMatter(i));
+    db.matterHeads(meta.subject, QStringList{QStringLiteral("件事")});
+    shape = db.contextShape(QStringLiteral("matter_heads"));
+    QCOMPARE(shape["candidates_known"].toBool(), true);
+    QCOMPARE(shape["candidate_count"].toInt(), 50);
+    QCOMPARE(shape["selected_count"].toInt(), 48);
+    QCOMPARE(shape["truncated"].toBool(), true);
+    QCOMPARE(shape["relevant_truncated"].toBool(), true);
+
+    db.internalMatters(meta, QStringList{QStringLiteral("件事")});
+    const auto internal = db.contextShape(QStringLiteral("internal_matters"));
+    QCOMPARE(internal["query_path"].toString(), QString("internal_matters"));
+    QCOMPARE(internal["limit"].toInt(), 32);
+    QCOMPARE(internal["truncated"].toBool(), true);
+    QVERIFY(internal["selected_count"].toInt() <= 32);
+
+    db.currentUnderstanding(meta, QStringLiteral("第1件事都记着"));
+    const auto understanding = db.contextShape(QStringLiteral("current_understanding"));
+    QCOMPARE(understanding["query_path"].toString(), QString("current_understanding"));
+    QCOMPARE(understanding["candidates_known"].toBool(), false);
+    QCOMPARE(understanding["limit"].toInt(), 32);
+    // 未知不得被当成 false：候选不可知时 truncated / relevant_truncated 必须是 null。
+    QVERIFY2(understanding["candidate_count"].isNull(), "候选数未知应为 null");
+    QVERIFY2(understanding["truncated"].isNull(), "候选不可知时 truncated 不得是 false");
+    QVERIFY2(understanding["relevant_truncated"].isNull(), "候选不可知时 relevant_truncated 不得是 false");
+    QCOMPARE(understanding["truncated_known"].toBool(), false);
+
+    // 生命周期：同一路径重复调用会被覆盖，并带序号与观测时间（last-writer-wins）。
+    const auto firstSeq = understanding["sequence"].toInteger();
+    QVERIFY(firstSeq > 0);
+    QVERIFY(!understanding["observed_at_utc"].toString().isEmpty());
+    db.currentUnderstanding(meta, QStringLiteral("第2件事都记着"));
+    const auto second = db.contextShape(QStringLiteral("current_understanding"));
+    QVERIFY2(second["sequence"].toInteger() > firstSeq, "重复调用必须刷新序号（覆盖旧值）");
+    QCOMPARE(second["selected_count"].toInt(), db.contextShape(QStringLiteral("current_understanding"))["selected_count"].toInt());
+}
+
+// 任务 C：disputed → confirmed 的历史追加性与时间轴独立性。
+void TestMemoryManager::disputedRevisionHistoryIsAppendOnly()
+{
+    QTemporaryDir dir;
+    const auto path = dir.filePath("disputed.db");
+    RawDb raw(path, "disputed");
+    MemoryManager db(path);
+    RequestMeta meta;
+    meta.channel = Channel::kPet;
+    meta.actorId = "actor";
+    const auto commit = [&db, &meta](const QString &input, const QString &matter, int version,
+                                     const QString &quote, const QString &certainty) {
+        meta.eventId = input;
+        if (!db.enqueueObservation(meta, input)) return false;
+        const auto source = db.pendingObservation()["source"].toInteger();
+        QJsonObject semantics{{"lifecycle","active"},{"certainty",certainty},
+                              {"temporal_scope","occurrence"},{"completion_condition",""},
+                              {"time_expression","周六"}};
+        QJsonObject change{{"matter",matter},{"version",version},{"topic","看展"},{"quote",quote},
+                           {"status",certainty},{"understanding",quote},{"kind","self_report"},
+                           {"event_time","周六"},{"semantics",semantics}};
+        return db.commitObservation(source, QJsonObject{{"outcome","updated"},
+                                                        {"changes",QJsonArray{change}}});
+    };
+    QVERIFY(commit(QStringLiteral("周六去看展"), QString(), 0, QStringLiteral("周六去看展"),
+                   QStringLiteral("confirmed")));
+    auto heads = db.matterHeads(meta.subject);
+    QCOMPARE(heads.size(), 1);
+    const QString matter = heads.first().toObject()["matter"].toString();
+    const auto firstVersion = heads.first().toObject()["version"].toInteger();
+    const QString initialQuote = heads.first().toObject()["initial_quote"].toString();
+
+    QVERIFY(commit(QStringLiteral("周六的展听说取消了"), matter, int(firstVersion),
+                   QStringLiteral("周六的展听说取消了"), QStringLiteral("disputed")));
+    heads = db.matterHeads(meta.subject);
+    QCOMPARE(heads.first().toObject()["status"].toString(), QString("disputed"));
+    const auto disputedVersion = heads.first().toObject()["version"].toInteger();
+    QVERIFY(disputedVersion > firstVersion);
+
+    QVERIFY(commit(QStringLiteral("周六的展其实还在"), matter, int(disputedVersion),
+                   QStringLiteral("周六的展其实还在"), QStringLiteral("confirmed")));
+    heads = db.matterHeads(meta.subject);
+    QCOMPARE(heads.first().toObject()["status"].toString(), QString("confirmed"));
+
+    QVERIFY(raw.open());
+    QSqlQuery q(QSqlDatabase::database(QStringLiteral("tst_raw_disputed")));
+    q.prepare("SELECT version,quote,status,event_time FROM matter_revision WHERE matter=? ORDER BY version");
+    q.addBindValue(matter);
+    QVERIFY(q.exec());
+    QVector<QVariantList> rows;
+    while (q.next()) rows.append({q.value(0), q.value(1), q.value(2), q.value(3)});
+    QCOMPARE(rows.size(), 3);
+    QCOMPARE(rows.at(0).at(2).toString(), QString("confirmed"));
+    QCOMPARE(rows.at(1).at(2).toString(), QString("disputed"));
+    QCOMPARE(rows.at(2).at(2).toString(), QString("confirmed"));
+    QCOMPARE(rows.at(0).at(1).toString(), QString("周六去看展"));
+    for (const auto &row : rows) QCOMPARE(row.at(3).toString(), QString("周六"));
+    QCOMPARE(heads.first().toObject()["initial_quote"].toString(), initialQuote);
+}
+
+
+// 任务 A（续）：审计写入失败不得影响提交事务。
+void TestMemoryManager::commitShapeAuditFailureDoesNotBlockCommit()
+{
+    QTemporaryDir dir;
+    const auto path = dir.filePath("shape3.db");
+    RawDb raw(path, "shape3");
+    {
+        MemoryManager db(path);
+        RequestMeta meta;
+        meta.channel = Channel::kPet;
+        meta.actorId = "actor";
+        QVERIFY(raw.open());
+        // 让审计写入失败（触发器 ABORT），但不影响任何读取；提交仍必须成功。
+        QVERIFY(raw.exec("CREATE TRIGGER p0b2_block_audit BEFORE INSERT ON cognitive_audit "
+                         "BEGIN SELECT RAISE(ABORT,'p0b2_blocked'); END"));
+        meta.eventId = "audit-fail";
+        QVERIFY(db.enqueueObservation(meta, QStringLiteral("周六去看展")));
+        const auto source = db.pendingObservation()["source"].toInteger();
+        QJsonObject change{{"matter",""},{"version",0},{"topic","看展"},{"quote","周六去看展"},
+                           {"status","confirmed"},{"understanding","周六去看展"},{"kind","self_report"},
+                           {"event_time","周六"}};
+        QString failure;
+        const bool committed = db.commitObservation(source, QJsonObject{{"outcome","updated"},
+                                                               {"changes",QJsonArray{change}}}, &failure);
+        QVERIFY2(committed, qPrintable(QString("审计表不可写时提交仍必须成功: %1").arg(failure)));
+        QCOMPARE(db.matterHeads(meta.subject).size(), 1);
+        QVERIFY(raw.exec("DROP TRIGGER p0b2_block_audit"));
+    }
+    QCOMPARE(raw.scalar("SELECT count(*) FROM matter_revision").toInt(), 1);
+    QCOMPARE(raw.scalar("SELECT count(*) FROM cognitive_audit WHERE kind='commit_shape'").toInt(), 0);
+}
 
 QTEST_GUILESS_MAIN(TestMemoryManager)
     void dashScopeCredentialsLoadAndSaveFromSetting()

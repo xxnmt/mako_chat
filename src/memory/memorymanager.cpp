@@ -2065,6 +2065,24 @@ QJsonArray MemoryManager::currentUnderstanding(const RequestMeta &audience, cons
     }
     if (!audience.runId.isEmpty())
         qInfo() << "[Cognition] context run=" << audience.runId << "source/version=" << selected;
+    // P0-B.2 任务 B（路径 3）：CURRENT_UNDERSTANDING 独立记录，不使用 matter_heads 的结果推断。
+    // 候选总数需要在同一 JOIN 上再跑一次计数查询，这里不做（避免双重扫描），故 candidate_count=-1
+    // 且 candidates_known=false；截断按 selected>=LIMIT 判定。
+    {
+        const int selectedCount = int(result.size());
+        noteContextShape(QStringLiteral("current_understanding"),
+                         QJsonObject{{QStringLiteral("query_path"), QStringLiteral("current_understanding")},
+                                     {QStringLiteral("scope"), QStringLiteral("audience")},
+                                     {QStringLiteral("candidate_count"), QJsonValue(QJsonValue::Null)},
+                                     {QStringLiteral("matched_count"), QJsonValue(QJsonValue::Null)},
+                                     {QStringLiteral("selected_count"), selectedCount},
+                                     {QStringLiteral("visible_count"), selectedCount},
+                                     {QStringLiteral("limit"), 32},
+                                     {QStringLiteral("candidates_known"), false},
+                                     {QStringLiteral("truncated_known"), false},
+                                     {QStringLiteral("truncated"), QJsonValue(QJsonValue::Null)},
+                                     {QStringLiteral("relevant_truncated"), QJsonValue(QJsonValue::Null)}});
+    }
 
     return result;
 }

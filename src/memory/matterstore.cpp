@@ -39,8 +39,7 @@ QJsonArray MemoryManager::historicalReports(const QString &subject, const QStrin
     return reports;
 }
 
-bool MemoryManager::enqueueObservation(const RequestMeta &meta, const QString &input)
-{
+bool MemoryManager::enqueueObservation(const RequestMeta &meta, const QString &input){
     if (!meta.persistTurn || !meta.longTermMemoryEnabled || meta.sensitive || meta.turnKind != "reply"
         || meta.eventId.isEmpty() || meta.subject.isEmpty() || input.trimmed().isEmpty()
         || (meta.channel != Channel::kPet && meta.actorId.isEmpty()))
@@ -85,8 +84,7 @@ QJsonObject MemoryManager::pendingObservation(qint64 source) const
 }
 
 QJsonArray MemoryManager::matterHeads(const QString &subject, const QStringList &terms) const
-{
-    QSqlQuery q(m_db);
+{    QSqlQuery q(m_db);
     q.prepare("SELECT matter,version,topic,status,quote,kind,reported,event_time,understanding,initial_quote,initial_reported,semantics FROM "
               "(SELECT r.*,s.reported,first_value(quote) OVER history AS initial_quote,"
               "first_value(reported) OVER history AS initial_reported,row_number() OVER(PARTITION BY matter ORDER BY version DESC) pos "
@@ -105,6 +103,41 @@ QJsonArray MemoryManager::matterHeads(const QString &subject, const QStringList 
                 {"kind",q.value(5).toString()},{"reported_at",q.value(6).toString()},{"event_time",q.value(7).toString()},{"understanding",q.value(8).toString()},
                 {"initial_quote",q.value(9).toString()},{"initial_reported_at",q.value(10).toString()},
                 {"semantics",q.value(11).isNull() ? MatterSemantics::legacy(q.value(3).toString()) : QJsonDocument::fromJson(q.value(11).toByteArray()).object()}});
+    }
+    // P0-B.2 任务 B（路径 1）：候选/命中/返回/截断统计。只读查询，不改变排序与 LIMIT。
+    {
+        int candidates = -1;
+        int matched = -1;
+        QSqlQuery count(m_db);
+        count.prepare(QStringLiteral(
+            // 与原查询的排序键严格一致：原 ORDER BY 用的是 initial_quote（首版 quote），
+            // 不是最新版 quote；这里同样取 first_value(quote)，否则 matched 会与真实排序脱节。
+            "SELECT count(*),coalesce(sum(CASE WHEN EXISTS(SELECT 1 FROM json_each(:terms) j "
+            "WHERE instr(topic,j.value)>0 OR instr(understanding,j.value)>0 OR instr(initial_quote,j.value)>0) "
+            "THEN 1 ELSE 0 END),0) FROM (SELECT matter,topic,understanding,"
+            "first_value(quote) OVER(PARTITION BY matter ORDER BY version) AS initial_quote,"
+            "row_number() OVER(PARTITION BY matter ORDER BY version DESC) pos "
+            "FROM matter_revision r JOIN cognitive_source s ON s.id=r.source WHERE s.subject=:subject) WHERE pos=1"));
+        count.bindValue(QStringLiteral(":terms"),
+                        QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(terms)).toJson(QJsonDocument::Compact)));
+        count.bindValue(QStringLiteral(":subject"), subject);
+        if (count.exec() && count.next()) {
+            candidates = count.value(0).toInt();
+            matched = count.value(1).toInt();
+        }
+        const int selected = int(heads.size());
+        const bool known = candidates >= 0;
+        noteContextShape(QStringLiteral("matter_heads"),
+                         QJsonObject{{QStringLiteral("query_path"), QStringLiteral("matter_heads")},
+                                     {QStringLiteral("scope"), QStringLiteral("subject")},
+                                     {QStringLiteral("candidate_count"), known ? QJsonValue(candidates) : QJsonValue(QJsonValue::Null)},
+                                     {QStringLiteral("matched_count"), matched >= 0 ? QJsonValue(matched) : QJsonValue(QJsonValue::Null)},
+                                     {QStringLiteral("selected_count"), selected},
+                                     {QStringLiteral("limit"), 48},
+                                     {QStringLiteral("candidates_known"), known},
+                                     {QStringLiteral("truncated_known"), known},
+                                     {QStringLiteral("truncated"), known ? QJsonValue(candidates > 48) : QJsonValue(QJsonValue::Null)},
+                                     {QStringLiteral("relevant_truncated"), known ? QJsonValue(matched > selected) : QJsonValue(QJsonValue::Null)}});
     }
     return heads;
 }
@@ -170,6 +203,49 @@ QJsonArray MemoryManager::internalMatters(const RequestMeta &meta, const QString
     }
     for (qsizetype i=result.size(); i>0; --i)
         if (restricted.contains(result.at(i-1).toObject()["matter"].toString())) result.removeAt(i-1);
+    // P0-B.2 任务 B（路径 2）：与 matter_heads 独立记录，不互相推断覆盖率。
+    {
+        int candidates = -1;
+        int matched = -1;
+        QSqlQuery count(m_db);
+        count.prepare(QStringLiteral(
+            "SELECT count(*),coalesce(sum(CASE WHEN EXISTS(SELECT 1 FROM json_each(:terms) j "
+            "WHERE instr(topic,j.value)>0 OR instr(quote,j.value)>0 OR instr(understanding,j.value)>0) "
+            "THEN 1 ELSE 0 END),0) FROM (SELECT r.matter,r.topic,r.quote,r.understanding,"
+            "row_number() OVER(PARTITION BY r.matter ORDER BY r.version DESC) pos "
+            "FROM matter_revision r JOIN cognitive_source s ON s.id=r.source "
+            "WHERE s.subject=:subject AND (:cross OR (s.channel=:channel AND s.session=:session)) "
+            "AND (:heads OR r.matter IN (SELECT value FROM json_each(:matters)))) WHERE pos<=:depth"));
+        count.bindValue(QStringLiteral(":terms"),
+                        QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(terms)).toJson(QJsonDocument::Compact)));
+        count.bindValue(QStringLiteral(":subject"), meta.subject);
+        count.bindValue(QStringLiteral(":cross"), !localOnly);
+        count.bindValue(QStringLiteral(":channel"), meta.channel);
+        count.bindValue(QStringLiteral(":session"), meta.sessionId);
+        count.bindValue(QStringLiteral(":heads"), historyOf.isEmpty());
+        count.bindValue(QStringLiteral(":depth"), historyOf.isEmpty() ? 1 : 8);
+        count.bindValue(QStringLiteral(":matters"),
+                        QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(historyOf)).toJson(QJsonDocument::Compact)));
+        if (count.exec() && count.next()) {
+            candidates = count.value(0).toInt();
+            matched = count.value(1).toInt();
+        }
+        const int selected = int(result.size());
+        const bool known = candidates >= 0;
+        noteContextShape(QStringLiteral("internal_matters"),
+                         QJsonObject{{QStringLiteral("query_path"), QStringLiteral("internal_matters")},
+                                     {QStringLiteral("scope"), historyOf.isEmpty()
+                                          ? QStringLiteral("heads") : QStringLiteral("history")},
+                                     {QStringLiteral("candidate_count"), known ? QJsonValue(candidates) : QJsonValue(QJsonValue::Null)},
+                                     {QStringLiteral("matched_count"), matched >= 0 ? QJsonValue(matched) : QJsonValue(QJsonValue::Null)},
+                                     {QStringLiteral("selected_count"), selected},
+                                     {QStringLiteral("visible_count"), selected},
+                                     {QStringLiteral("limit"), 32},
+                                     {QStringLiteral("candidates_known"), known},
+                                     {QStringLiteral("truncated_known"), known},
+                                     {QStringLiteral("truncated"), known ? QJsonValue(candidates > 32) : QJsonValue(QJsonValue::Null)},
+                                     {QStringLiteral("relevant_truncated"), known ? QJsonValue(matched > selected) : QJsonValue(QJsonValue::Null)}});
+    }
     return result;
 }
 
@@ -258,9 +334,51 @@ bool MemoryManager::commitObservation(qint64 source, const QJsonObject &proposal
         if (failure) *failure = QStringLiteral("storage_error");
         return false;
     }
-    auto abort = [this, failure](const QString &reason) {
+    // P0-B.2 任务 A：时间字段组合观测。只在事务外写审计（回滚之后 / 提交之后），
+    // 且审计失败只告警，绝不影响提交结果。只记 id、枚举、长度、布尔值，不记原文。
+    const auto auditTimeShape = [this, source, &proposal, &changes](bool committed, const QString &reason) {
+        QJsonArray rows;
+        for (int i = 0; i < int(changes.size()); ++i) {
+            const auto change = changes.at(i).toObject();
+            const QString eventTime = change[QStringLiteral("event_time")].toString().trimmed();
+            const QJsonObject semantics = change[QStringLiteral("semantics")].toObject();
+            const QString expression = semantics[QStringLiteral("time_expression")].toString().trimmed();
+            QString shape;
+            if (!eventTime.isEmpty() && !expression.isEmpty())
+                shape = eventTime == expression ? QStringLiteral("both_equal") : QStringLiteral("both_differ");
+            else if (!eventTime.isEmpty()) shape = QStringLiteral("event_only");
+            else if (!expression.isEmpty()) shape = QStringLiteral("expression_only");
+            else shape = QStringLiteral("both_empty");
+            const QString matter = change[QStringLiteral("matter")].toString().trimmed();
+            rows.append(QJsonObject{
+                {QStringLiteral("source_id"), source},
+                {QStringLiteral("matter"), matter.isEmpty()
+                     ? QStringLiteral("m%1.%2").arg(source).arg(i) : matter},
+                {QStringLiteral("matter_new"), matter.isEmpty()},
+                {QStringLiteral("change_index"), i},
+                {QStringLiteral("time_field_shape"), shape},
+                {QStringLiteral("event_time_len"), int(eventTime.size())},
+                {QStringLiteral("expression_len"), int(expression.size())},
+                {QStringLiteral("has_time_anchor"), !semantics[QStringLiteral("time_anchor")].toString().isEmpty()},
+                {QStringLiteral("has_semantics"), !semantics.isEmpty()},
+                {QStringLiteral("lifecycle"), semantics[QStringLiteral("lifecycle")].toString()},
+                {QStringLiteral("certainty"), semantics[QStringLiteral("certainty")].toString()},
+                {QStringLiteral("outcome"), committed ? proposal[QStringLiteral("outcome")].toString() : reason},
+                {QStringLiteral("reject_reason"), committed ? QJsonValue(QJsonValue::Null) : QJsonValue(reason)}});
+        }
+        QSqlQuery audit(m_db);
+        audit.prepare(QStringLiteral("INSERT INTO cognitive_audit(recorded,kind,run,source,data) "
+                                     "VALUES(datetime('now'),'commit_shape','',?,?)"));
+        audit.addBindValue(source);
+        audit.addBindValue(QString::fromUtf8(
+            QJsonDocument(QJsonObject{{QStringLiteral("changes"), rows}}).toJson(QJsonDocument::Compact)));
+        if (!audit.exec())
+            qWarning() << "[Memory] commit_shape_audit_failed" << audit.lastError().text();
+    };
+    auto abort = [this, failure, &auditTimeShape](const QString &reason) {
         if (failure) *failure = reason;
         m_db.rollback();
+        auditTimeShape(false, reason);
         return false;
     };
     QSqlQuery q(m_db);
@@ -372,6 +490,31 @@ bool MemoryManager::commitObservation(qint64 source, const QJsonObject &proposal
     q.addBindValue(outcome);
     q.addBindValue(source);
     if (!q.exec() || q.numRowsAffected()!=1 || !m_db.commit()) return abort("storage_error");
+    auditTimeShape(true, QString());
     if (outcome == "updated") emit understandingChanged();
     return true;
+}
+
+// P0-B.2 任务 B：上下文形状统计（只读、仅计数与布尔，不含任何原始文本）。
+void MemoryManager::noteContextShape(const QString &path, const QJsonObject &shape) const
+{
+    // 语义：覆盖该路径上一次的记录（last-writer-wins）。加锁只保证不撕裂内存，
+    // 不保证"读到的就是本线程刚写的那一次"——需要关联轮次时必须另外带 run。
+    QJsonObject observed = shape;
+    {
+        QMutexLocker locker(&m_contextShapeLock);
+        observed.insert(QStringLiteral("sequence"), ++m_contextShapeSeq);
+        observed.insert(QStringLiteral("observed_at_utc"),
+                        QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+        m_contextShape.insert(path, observed);
+    }
+    qInfo().noquote() << "[Cognition] context_shape"
+                      << QString::fromUtf8(QJsonDocument(observed).toJson(QJsonDocument::Compact));
+}
+
+QJsonObject MemoryManager::contextShape(const QString &path) const
+{
+    // 读也必须持锁：否则与 noteContextShape() 的 insert 并发时可能读到半写入的 QHash。
+    QMutexLocker locker(&m_contextShapeLock);
+    return m_contextShape.value(path);
 }
