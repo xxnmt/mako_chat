@@ -107,10 +107,18 @@ QString computeSnapshotHash(const CognitiveSnapshot &snapshot)
 
 QJsonObject factPromptJson(const CognitiveFactRef &fact)
 {
+    // P0-A：快照事实的时间字段遵守同一契约。occurredAtUtc 是事件发生的真实时间，
+    // 因此 event_time_status 直接由有效性派生；`at` 仅作兼容位，只代表事件时间。
+    // 快照事实自身不携带独立的"报告时间"来源，故不制造 reported_at。
+    const QString eventIso = isoFromUtc(fact.occurredAtUtc);
     QJsonObject row{{QStringLiteral("ref"), fact.ref},
                     {QStringLiteral("authority"), evidenceAuthorityName(fact.authority)},
-                    {QStringLiteral("at"), isoFromUtc(fact.occurredAtUtc)},
+                    {QStringLiteral("event_time"),
+                     eventIso.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(eventIso)},
+                    {QStringLiteral("event_time_status"),
+                     eventIso.isEmpty() ? QStringLiteral("unknown") : QStringLiteral("parsed")},
                     {QStringLiteral("text"), promptText(fact.text, 160)}};
+    if (!eventIso.isEmpty()) row.insert(QStringLiteral("at"), eventIso);
     if (fact.sensitive) row.insert(QStringLiteral("sensitive"), true);
     return row;
 }

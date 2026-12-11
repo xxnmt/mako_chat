@@ -118,6 +118,9 @@ private slots:
     void projectionBudgetTrimAlwaysMakesProgress();
     void projectionGroupHasNoPrivateDomains();
     void projectionStructuredFieldsPreserved();
+    // P0-A：时间契约验收
+    void timeContractKeepsDedupRowWithoutEventTime();
+    void timeContractSameFactConsistentAcrossPaths();
     void projectionOriginKindDoesNotCrossMap();
     void projectionPurposePriority();
     void projectionReceiptsVisibilityGate();
@@ -1154,6 +1157,126 @@ void CognitiveContextTest::projectionStructuredFieldsPreserved()
         if (evidence.purposes.size() >= 2) sawMultiPurpose = true;
     }
     QVERIFY(sawMultiPurpose);
+}
+
+// P0-A T22：事件时间未知的去重引用行必须仍然保留（kept），且不得出现 at。
+void CognitiveContextTest::timeContractKeepsDedupRowWithoutEventTime()
+{
+    const QDateTime at = nowUtc();
+    CognitiveContextRequest request = baseRequest();
+    request.currentInput = QStringLiteral("在吗");
+    request.meta.receivedAtUtc = at;
+    request.hasSnapshot = true;
+    request.snapshot.builtAtUtc = at;
+    request.snapshot.observations.append(fact(QStringLiteral("chat/77"),
+                                              EvidenceAuthority::UserStatement,
+                                              QStringLiteral("时间未知的观察正文"),
+                                              QStringLiteral("pet"), QStringLiteral("default"),
+                                              QDateTime{}));
+    CognitiveContextBuilder builder(nullptr);
+    const CognitiveContext context = builder.buildShadow(request);
+    CognitiveProjectionOptions options;
+    options.entry = QStringLiteral("foreground_reply");
+    options.ownerPrivate = true;
+    const QString key = evidenceIdentityForRef(QStringLiteral("chat/77"), QString(), 0,
+                                               QStringLiteral("user_statement")).stableKey();
+    options.markSerialized(key, QStringLiteral("history:user"));
+    const CognitiveProjection projection = projectModelInput(context, options);
+
+    QJsonObject row;
+    for (const auto &value : projection.snapshotJson.value(QStringLiteral("observations")).toArray()) {
+        const auto candidate = value.toObject();
+        if (candidate.value(QStringLiteral("ref")).toString() == QStringLiteral("chat/77")) {
+            row = candidate;
+            break;
+        }
+    }
+    QVERIFY2(!row.isEmpty(), "事件时间未知的去重引用行必须仍被投影保留");
+    QVERIFY(row.value(QStringLiteral("dedup")).toBool());
+    QVERIFY(row.contains(QStringLiteral("authority")));
+    QCOMPARE(row.value(QStringLiteral("event_time_status")).toString(), QStringLiteral("unknown"));
+    QVERIFY2(!row.contains(QStringLiteral("at")), "未知事件时间不得写出兼容位 at");
+    QVERIFY(row.value(QStringLiteral("event_time")).isNull());
+    QVERIFY2(projection.structuredRefOnlyKeys.contains(key),
+             "kept 判据必须接受 unknown 状态（否则去重引用关系会丢失）");
+}
+
+// P0-A：同一个事实同时经过 Evidence 与 Snapshot 两条路径时，事件时间语义必须一致。
+void CognitiveContextTest::timeContractSameFactConsistentAcrossPaths()
+{
+    const QDateTime at = nowUtc();
+    CognitiveContextRequest request = baseRequest();
+    request.currentInput = QStringLiteral("在吗");
+    request.meta.receivedAtUtc = at;
+    request.hasSnapshot = true;
+    request.snapshot.builtAtUtc = at;
+    // chat/88：事件时间已知；chat/89：事件时间未知（但报告时间已知）。
+    request.snapshot.observations.append(fact(QStringLiteral("chat/88"),
+                                              EvidenceAuthority::UserStatement,
+                                              QStringLiteral("时间已知的观察正文"),
+                                              QStringLiteral("pet"), QStringLiteral("default"), at));
+    request.snapshot.observations.append(fact(QStringLiteral("chat/89"),
+                                              EvidenceAuthority::UserStatement,
+                                              QStringLiteral("时间未知的观察正文"),
+                                              QStringLiteral("pet"), QStringLiteral("default"),
+                                              QDateTime{}));
+    // 同一 ref 再从跨渠道证据进入：此时两条路径都持有同一事实。
+    request.privateEvidence.append(QJsonObject{
+        {QStringLiteral("evidence_ref"), QStringLiteral("chat/88")},
+        {QStringLiteral("own"), true},
+        {QStringLiteral("speaker_role"), QStringLiteral("user")},
+        {QStringLiteral("reported_at"), iso(at)},
+        {QStringLiteral("text"), QStringLiteral("时间已知的观察正文")}});
+    request.privateEvidence.append(QJsonObject{
+        {QStringLiteral("evidence_ref"), QStringLiteral("chat/89")},
+        {QStringLiteral("own"), true},
+        {QStringLiteral("speaker_role"), QStringLiteral("user")},
+        {QStringLiteral("reported_at"), iso(at)},
+        {QStringLiteral("text"), QStringLiteral("时间未知的观察正文")}});
+    CognitiveContextBuilder builder(nullptr);
+    const CognitiveContext context = builder.buildShadow(request);
+    CognitiveProjectionOptions options;
+    options.entry = QStringLiteral("foreground_reply");
+    options.ownerPrivate = true;
+    const CognitiveProjection projection = projectModelInput(context, options);
+
+    const auto snapshotRow = [&projection](const QString &ref) {
+        for (const auto &value : projection.snapshotJson.value(QStringLiteral("observations")).toArray()) {
+            const auto row = value.toObject();
+            if (row.value(QStringLiteral("ref")).toString() == ref) return row;
+        }
+        return QJsonObject{};
+    };
+    const auto evidenceRow = [&projection](const QString &ref) {
+        for (const auto &value : projection.privateEvidenceItems) {
+            const auto row = value.toObject();
+            if (row.value(QStringLiteral("ref")).toString() == ref) return row;
+        }
+        return QJsonObject{};
+    };
+
+    for (const auto &pair : {qMakePair(QStringLiteral("chat/88"), true),
+                             qMakePair(QStringLiteral("chat/89"), false)}) {
+        const QString ref = pair.first;
+        const bool eventKnown = pair.second;
+        const QJsonObject fromSnapshot = snapshotRow(ref);
+        const QJsonObject fromEvidence = evidenceRow(ref);
+        QVERIFY2(!fromSnapshot.isEmpty(), qPrintable(QStringLiteral("snapshot 缺少 %1").arg(ref)));
+        QVERIFY2(!fromEvidence.isEmpty(), qPrintable(QStringLiteral("evidence 缺少 %1").arg(ref)));
+        const QString expectedStatus = eventKnown ? QStringLiteral("parsed") : QStringLiteral("unknown");
+        QCOMPARE(fromSnapshot.value(QStringLiteral("event_time_status")).toString(), expectedStatus);
+        QCOMPARE(fromEvidence.value(QStringLiteral("event_time_status")).toString(), expectedStatus);
+        QCOMPARE(fromEvidence.value(QStringLiteral("event_time")),
+                 fromSnapshot.value(QStringLiteral("event_time")));
+        QCOMPARE(fromEvidence.contains(QStringLiteral("at")),
+                 fromSnapshot.contains(QStringLiteral("at")));
+        if (fromSnapshot.contains(QStringLiteral("at")))
+            QCOMPARE(fromEvidence.value(QStringLiteral("at")), fromSnapshot.value(QStringLiteral("at")));
+        if (!eventKnown) {
+            QVERIFY(!fromSnapshot.contains(QStringLiteral("at")));
+            QVERIFY(!fromEvidence.contains(QStringLiteral("at")));
+        }
+    }
 }
 
 void CognitiveContextTest::projectionOriginKindDoesNotCrossMap()

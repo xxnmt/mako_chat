@@ -22,6 +22,7 @@ QJsonObject CognitiveProjectionStats::toJson() const
         {QStringLiteral("input_bytes"), inputBytes},
         {QStringLiteral("saved_chars"), savedChars},
         {QStringLiteral("saved_bytes"), savedBytes},
+        {QStringLiteral("time_contract_chars"), timeContractChars},
         {QStringLiteral("prompt_tokens"), promptTokens},
         {QStringLiteral("duplicate_evidence_count"), duplicateEvidenceCount},
         {QStringLiteral("refs_emitted"), refsEmitted},
@@ -33,7 +34,10 @@ QJsonObject CognitiveProjectionStats::toJson() const
         {QStringLiteral("b_refs_visible"), bRefsVisible},
         {QStringLiteral("b_refs_invalid"), bRefsInvalid},
         {QStringLiteral("c_rows_total"), cRowsTotal},
-        {QStringLiteral("c_rows_structured"), cRowsStructured},
+        {QStringLiteral("c_rows_structured"), cRowsStructured},          // legacy 口径：authority + at
+        {QStringLiteral("c_rows_structured_v2"), cRowsStructuredV2},      // 新契约：authority + event_time_status
+        {QStringLiteral("time_semantics_structured"), timeSemanticsStructured},
+        {QStringLiteral("time_semantics_legacy_incomplete"), timeSemanticsLegacyIncomplete},
         {QStringLiteral("d_refs_total"), dRefsTotal},
         {QStringLiteral("d_refs_authorized"), dRefsAuthorized},
         {QStringLiteral("unique_evidence_count"), uniqueEvidenceCount},
@@ -77,12 +81,96 @@ using ProjectionText::truncateText;
 using ProjectionText::projectionIso;
 
 
-QString projectionTime(const CognitiveEvidence &evidence)
+// P0-A 时间契约：事件时间、报告时间、生效时间、记录时间各自独立。
+// `at` 仅作为兼容位，且只允许表达"事件发生时间"；事件时间未知时不得回退到 reported_at。
+const QStringList &eventTimeStatuses()
 {
-    if (evidence.time.eventAtUtc.isValid()) return projectionIso(evidence.time.eventAtUtc);
-    if (evidence.time.effectiveAtUtc.isValid()) return projectionIso(evidence.time.effectiveAtUtc);
-    if (evidence.time.reportedAtUtc.isValid()) return projectionIso(evidence.time.reportedAtUtc);
+    static const QStringList statuses{QStringLiteral("unknown"), QStringLiteral("parsed"),
+                                      QStringLiteral("approximate"), QStringLiteral("disputed")};
+    return statuses;
+}
+
+bool isEventTimeStatusValid(const QString &status)
+{
+    return eventTimeStatuses().contains(status);
+}
+
+// P0-A 只产出 unknown / parsed；approximate / disputed 由后续阶段（P0-C）引入。
+QString eventTimeStatusOf(const CognitiveEvidence &evidence)
+{
+    if (evidence.time.eventAtUtc.isValid() && !evidence.time.eventTimeUnknown)
+        return QStringLiteral("parsed");
+    return QStringLiteral("unknown");
+}
+
+QString eventTimeIsoOf(const CognitiveEvidence &evidence)
+{
+    if (evidence.time.eventAtUtc.isValid() && !evidence.time.eventTimeUnknown)
+        return projectionIso(evidence.time.eventAtUtc);
     return QString();
+}
+
+// 统一规范化：先剥离任何既有时间字段（来源不明的旧值一律不保留），再按契约写入。
+// 注意：这里清理的不只是 `at`，还包括 reported_at / effective_at / recorded_at /
+// time_expression_unanchored —— 否则旧行里的陈旧时间会与"当前证据没有提供该时间"并存。
+void applyTimeContract(QJsonObject &row, const CognitiveEvidence &evidence)
+{
+    for (const QString &key : {QStringLiteral("at"), QStringLiteral("reported_at"),
+                               QStringLiteral("effective_at"), QStringLiteral("recorded_at"),
+                               QStringLiteral("time_expression_unanchored"),
+                               QStringLiteral("event_time"), QStringLiteral("event_time_status")}) {
+        row.remove(key);
+    }
+    const QString status = eventTimeStatusOf(evidence);
+    const QString eventIso = eventTimeIsoOf(evidence);
+    row.insert(QStringLiteral("event_time"),
+               eventIso.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(eventIso));
+    row.insert(QStringLiteral("event_time_status"), status);
+    if (!eventIso.isEmpty())
+        row.insert(QStringLiteral("at"), eventIso);   // 兼容位：只代表事件时间
+    if (evidence.time.reportedAtUtc.isValid())
+        row.insert(QStringLiteral("reported_at"), projectionIso(evidence.time.reportedAtUtc));
+    if (evidence.time.effectiveAtUtc.isValid())
+        row.insert(QStringLiteral("effective_at"), projectionIso(evidence.time.effectiveAtUtc));
+    if (evidence.time.recordedAtUtc.isValid())
+        row.insert(QStringLiteral("recorded_at"), projectionIso(evidence.time.recordedAtUtc));
+    if (evidence.time.relativeExpressionUnanchored)
+        row.insert(QStringLiteral("time_expression_unanchored"), true);
+}
+
+// 时间字段组合是否符合新契约（不看正文，只看时间字段之间的关系）。
+bool rowMeetsTimeContract(const QJsonObject &row)
+{
+    const QString status = row.value(QStringLiteral("event_time_status")).toString();
+    if (!isEventTimeStatusValid(status)) return false;
+    const bool hasAt = row.contains(QStringLiteral("at"));
+    const bool hasEvent = row.contains(QStringLiteral("event_time"))
+        && !row.value(QStringLiteral("event_time")).isNull();
+    if (status == QStringLiteral("unknown")) return !hasAt && !hasEvent;
+    if (!hasEvent) return false;
+    const QString eventIso = row.value(QStringLiteral("event_time")).toString();
+    if (hasAt && row.value(QStringLiteral("at")).toString() != eventIso) return false;
+    if (row.contains(QStringLiteral("reported_at"))
+        && row.value(QStringLiteral("reported_at")).toString() == eventIso
+        && status == QStringLiteral("unknown")) return false;
+    return true;
+}
+
+// 旧口径残留：未知事件时间仍带 at，或 at 与 event_time 不一致（回退语义泄漏）。
+// 只判"带时间字段"的行；与时间无关的域（motivations/commitments/activities 等）不参与。
+bool rowHasLegacyTimeLeak(const QJsonObject &row)
+{
+    const bool hasStatus = row.contains(QStringLiteral("event_time_status"));
+    const bool hasAt = row.contains(QStringLiteral("at"));
+    if (!hasStatus && !hasAt) return false;
+    if (!hasStatus) return true;
+    const QString status = row.value(QStringLiteral("event_time_status")).toString();
+    if (!isEventTimeStatusValid(status)) return true;
+    if (status == QStringLiteral("unknown") && hasAt) return true;
+    if (hasAt && row.contains(QStringLiteral("event_time"))
+        && row.value(QStringLiteral("at")).toString() != row.value(QStringLiteral("event_time")).toString())
+        return true;
+    return false;
 }
 
 // R12-3b：领域结构化投影。统一身份不等于统一形状：每个域按旧协议字段输出，
@@ -97,14 +185,15 @@ QJsonObject projectionDomainBase(const CognitiveEvidence &evidence, const QStrin
     if (row.isEmpty()) {
         row.insert(QStringLiteral("ref"), evidence.identity.displayRef());
         row.insert(QStringLiteral("authority"), evidenceAuthorityName(evidence.authority));
-        const QString at = projectionTime(evidence);
-        if (!at.isEmpty()) row.insert(QStringLiteral("at"), at);
         if (!evidence.text.isEmpty()) row.insert(QStringLiteral("text"), evidence.text);
     }
     const QString ref = evidence.identity.displayRef();
     if (!row.contains(QStringLiteral("ref"))) row.insert(QStringLiteral("ref"), ref);
     if (evidence.identity.version > 0 && !row.contains(QStringLiteral("version")))
         row.insert(QStringLiteral("version"), evidence.identity.version);
+    // P0-A：无论行来自 structuredFor 还是兜底构造，时间字段一律按统一契约重写，
+    // 避免旧行里来源不明的 `at` 把报告时间当成事件时间继续往下传。
+    applyTimeContract(row, evidence);
     return row;
 }
 
@@ -116,8 +205,7 @@ QJsonObject projectionFullRow(const CognitiveEvidence &evidence, const QString &
         const QString text = textCap > 0 ? truncateText(evidence.text, textCap) : evidence.text;
         row.insert(QStringLiteral("text"), text);
         row.insert(QStringLiteral("authority"), evidenceAuthorityName(evidence.authority));
-        const QString at = projectionTime(evidence);
-        if (!at.isEmpty()) row.insert(QStringLiteral("at"), at);
+        // 时间字段已由 projectionDomainBase() 按契约统一写入，此处不再插入 `at`。
     } else if (domain == QStringLiteral("motivations")) {
         if (evidence.identity.version > 0) row.insert(QStringLiteral("version"), evidence.identity.version);
         if (!row.contains(QStringLiteral("summary")))
@@ -161,9 +249,10 @@ QJsonObject projectionRefOnlyRow(const CognitiveEvidence &evidence, const QStrin
         row.remove(QStringLiteral("text"));
         if (!row.contains(QStringLiteral("authority")))
             row.insert(QStringLiteral("authority"), evidenceAuthorityName(evidence.authority));
-        const QString at = projectionTime(evidence);
-        if (!at.isEmpty()) row.insert(QStringLiteral("at"), at);
-        kept = row.contains(QStringLiteral("authority")) && row.contains(QStringLiteral("at"));
+        // P0-A：kept 判据改为「authority + 合法 event_time_status」。
+        // unknown 是合法状态：事件时间未知不代表证据引用无效，去重行仍必须保留。
+        kept = row.contains(QStringLiteral("authority"))
+            && isEventTimeStatusValid(row.value(QStringLiteral("event_time_status")).toString());
     } else if (domain == QStringLiteral("motivations")) {
         row.remove(QStringLiteral("summary"));
         kept = row.contains(QStringLiteral("kind")) && row.contains(QStringLiteral("version"));
@@ -265,9 +354,10 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
                                    {QStringLiteral("authority"), evidenceAuthorityName(evidence.authority)}};
                 if (!evidence.channel.isEmpty()) item.insert(QStringLiteral("channel"), evidence.channel);
                 if (!evidence.sessionId.isEmpty()) item.insert(QStringLiteral("session"), evidence.sessionId);
-                const QString at = projectionTime(evidence);
-                if (!at.isEmpty()) item.insert(QStringLiteral("time"), at);
             }
+            // P0-A：私密证据行同样走统一时间契约（移除旧的 time 单字段写法）。
+            item.remove(QStringLiteral("time"));
+            applyTimeContract(item, evidence);
             item.insert(QStringLiteral("id"), handle);
             item.insert(QStringLiteral("ref"), evidence.identity.displayRef());
             item.insert(QStringLiteral("source_kind"), evidence.identity.sourceKind);
@@ -479,10 +569,11 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
     projection.stats.domainRows = int(projection.privateEvidenceItems.size())
         + int(projection.receipts.size());
     QSet<QString> emittedKeys;
+    // P0-A：新契约必需字段为 authority + event_time_status；旧的 at 口径仅保留作 legacy 统计。
     const QHash<QString, QStringList> requiredFields{
-        {QStringLiteral("observations"), {QStringLiteral("authority"), QStringLiteral("at")}},
-        {QStringLiteral("self_expressions"), {QStringLiteral("authority"), QStringLiteral("at")}},
-        {QStringLiteral("inferences"), {QStringLiteral("authority"), QStringLiteral("at")}},
+        {QStringLiteral("observations"), {QStringLiteral("authority"), QStringLiteral("event_time_status")}},
+        {QStringLiteral("self_expressions"), {QStringLiteral("authority"), QStringLiteral("event_time_status")}},
+        {QStringLiteral("inferences"), {QStringLiteral("authority"), QStringLiteral("event_time_status")}},
         {QStringLiteral("motivations"), {QStringLiteral("kind"), QStringLiteral("version")}},
         {QStringLiteral("commitments"), {QStringLiteral("state"), QStringLiteral("due_at")}},
         {QStringLiteral("activities"), {QStringLiteral("version"), QStringLiteral("status")}},
@@ -496,6 +587,9 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
             const QJsonObject row = value.toObject();
             const auto *evidence = findByDisplayRef(row.value(QStringLiteral("ref")).toString());
             if (evidence) emittedKeys.insert(evidence->identity.stableKey());
+            // 时间语义指标：对每一条最终行都检查（不限于 requiredFields 域）。
+            if (rowMeetsTimeContract(row)) ++projection.stats.timeSemanticsStructured;
+            if (rowHasLegacyTimeLeak(row)) ++projection.stats.timeSemanticsLegacyIncomplete;
             // C：需要结构化状态的领域行必须保留必要字段（按最终 JSON 检查）。
             if (!requiredFields.contains(domain)) continue;
             ++projection.stats.cRowsTotal;
@@ -503,7 +597,10 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
             for (const QString &field : requiredFields.value(domain)) {
                 if (!row.contains(field)) { ok = false; break; }
             }
-            if (ok) ++projection.stats.cRowsStructured;
+            if (ok) ++projection.stats.cRowsStructuredV2;
+            // legacy 口径（authority + at）保留一段时间用于对比，不再作为契约判据。
+            if (row.contains(QStringLiteral("authority")) && row.contains(QStringLiteral("at")))
+                ++projection.stats.cRowsStructured;
         }
     }
     for (const auto &value : projection.privateEvidenceItems) {
@@ -511,18 +608,61 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
         const auto *evidence = findByDisplayRef(row.value(QStringLiteral("ref")).toString());
         if (evidence) emittedKeys.insert(evidence->identity.stableKey());
         ++projection.stats.cRowsTotal;
-        if (row.contains(QStringLiteral("id")) && row.contains(QStringLiteral("source_kind")))
-            ++projection.stats.cRowsStructured;
+        if (rowMeetsTimeContract(row)) ++projection.stats.timeSemanticsStructured;
+        if (rowHasLegacyTimeLeak(row)) ++projection.stats.timeSemanticsLegacyIncomplete;
+        // P0-A：私密证据行的 v2 口径与领域行保持一致——原有结构字段（id/source_kind）
+        // 加新契约字段（authority + 合法 event_time_status）。legacy 口径仍是 id/source_kind + at。
+        const bool hasIdentity = row.contains(QStringLiteral("id")) && row.contains(QStringLiteral("source_kind"));
+        const bool contractFieldsKept = row.contains(QStringLiteral("authority"))
+            && isEventTimeStatusValid(row.value(QStringLiteral("event_time_status")).toString());
+        if (hasIdentity && contractFieldsKept) ++projection.stats.cRowsStructuredV2;
+        if (hasIdentity && row.contains(QStringLiteral("at"))) ++projection.stats.cRowsStructured;
     }
     projection.stats.uniqueEvidenceCount = int(emittedKeys.size());
+
+    // P0-A：时间契约字段成本的**逐行估算**（不是精确序列化差）。
+    // 口径：字段名 + 值长度 + 固定开销的近似；单行 (新增 - 旧字段) 为负时截断为 0；
+    // 不含统一时间块等提示词文本成本。仅作诊断，不参与任何通过/失败判定。
+    {
+        const QStringList contractKeys{QStringLiteral("event_time"), QStringLiteral("event_time_status"),
+                                       QStringLiteral("reported_at"), QStringLiteral("effective_at"),
+                                       QStringLiteral("recorded_at"), QStringLiteral("time_expression_unanchored")};
+        const auto fieldCost = [](const QString &key, const QJsonValue &value) {
+            // key + 引号、冒号、分隔符的近似（与 QJsonDocument 紧凑序列化同量级）。
+            const int valueChars = value.isString() ? value.toString().size()
+                                                    : (value.isBool() ? 5 : 4);
+            return key.size() + valueChars + 5;
+        };
+        const auto accumulate = [&](int &total, const QJsonObject &row) {
+            if (!row.contains(QStringLiteral("event_time_status"))) return;
+            int added = 0;
+            for (const QString &key : contractKeys)
+                if (row.contains(key)) added += fieldCost(key, row.value(key));
+            int legacy = 0;
+            for (const QString &key : {QStringLiteral("at"), QStringLiteral("time")})
+                if (row.contains(key)) legacy += fieldCost(key, row.value(key));
+            total += qMax(0, added - legacy);
+        };
+        int contractChars = 0;
+        for (auto it = snapshot.constBegin(); it != snapshot.constEnd(); ++it) {
+            if (!it.value().isArray()) continue;
+            for (const auto &value : it.value().toArray()) accumulate(contractChars, value.toObject());
+        }
+        for (const auto &value : projection.privateEvidenceItems) accumulate(contractChars, value.toObject());
+        projection.stats.timeContractChars = contractChars;
+    }
 
     // 3) 统一时间/权限说明：服务端唯一时间源；相对时间不能跨消息继承。
     projection.unifiedTimeBlock =
         QStringLiteral("【统一时间与权限（服务端事实，只读）】\n"
                        "now_local=%1 now_utc=%2 timezone=%3\n"
                        "当前入口=%4 渠道=%5 会话=%6 owner_private=%7 blind_zone=%8\n"
-                       "规则：资料时间以各条 at/reported_at/due_at 为准；旧消息里的“今天/明天/刚才”"
-                       "不是当前时间；检索失败、权限拒绝、预算裁剪与真正没有历史是不同状态；"
+                       "规则：各条时间字段含义不同，不可互相替代——"
+                       "event_time 是事件发生时间，event_time_status 说明其状态（unknown 未知 / parsed 已解析 / "
+                       "approximate 区间近似 / disputed 有争议）；reported_at 是这条资料被报告的时间；"
+                       "effective_at 是认识或约定开始生效的时间；recorded_at 是数据被写入的时间；due_at 是到期时间。"
+                       "事件时间未知时，不得用 reported_at 或其他时间字段推断事件发生在何时。"
+                       "旧消息里的“今天/明天/刚才”不是当前时间；检索失败、权限拒绝、预算裁剪与真正没有历史是不同状态；"
                        "私聊跨渠道资料只允许在主人私聊入口使用，群聊/第三方不得获得私人资料。")
             .arg(context.time.localIso, context.time.utcIso, context.time.timezone,
                  options.entry, context.scene.channel, context.scene.sessionId,

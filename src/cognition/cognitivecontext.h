@@ -300,6 +300,10 @@ struct CognitiveProjectionStats
     int inputBytes = 0;
     int savedChars = 0;
     int savedBytes = 0;
+    // P0-A：时间契约的固定字段成本「估算」——按最终投影字段逐行计算，
+    // 单行负值截断为零，且**不含**统一时间块等提示词文本成本。
+    // 与 savedChars 分开记账：savedChars 衡量去重节省；本值只作诊断，不是精确字节差。
+    int timeContractChars = 0;
     int promptTokens = -1;       // 真实响应 usage.prompt_tokens（可获得时）
     int duplicateEvidenceCount = 0;   // 目录中 usages>=2 的身份数
     int duplicateEntriesOmitted = 0;  // 因已完整序列化而改写为引用的条目数
@@ -314,7 +318,10 @@ struct CognitiveProjectionStats
     int bRefsVisible = 0;          // 正文确实在最终输入（B 分子）
     int bRefsInvalid = 0;          // 发现 dedup 但正文不可见（应为 0）
     int cRowsTotal = 0;            // 需要结构化状态的行数（C 分母）
-    int cRowsStructured = 0;       // 结构化字段实际保留（C 分子）
+    int cRowsStructured = 0;       // legacy 口径：authority + at（保留用于对比，不再作为契约）
+    int cRowsStructuredV2 = 0;     // 新契约：authority + 合法 event_time_status
+    int timeSemanticsStructured = 0;        // 时间字段组合符合新契约的行数
+    int timeSemanticsLegacyIncomplete = 0;  // 旧口径残留：未知事件时间却仍带 at / at 与 event_time 不一致
     int dRefsTotal = 0;            // 引用出现次数（D 分母）
     int dRefsAuthorized = 0;       // 映射到本入口已授权证据（D 分子）
     int uniqueEvidenceCount = 0;   // 去重后唯一证据身份数
