@@ -208,6 +208,7 @@ add_phase0_test(tst_memoryagent
     ${PROJECT_SOURCE_DIR}/src/channels/qq/qqmessageparser.h
     ${PROJECT_SOURCE_DIR}/src/channels/qq/qqmessageparser.cpp
 )
+target_compile_definitions(tst_memoryagent PRIVATE MAKO_WAKE_TEST_SWITCH)
 target_link_libraries(tst_memoryagent PRIVATE Qt6::Network Qt6::Gui)
 set_target_properties(tst_memoryagent PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/memory-agent")

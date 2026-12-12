@@ -6,6 +6,7 @@
 #include "debuglog.h"
 #include "configmanager.h"
 #include "memoryreadpolicy.h"
+#include "wakeobservation.h"
 
 #include <QStandardPaths>
 #include <QScopeGuard>
@@ -6186,16 +6187,19 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
                                         int expectedVersion)
 {
     if (error) error->clear();
-    const auto fail = [error](const QString &code) {
+    qlonglong sourceId = 0;
+    int refVersion = 0;
+    const auto fail = [&](const QString &code) {
         if (error) *error = code;
+        if (WakeObservation::enabled() && sourceId>0 && countsAsFailure
+            && sourceKind.trimmed()==kReviewKindOpenWake)
+            WakeObservation::failed(sourceId,expectedVersion>0 ? expectedVersion : refVersion,code);
         return false;
     };
     if (!m_db.isOpen()) return fail(QStringLiteral("db_error"));
     const QString kind = sourceKind.trimmed();
     const QString ref = sourceRef.trimmed();
     if (!reviewKindValid(kind) || ref.isEmpty()) return fail(QStringLiteral("invalid_source"));
-    qlonglong sourceId = 0;
-    int refVersion = 0;
     if (!parseReviewSourceRef(kind, ref, &sourceId, &refVersion))
         return fail(QStringLiteral("invalid_source"));
     // R12-1b：activity 来源必须能区分 thought/<id> 与 activity/<id>，裸 id/未知前缀一律拒绝。
@@ -6433,6 +6437,8 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
     }
     if (!m_db.commit()) return fail(QStringLiteral("db_error"));
     rollback.dismiss();
+    if (WakeObservation::enabled() && countsAsFailure && kind == kReviewKindOpenWake)
+        WakeObservation::terminal(sourceId, snapshot.version, "deferred");
     qDebug() << "[Review] failure kind=" << kind << "ref=" << ref
              << "stage=" << stage << "reason=" << reason
              << "counts=" << countsAsFailure << "failures=" << failures
@@ -6748,15 +6754,19 @@ QJsonObject MemoryManager::claimOpenWake(int dailyLimit, int cooldownSeconds,
     q.finish();
     // 同一 scope 只允许一个 running：租约仍有效 → busy；租约已过期 → 就地标记 interrupted，
     // 保证唯一索引不会挡住本次领取（等价于一次轻量 recover；重启恢复仍由 recoverOpenWakeLeases 负责）。
+    qint64 interruptedId = 0;
+    int interruptedVersion = 0;
     QSqlQuery running(m_db);
     running.prepare(QStringLiteral(
-        "SELECT id,lease_until FROM open_wake WHERE scope_key=? AND state='running' "
+        "SELECT id,lease_until,version FROM open_wake WHERE scope_key=? AND state='running' "
         "ORDER BY id DESC LIMIT 1"));
     running.addBindValue(scope);
     if (!running.exec()) return fail(QStringLiteral("db_error"));
     if (running.next()) {
         const qlonglong staleWakeId = running.value(0).toLongLong();
         const qlonglong lease = running.value(1).isNull() ? 0 : running.value(1).toLongLong();
+        interruptedId = staleWakeId;
+        interruptedVersion = running.value(2).toInt();
         running.finish();
         if (lease > now) {
             if (nextEligibleAt)
@@ -6832,6 +6842,8 @@ QJsonObject MemoryManager::claimOpenWake(int dailyLimit, int cooldownSeconds,
     if (schedule.numRowsAffected() != 1) return fail(QStringLiteral("cas_conflict"));
     if (!m_db.commit()) return fail(QStringLiteral("db_error"));
     rollback.dismiss();
+    if (WakeObservation::enabled() && interruptedId)
+        WakeObservation::terminal(interruptedId, interruptedVersion, "interrupted");
     qInfo() << "[OpenWake] claimed id=" << wakeId << "scope=" << scope
             << "run=" << runId << "cap=" << cap << "failures=" << effectiveFailures;
     return QJsonObject{{QStringLiteral("id"), wakeId},
@@ -6848,8 +6860,9 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
                                    int nextWakeMinutes, QString *error, const QJsonObject &activityAction)
 {
     if (error) error->clear();
-    const auto fail = [error](const QString &code) {
+    const auto fail = [error, id, version, &decision](const QString &code) {
         if (error) *error = code;
+        if (WakeObservation::enabled()) WakeObservation::failed(id, version, code, decision);
         return false;
     };
     if (!m_db.isOpen()) return fail(QStringLiteral("db_error"));
@@ -6924,6 +6937,8 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
     if (!q.exec()) return fail(QStringLiteral("db_error"));
     if (!m_db.commit()) return fail(QStringLiteral("db_error"));
     rollback.dismiss();
+    if (WakeObservation::enabled())
+        WakeObservation::terminal(id, version, "committed", decision, trimmedNote.size());
     if (changesActivity && action == "abandon")
         bumpActionContextEpoch(QStringLiteral("activity_abandoned"));
     qInfo() << "[OpenWake] finished id=" << id << "decision=" << decision
@@ -6934,9 +6949,13 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
 bool MemoryManager::deferOpenWake(qlonglong id, int version, int retrySeconds,
                                   const QString &reason)
 {
-    if (!m_db.isOpen()) return false;
+    const auto failure = [id, version](const QString &code) {
+        if (WakeObservation::enabled()) WakeObservation::failed(id, version, code);
+        return false;
+    };
+    if (!m_db.isOpen()) return failure("db_error");
     const int retry = qBound(0, retrySeconds, 7 * 24 * 3600);
-    if (!m_db.transaction()) return false;
+    if (!m_db.transaction()) return failure("db_error");
     auto rollback = qScopeGuard([this] { m_db.rollback(); });
     const qlonglong now = QDateTime::currentSecsSinceEpoch();
     QSqlQuery q(m_db);
@@ -6944,7 +6963,8 @@ bool MemoryManager::deferOpenWake(qlonglong id, int version, int retrySeconds,
         "SELECT scope_key FROM open_wake WHERE id=? AND version=? AND state='running'"));
     q.addBindValue(id);
     q.addBindValue(version);
-    if (!q.exec() || !q.next()) return false;
+    if (!q.exec()) return failure("db_error");
+    if (!q.next()) return failure("cas_conflict");
     const QString scope = q.value(0).toString();
     q.finish();
     q.prepare(QStringLiteral(
@@ -6955,7 +6975,8 @@ bool MemoryManager::deferOpenWake(qlonglong id, int version, int retrySeconds,
     q.addBindValue(reason.trimmed().left(120));
     q.addBindValue(id);
     q.addBindValue(version);
-    if (!q.exec() || q.numRowsAffected() != 1) return false;
+    if (!q.exec()) return failure("db_error");
+    if (q.numRowsAffected() != 1) return failure("cas_conflict");
     // 主动让出/用户插话不增加失败计数，只把调度推到（可立即）再试。
     q.prepare(QStringLiteral(
         "UPDATE open_wake_state SET next_due_at=?,version=version+1,updated_at=? "
@@ -6963,9 +6984,12 @@ bool MemoryManager::deferOpenWake(qlonglong id, int version, int retrySeconds,
     q.addBindValue(now + retry);
     q.addBindValue(now);
     q.addBindValue(scope);
-    if (!q.exec() || q.numRowsAffected() != 1) return false;
-    if (!m_db.commit()) return false;
+    if (!q.exec()) return failure("db_error");
+    if (q.numRowsAffected() != 1) return failure("cas_conflict");
+    if (!m_db.commit()) return failure("db_error");
     rollback.dismiss();
+    if (WakeObservation::enabled())
+        WakeObservation::terminal(id, version, "deferred");
     qInfo() << "[OpenWake] deferred id=" << id << "retry_seconds=" << retry
             << "reason=" << reason;
     return true;
@@ -6973,8 +6997,12 @@ bool MemoryManager::deferOpenWake(qlonglong id, int version, int retrySeconds,
 
 bool MemoryManager::cancelOpenWake(qlonglong id, int version, const QString &reason)
 {
-    if (!m_db.isOpen()) return false;
-    if (!m_db.transaction()) return false;
+    const auto failure = [id, version](const QString &code) {
+        if (WakeObservation::enabled()) WakeObservation::failed(id, version, code);
+        return false;
+    };
+    if (!m_db.isOpen()) return failure("db_error");
+    if (!m_db.transaction()) return failure("db_error");
     auto rollback = qScopeGuard([this] { m_db.rollback(); });
     const qlonglong now = QDateTime::currentSecsSinceEpoch();
     QSqlQuery q(m_db);
@@ -6982,7 +7010,8 @@ bool MemoryManager::cancelOpenWake(qlonglong id, int version, const QString &rea
         "SELECT scope_key FROM open_wake WHERE id=? AND version=? AND state='running'"));
     q.addBindValue(id);
     q.addBindValue(version);
-    if (!q.exec() || !q.next()) return false;
+    if (!q.exec()) return failure("db_error");
+    if (!q.next()) return failure("cas_conflict");
     const QString scope = q.value(0).toString();
     q.finish();
     // 取消是终态：不增加失败计数，也不改下一次到期（由调度方决定后续节奏）。
@@ -6993,16 +7022,20 @@ bool MemoryManager::cancelOpenWake(qlonglong id, int version, const QString &rea
     q.addBindValue(reason.trimmed().left(120));
     q.addBindValue(id);
     q.addBindValue(version);
-    if (!q.exec() || q.numRowsAffected() != 1) return false;
+    if (!q.exec()) return failure("db_error");
+    if (q.numRowsAffected() != 1) return failure("cas_conflict");
     q.prepare(QStringLiteral(
         "UPDATE open_wake_state SET last_finished_at=?,last_outcome='cancelled',"
         "version=version+1,updated_at=? WHERE scope_key=?"));
     q.addBindValue(now);
     q.addBindValue(now);
     q.addBindValue(scope);
-    if (!q.exec() || q.numRowsAffected() != 1) return false;
-    if (!m_db.commit()) return false;
+    if (!q.exec()) return failure("db_error");
+    if (q.numRowsAffected() != 1) return failure("cas_conflict");
+    if (!m_db.commit()) return failure("db_error");
     rollback.dismiss();
+    if (WakeObservation::enabled())
+        WakeObservation::terminal(id, version, "cancelled");
     qInfo() << "[OpenWake] cancelled id=" << id << "reason=" << reason;
     return true;
 }
@@ -7017,12 +7050,18 @@ int MemoryManager::recoverOpenWakeLeases(int staleSeconds)
     const QString staleCondition = QStringLiteral(
         "state='running' AND (lease_until IS NULL OR lease_until < unixepoch()-%1)")
         .arg(staleSeconds);
+    QList<QPair<qint64,int>> interrupted;
     QSqlQuery scopes(m_db);
-    if (!scopes.exec(QStringLiteral("SELECT DISTINCT scope_key FROM open_wake WHERE ")
+    if (!scopes.exec(QStringLiteral("SELECT scope_key,id,version FROM open_wake WHERE ")
                      + staleCondition))
         return 0;
     QStringList scopeKeys;
-    while (scopes.next()) scopeKeys.append(scopes.value(0).toString());
+    while (scopes.next()) {
+        const auto scope = scopes.value(0).toString();
+        if (!scopeKeys.contains(scope)) scopeKeys.append(scope);
+        if (WakeObservation::enabled())
+            interrupted.append(qMakePair(scopes.value(1).toLongLong(), scopes.value(2).toInt()));
+    }
     scopes.finish();
     if (scopeKeys.isEmpty())
         return 0;
@@ -7047,6 +7086,9 @@ int MemoryManager::recoverOpenWakeLeases(int staleSeconds)
     }
     if (!m_db.commit()) return 0;
     rollback.dismiss();
+    if (WakeObservation::enabled() && interrupted.size() == recovered)
+        for (const auto &wake : interrupted)
+            WakeObservation::terminal(wake.first, wake.second, "interrupted");
     if (recovered > 0)
         qInfo() << "[OpenWake] leases_recovered=" << recovered;
     return recovered;
@@ -7813,8 +7855,9 @@ bool MemoryManager::finishOpenWakeWithActivity(qlonglong id, int version,
 {
     if (result) *result = QJsonObject{};
     if (error) error->clear();
-    const auto fail = [error](const QString &code) {
+    const auto fail = [error, id, version, &decision](const QString &code) {
         if (error) *error = code;
+        if (WakeObservation::enabled()) WakeObservation::failed(id, version, code, decision);
         return false;
     };
     if (!m_db.isOpen()) return fail(QStringLiteral("db_error"));
@@ -7938,6 +7981,8 @@ bool MemoryManager::finishOpenWakeWithActivity(qlonglong id, int version,
         return fail(loadError.isEmpty() ? QStringLiteral("db_error") : loadError);
     if (!m_db.commit()) return fail(QStringLiteral("db_error"));
     rollback.dismiss();
+    if (WakeObservation::enabled())
+        WakeObservation::terminal(id, version, "committed", decision, trimmedNote.size(), activityId);
     if (result) {
         *result = view;
         result->insert(QStringLiteral("decision"), decision);
@@ -12205,6 +12250,7 @@ QJsonObject MemoryManager::commitVerifiedActionProposal(const QString &actionKey
     }
     if (!m_db.commit()) return fail(QStringLiteral("db_error"), QStringLiteral("commit_failed"));
     rollback.dismiss();
+    if (originKind=="wake" && WakeObservation::enabled()) WakeObservation::action(key,false,"committed");
     qInfo().noquote()
         << QStringLiteral("[Proposal] committed key=%1 kind=%2 channel=%3 session=%4"
                           " artifact=%5")
@@ -12527,6 +12573,7 @@ bool MemoryManager::recordActionReceipt(const QString &actionKey, const QString 
     if (!dbSuccess) {
         if (!m_db.commit()) return false;
         rollback.dismiss();
+        if (wakeContact && WakeObservation::enabled()) WakeObservation::action(key,true,dbOutcome);
         qInfo().noquote()
             << QStringLiteral("[Receipt] key=%1 outcome=%2 history=not_eligible")
                    .arg(key, dbOutcome);
@@ -12628,6 +12675,7 @@ bool MemoryManager::recordActionReceipt(const QString &actionKey, const QString 
         else
             emit searchChunksChanged();
     }
+    if (wakeContact && WakeObservation::enabled()) WakeObservation::action(key,true,dbOutcome);
     qInfo().noquote()
         << QStringLiteral("[Receipt] key=%1 outcome=%2 history=%3 history_projected=%4")
                .arg(key, dbOutcome,

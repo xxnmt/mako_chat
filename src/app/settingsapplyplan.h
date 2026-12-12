@@ -57,7 +57,12 @@ inline ApplyPlan plan(const QJsonObject &before, const QJsonObject &after)
     };
     ApplyPlan result;
     result.logging = setting(QStringLiteral("logging.directory"))
-        || setting(QStringLiteral("logging.separate_runs"));
+        || setting(QStringLiteral("logging.separate_runs"))
+        || setting(QStringLiteral("logging.wake_observation"))
+        || setting(QStringLiteral("memory.debug_full_logs"))
+        || setting(QStringLiteral("api.deepseek_api_key"))
+        || setting(QStringLiteral("api.dashscope_api_key"))
+        || setting(QStringLiteral("qq.access_token"));
     result.deepseekKey = setting(QStringLiteral("api.deepseek_api_key"));
     result.followExternalMood = identity(QStringLiteral("appearance.follow_external_mood"));
     result.masterAccounts = identity(QStringLiteral("identity.master.qq"))

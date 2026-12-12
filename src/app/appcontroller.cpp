@@ -3,6 +3,7 @@
 #include "memoryindexworker.h"
 #include "cognitivecoordinator.h"
 #include "runtimelog.h"
+#include "wakeobservationconfig.h"
 #include "characterwidget.h"
 #include "bubblewidget.h"
 #include "llmservice.h"
@@ -129,8 +130,9 @@ void AppController::applyConfigDiff(const QJsonObject &before, const QJsonObject
 
     if (plan.logging) {
         QString logError;
-        if (!RuntimeLog::configure(config.logDirectory(), config.separateLogRuns(), &logError))
+        if (!RuntimeLog::applySettings(config.logDirectory(), after.value("setting").toObject(), &logError))
             qWarning().noquote() << "[RuntimeLog] could not switch directory:" << logError;
+        qInfo() << "[WakeObservation] settings enabled=" << WakeObservation::enabled();
     }
     if (plan.deepseekKey) m_llmService->setApiKey(config.getApiKey());
     if (plan.followExternalMood)
@@ -315,7 +317,7 @@ AppController::AppController(QObject *parent)
     m_actionOutbox->setSender([this](const Utterance &u) {
         const auto guard = m_memoryManager->validateOutboxActionBeforeSend(u.deliveryEcho, true);
         if (!guard.value(QStringLiteral("ok")).toBool()) {
-            qInfo() << "[Outbox] channel_boundary_blocked" << u.deliveryEcho
+            qInfo() << "[Outbox] channel_boundary_blocked key=" << u.deliveryEcho
                     << guard.value(QStringLiteral("reason")).toString()
                     << "permanent=" << guard.value(QStringLiteral("permanent")).toBool();
             return false;
@@ -333,7 +335,7 @@ AppController::AppController(QObject *parent)
     connect(m_actionOutbox, &ActionOutboxDispatcher::actionSettled, this,
             [this, recordProactive](const QString &actionKey,const QString &outcome,
                               const QJsonObject &payload) {
-        qInfo() << "[Outbox] settled" << actionKey << outcome;
+        qInfo() << "[Outbox] settled key=" << actionKey << "outcome=" << outcome;
         // R12-2b：新来源（wake:/activity:）的回执统一写回 delivery_ledger + 领域行。
         // recordActionReceipt 幂等：重复回执不重复历史/版本；unknown/rejected/withheld 不写成功；
         // legacy reflection:/reminder:/thought: 回执仍由既有 settleOutboxAction 领域回写处理。
@@ -446,7 +448,7 @@ AppController::AppController(QObject *parent)
                     qDebug()<<"[Reminder] not deliverable now"<<id
                             <<committed.value(QStringLiteral("error")).toString();
                 if (committed.contains(QStringLiteral("error"))) continue;
-                qInfo()<<"[Reminder] dispatch"<<id
+                qInfo()<<"[Reminder] dispatch id="<<id<<"key="
                        <<committed.value(QStringLiteral("action_key")).toString();
             }
         }
@@ -461,17 +463,17 @@ AppController::AppController(QObject *parent)
         // 成功则等待 OutboxDispatcher 领取发送。
         if (!canContactNow() || !hasReachableProactiveTarget()) {
             m_memoryManager->recordContactOutcome(turn,version,QStringLiteral("withheld"));
-            qInfo() << "[ReflectionContact] withheld" << turn << version;
+            qInfo() << "[ReflectionContact] withheld turn=" << turn << "version=" << version;
             return;
         }
         const auto committed=m_actionCommitter->commitReflectionContact(turn, version, {}, personaRevision);
         if (committed.contains(QStringLiteral("error"))) {
             m_memoryManager->recordContactOutcome(turn,version,QStringLiteral("withheld"));
-            qInfo() << "[ReflectionContact] withheld" << turn << version
+            qInfo() << "[ReflectionContact] withheld turn=" << turn << "version=" << version
                     << committed.value(QStringLiteral("error")).toString();
             return;
         }
-        qInfo() << "[ReflectionContact] committed" << turn << version
+        qInfo() << "[ReflectionContact] committed turn=" << turn << "version=" << version << "key="
                 << committed.value(QStringLiteral("action_key")).toString();
     });
     connect(m_qqClient, &QQProtocolClient::sendResult, this, [this](const QString &echo,const QString &outcome) {
@@ -479,9 +481,9 @@ AppController::AppController(QObject *parent)
             // 普通回复回执（ForegroundReply 保持现状）：只落终态。unknown 表示协议层可能已送达，
             // 补发逻辑不会选它；rejected 才进入有限补发（attempts<2）。
             if (!m_memoryManager->recordDeliveryOutcome(QStringLiteral("reply"), echo, outcome))
-                qWarning() << "[Reply] receipt not recorded" << echo << outcome;
+                qWarning() << "[Reply] receipt not recorded echo=" << echo << "outcome=" << outcome;
             else
-                qInfo() << "[Reply] receipt" << echo << outcome;
+                qInfo() << "[Reply] receipt echo=" << echo << "outcome=" << outcome;
             return;
         }
         // 主动外发（contact/reminder/share）回执：echo 现在就是 action_key，
@@ -505,7 +507,7 @@ AppController::AppController(QObject *parent)
             qInfo() << "[Share] commit rejected" << activityId << version
                     << committed.value(QStringLiteral("error")).toString();
         else
-            qInfo() << "[Share] committed" << committed.value(QStringLiteral("action_key")).toString();
+            qInfo() << "[Share] committed key=" << committed.value(QStringLiteral("action_key")).toString();
     });
 
     m_timeManager->start();

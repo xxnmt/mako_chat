@@ -243,6 +243,7 @@ private:
     QString m_logDirectory;
     int m_inputPauseMs = 1600;
     bool m_separateLogRuns = true;
+    bool m_observeWake = false;
     QString m_configDirPath;
     QString m_configFilePath;
     QString m_gptModelDir;

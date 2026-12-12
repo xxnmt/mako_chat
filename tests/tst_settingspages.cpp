@@ -234,6 +234,8 @@ private slots:
         QVERIFY(!stack->currentWidget()->findChild<QWidget *>("memory.agent_plan_v2"));
         search->setText(QStringLiteral("日志")); // 日志已移入高级与诊断
         QVERIFY(stack->currentWidget()->findChild<QWidget *>("logging.directory"));
+        QVERIFY(stack->currentWidget()->findChild<QCheckBox *>("logging.wake_observation"));
+        QVERIFY(stack->currentWidget()->findChild<QCheckBox *>("memory.debug_full_logs"));
     }
 
     void cognitionPageRejectsInvalidIntervalCombination()
@@ -338,6 +340,15 @@ private slots:
         changed.insert(QStringLiteral("setting"), setting);
         plan = MakoSettings::plan(base, changed);
         QVERIFY(plan.logging && !plan.deepseekKey && !plan.permissions);
+        auto wakeOnly = base;
+        auto wakeSetting = base["setting"].toObject();
+        auto logging = wakeSetting["logging"].toObject();
+        logging["wake_observation"]=true;
+        wakeSetting["logging"]=logging;
+        wakeOnly["setting"]=wakeSetting;
+        const auto observationPlan=MakoSettings::plan(base,wakeOnly);
+        QVERIFY(observationPlan.logging && !observationPlan.permissions && !observationPlan.indexReconfigure
+            && !observationPlan.qqReconnect && !observationPlan.ttsReload);
         // 普通检索参数不打断索引；向量模型变化才 reconfigure。
         changed = base;
         setting = changed.value(QStringLiteral("setting")).toObject();

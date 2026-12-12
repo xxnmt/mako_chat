@@ -1,5 +1,6 @@
 #include "settingspages.h"
 #include "configmanager.h"
+#include "wakeobservationconfig.h"
 #include "ttsreferencemanager.h"
 
 #include <QCheckBox>
@@ -93,12 +94,13 @@ QString settingHelp(const Field &field)
         {"proactive.concern_retention_days", "限制已留存关注的定时复查与失败重试。到期后，仍可由新证据命中或读到已有历史。"},
         {"proactive.cooldown_seconds", "两次后台创作回顾之间的间隔，单位为秒。运行时至少等待 60 秒。"},
         {"proactive.schedule", "可填写 HH:mm 及 fixed（固定）或 random（随机）。当前只保存，定时调度尚未接入。"},
-        {"logging.directory", "默认保存到程序目录的 app_data/logs。更换位置后，新日志从保存设置时起写到新目录。"},
+        {"logging.directory", "默认根目录为 app_data/logs。diagnostic 保存脱敏事件，private 可选保存原始输出。更换目录只影响后续记录，不移动旧文件。"},
         {"api.vision_enabled","开启后，回复带图的消息时，会把所选桌宠图片或 QQ 图片地址交给配置的百炼视觉模型分析。每轮最多分析四张。"},
         {"api.vision_model","填写百炼服务支持的图文对话模型标识；使用上方 API 密钥和服务地址。"},
         {"conversation.input_pause_ms", "同一会话、发送者和引用目标的连续输入可一起回答。每条新输入重新计时，从第一条起最多等待 6 秒。0 表示逐条处理。"},
         {"logging.separate_runs", "开启后每次运行生成独立文件。关闭后按本地日期追加，跨午夜自动换文件。"},
-        {"memory.debug_full_logs", "开启后记录对话正文和模型请求，用于诊断。"},
+        {"memory.debug_full_logs", "另存原始运行日志，含对话、模型请求和私人记忆，仅供本地查阅。默认关闭。关闭后停止写入原始文件，已有文件保留。脱敏日志始终开启。"},
+        {"logging.wake_observation", "额外记录自主唤醒的请求指纹、证据引用、决策及提交结果，不记录正文。默认关闭。建议空闲时切换，以免一轮记录不完整。文件在 app_data/observability/wake_observation.jsonl，独立于日志目录。环境变量 MAKO_WAKE_OBSERVE 为 0 或 1 时优先。"},
         {"cognition.open_wake.enabled", "允许系统按计划创建内部唤醒（OpenWake）。关闭后不再创建新的唤醒；已有的提醒、回顾和主动联系仍按各自开关执行。"},
         {"cognition.open_wake.allow_contact", "允许内部唤醒在符合条件时主动联系主人。与启用唤醒独立：只开启唤醒、不开启此项时，唤醒只做内部回顾。"},
         {"cognition.open_wake.max_per_day", "0 停止 OpenWake 领取。正值同时受每日共享额度与共享预算占比限制。"},
@@ -548,6 +550,9 @@ Binding buildField(const Field &field, const QJsonValue &value, QWidget *parent)
     if (field.type == "bool") {
         auto *box = new QCheckBox(parent);
         box->setChecked(value.toBool());
+        if (field.path.join('.')=="logging.wake_observation" && WakeObservation::environmentOverride()>=0)
+            label->setText(field.label + (WakeObservation::enabled()
+                ? QStringLiteral("（环境变量强制开启）") : QStringLiteral("（环境变量强制关闭）")));
         return {field, box, label, [box] { return QJsonValue(box->isChecked()); }, {}};
     }
     if (field.type.startsWith("num:")) {
@@ -851,7 +856,8 @@ QList<Page> pages()
             {"日志与诊断", {
                 field("logging.directory", "日志文件夹", "", "log_directory"),
                 field("logging.separate_runs", "每次启动单独创建日志", true, "bool"),
-                field("memory.debug_full_logs", "记录完整对话与模型请求", false, "bool"),
+                field("memory.debug_full_logs", "另存私人原始日志（含对话与模型请求）", false, "bool"),
+                field("logging.wake_observation", "记录 OpenWake 自主唤醒观测", false, "bool"),
             }},
         }},
         {"时间与状态", "设置昼夜切换与桌宠状态持续时间。", "setting.json", {

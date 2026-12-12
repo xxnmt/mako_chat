@@ -11,9 +11,14 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMutex>
+#include <QMessageAuthenticationCode>
+#include <QRegularExpression>
+#include <QSet>
+#include "wakeobservationconfig.h"
 #include <QUuid>
 #include <cstdio>
 #include <memory>
@@ -22,6 +27,11 @@ namespace {
 struct Sink {
     QMutex mutex;
     std::unique_ptr<QFile> file;
+    std::unique_ptr<QFile> raw;
+    QStringList secrets;
+    QByteArray salt;
+    quint64 sequence = 0;
+    bool privateEnabled = false;
     QString directory;
     QString sessionName;
     QDate date;
@@ -37,11 +47,23 @@ Sink &sink()
 bool openFile(Sink &s, const QString &directory, bool separate, QDate date, QString *error)
 {
     const auto name = separate ? s.sessionName : "logs_" + date.toString("yyyyMMdd") + ".txt";
-    auto file = std::make_unique<QFile>(QDir(directory).filePath(name));
-    if (!QDir().mkpath(directory) || !file->open(QIODevice::WriteOnly | QIODevice::Append)) {
+    const auto folder = QDir(directory).filePath("diagnostic");
+    auto file = std::make_unique<QFile>(QDir(folder).filePath(name));
+    if (!QDir().mkpath(folder) || !file->open(QIODevice::WriteOnly | QIODevice::Append)) {
         if (error) *error = file->fileName() + ": " + file->errorString();
         return false;
     }
+    std::unique_ptr<QFile> raw;
+    if (s.privateEnabled) {
+        const auto privateDir = QDir(directory).filePath("private");
+        raw = std::make_unique<QFile>(QDir(privateDir).filePath(name));
+        if (!QDir().mkpath(privateDir) || !raw->open(QIODevice::WriteOnly | QIODevice::Append)
+            || QFileInfo(*raw).canonicalFilePath()==QFileInfo(*file).canonicalFilePath()) {
+            if (error) *error = QStringLiteral("private log unavailable");
+            return false;
+        }
+    }
+    s.raw = std::move(raw);
     s.file = std::move(file);
     s.directory = directory;
     s.date = date;
@@ -67,10 +89,156 @@ QString configFingerprint(const QString &configDir)
         QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex().left(12));
 }
 
+// Never forward unclassified text into a diagnostic file. Only export known
+// event types and typed fields. Opaque identifiers are scoped to one installation.
+QString alias(const Sink &s, const QString &value)
+{
+    return "anon_" + QString::fromLatin1(QMessageAuthenticationCode::hash(
+        value.toUtf8(),s.salt,QCryptographicHash::Sha256).toHex().left(16));
+}
+
+QString diagnostic(const Sink &s, const QString &message, const QMessageLogContext &context)
+{
+    static const QRegularExpression prefix(R"(^\[(RuntimeLog|Reply|Reminder|AppController|Pet|Wake|Snapshot|Evidence|ReflectionContact|Review|OpenWake|Reflection|Concern|Activity|Attention|Contact|ProactiveExpression|Semantic|ActionCommitter|Proposal|Receipt|Outbox|Share|ShareProposal|Conversation|Cognition|Cognitive|Memory|MemoryTool|MemoryIndex|MemoryManager|LLM|QQ|QQChannel|PetChannel|SessionRouter|Membership|Persona|ConfigManager|TTS|Vision|Timing|Delivery|WakeObservation)\](?:\[(Actual|Shadow|debug)\])?\s*)");
+    const auto match = prefix.match(message);
+    const auto module = match.hasMatch() ? match.captured(1) : QStringLiteral("Other");
+    QString result = "[" + module + "]";
+    if (context.line>0) result += " site=" + alias(s,QString::fromUtf8(context.file ? context.file : "")).mid(5)
+                                      + ":" + QString::number(context.line);
+    if (!match.hasMatch() || match.captured(2)=="debug" || message.contains('\n') || message.contains('\r'))
+        return result + " redacted chars=" + QString::number(message.size());
+    if (!match.captured(2).isEmpty()) result += " mode=" + match.captured(2);
+    const auto tail = message.mid(match.capturedEnd());
+    static const QSet<QString> events = [] { const auto list = QStringLiteral(
+        "attempt result start finish finished response request committed deferred cancelled interrupted claimed "
+        "activity_created claim_rejected tick_drain interval contact_rejected contact_committed contact_commit_pending recovered reviewing "
+        "idle skip tick scheduled suspended backoff verification declared claim dispatch receipt withheld proposal contact action retrieval propose "
+        "consult_history settled submit_failed cancelled_before_send deferred_before_send skip_terminal "
+        "cancelled_at_channel_boundary stale_callback share_intent share_intent_stored share_expression_requested "
+        "share_expression_finished share_expression_cancelled share_expression_existing share_intent_invalidated "
+        "review_failed foreground_created foreground_create_failed action_applied failure failure_not_recorded "
+        "channel_boundary_blocked skip_terminal_at_boundary session settings received sent grouped inputs pacing submission_blocked ready").split(' '); return QSet<QString>(list.begin(),list.end()); }();
+    if (module=="Cognition" || module=="Semantic") {
+        static const QRegularExpression usage(R"re("(prompt_tokens|completion_tokens|total_tokens|reasoning_tokens)"\s*:\s*([0-9]+))re");
+        auto tokens=usage.globalMatch(tail);
+        while (tokens.hasNext()) {
+            const auto hit=tokens.next();
+            result+=" "+hit.captured(1)+"="+hit.captured(2);
+        }
+    }
+    if (module=="RuntimeLog" && tail.startsWith("requested directory unavailable"))
+        return result+" event=directory_unavailable";
+    if (module=="RuntimeLog" && tail.startsWith("could not switch directory"))
+        return result+" event=directory_switch_failed";
+    if (module=="Semantic" || module=="Contact") {
+        static const QRegularExpression handle(R"(\b(?:chat|reply|source|wake|activity|thought|concern|reflection|raw)/[1-9][0-9]{0,17}(?:[:@][1-9][0-9]{0,8})?\b)");
+        const int start=tail.indexOf("refs=");
+        if (start>=0) {
+            auto refs=handle.globalMatch(tail,start);
+            while (refs.hasNext()) result += " evidence_ref="+refs.next().captured();
+        }
+    }
+    const auto event = tail.section(' ',0,0);
+    if (events.contains(event)) result += " event=" + event;
+    if (module=="QQ" && tail.startsWith("记录但不回复")) return result+" event=record_only";
+    if (module=="QQ" && tail.startsWith("未通过发送者")) return result+" event=policy_denied";
+    if (module=="QQ" && tail.startsWith("消息触发隐私")) return result+" event=privacy_blocked";
+    if (module=="QQ" && tail.startsWith("收到非 JSON")) return result+" malformed_packet";
+    if (module=="QQ" && tail.startsWith("WebSocket")) return result+" websocket";
+    static const QRegularExpression route(R"re(^(收到消息|路由输入|已接受发送请求（非送达确认）):\s*"?(qq_group|qq_private|pet)"?\s+(?:"/"\s+)?"?([0-9]+|default)"?)re");
+    const auto routed=route.match(tail);
+    if (routed.hasMatch())
+        result += " channel="+routed.captured(2)+" session="+alias(s,routed.captured(3));
+    static const QRegularExpression field(R"re((?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=\s*"?([A-Za-z0-9_:.@/+-]+)"?(?=\s|$))re");
+    static const QRegularExpression numbers(R"(^(?:[0-9]+(?:[./][0-9]+)?|[0-9]+->+[0-9]+)$)");
+    static const QRegularExpression refs(R"(^(?:chat|reply|raw|source|activity|reflection|wake|thought|concern|reminder|revision)/[0-9]+(?:[:@/][0-9]+)*$)");
+    static const QRegularExpression actionKey(R"(^(?:wake|reflection|concern|thought|activity):[0-9]+(?::[0-9]+)*:(?:contact|share)$)");
+    static const QRegularExpression date(R"(^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.+-]+Z?$)");
+    static const QRegularExpression metrics(R"(^(?:(?:input|baseline|saved|elapsed|latency|duration|retry|prepare|total|prompt|completion|reasoning|model|budget|remaining|note|payload|term|artifact|share|origin|missing|steps|next|full|dedup|context|action_context|output|message|response|request|history|event|candidate|contact|interval|cooldown|timeout|tool|queue|retrieval|evidence|generation)_(?:count|ms|chars|bytes|tokens|seconds|rows|limit|version|epoch|len)|queried|eligible|serialized|omitted|bytes_before|bytes_after|committed|withheld|failed|A|B|C|D|http|network|native_tools|messages|next_due_epoch|pid|round|attempt|version|epoch|steps|items|events|evidence|sources|claims|candidates|history|reflection|private_context|sentences|len|chars|bytes|turn|activity|wake|ordinal|errors|invalid|omits|missing|failures|requested|effective|min|max|artifact|recovered|history_projected|privacy_leaks|privacy_filtered|dup_evidence|retcode)$)");
+    static const QRegularExpression codes(R"(^(?:configured_protocol|fallback|selected|motivation_type|withheld_reason|reason_code|kind|state|decision|stage|reason|status|entry|error|code|action|origin_kind|channel|target_channel|scope|protocol|call|mode|type|coverage|finish_reason|outcome|requested_timing|final_timing|diagnostic|degraded_reason|payload_result|item_result|item_reason|purpose|automatic_retrieval|worktree|build|history|backend|result|timing|contact|semantic_status)$)");
+    static const QSet<QString> labels = [] {
+        const auto list=QStringLiteral(
+            "native_http_rejected no_candidate no_idle busy not_due cooldown budget suspended disabled started open_wake reflection activity concern rest reflect start_activity activity_action contact next_chat private now "
+            "keep revise resolve drop yield yielded cancelled interrupted rejected pending permitted deferred committed "
+            "proposed verified withheld expired completed paused active resume abandon share delivered handed_off "
+            "protocol_accepted protocol_rejected known_failed unknown failed accepted declined success ok complete partial "
+            "error empty degraded missing none true false owner user assistant pet qq_private qq_group tool native json_envelope "
+            "memory_recall memory_read foreground_reply proactive_expression private_review now none commit_rejected contact_rejected no_change updated schema parse failed withheld stop length debug release clean dirty "
+            "prepare generate commit parse persist verify policy schema network_error truncated json_parse db_error cas_conflict "
+            "filtered writing_disabled invalid_origin_json contact_reason_missing contact_plan_missing expression_declined "
+            "expression_ref_unregistered expression_ref_authority_mismatch claim_coverage_incomplete repair_failed "
+            "evidence_changed source_unavailable context_epoch_changed deferred_to_tool speak close defer entailed insufficient "
+            "contradicted unsupported supported conflict historical_fact current_state assistant_expression conversational "
+            "self_desire concern_followup activity_share internal_state projected not_eligible already_projected -").split(' ');
+        return QSet<QString>(list.begin(),list.end());
+    }();
+    static const QSet<QString> ids{"run","run_id","id","request","request_id","key","action_key","session","session_id",
+        "senderHash","sender","group","echo","event_id","source","ref","origin","scope_key","trigger","artifact_ref"};
+    if (module=="Attention" && tail.startsWith("backlog=")) {
+        const auto data=QJsonDocument::fromJson(tail.mid(8).toUtf8()).object();
+        const auto age=data["oldest_age_seconds"].toInteger(-1);
+        if (age>=0) result+=" oldest_age_seconds="+QString::number(age);
+        for (const QString group : {"pending","by_state"}) {
+            const auto counts=data[group].toObject();
+            for (const QString name : {"message","activity_result","due_wake","recovery","pending","claimed","done","failed","cancelled"}) {
+                const auto n=counts[name].toInteger(-1);
+                if (n>=0) result+=" "+group+"."+name+"="+QString::number(n);
+            }
+        }
+        return result;
+    }
+    if (module=="Reflection" || module=="Concern") {
+        static const QRegularExpression commit(R"re(^committed\s+([0-9]+)\s+([0-9]+)\s+"([a-z_]+)"\s+"([a-z_]*)")re");
+        const auto m=commit.match(tail);
+        if (m.hasMatch()) {
+            result+=" id="+m.captured(1)+" version="+m.captured(2);
+            if (labels.contains(m.captured(3))) result+=" decision="+m.captured(3);
+            if (labels.contains(m.captured(4))) result+=" timing="+m.captured(4);
+        }
+    }
+    auto it = field.globalMatch(tail);
+    while (it.hasNext()) {
+        const auto part=it.next();
+        const auto key=part.captured(1);
+        auto value=part.captured(2);
+        if ((key=="current_activity" || key=="activity") && refs.match(value).hasMatch()) {
+            // Typed activity reference.
+        } else if (ids.contains(key)) {
+            if ((key=="id" || key=="source") && !QSet<QString>{"Review","OpenWake","Activity","Contact","Cognition","Semantic","Reminder"}.contains(module)) value=alias(s,value);
+            else if (!refs.match(value).hasMatch() && !actionKey.match(value).hasMatch()
+                && !((key=="id" || key=="source") && value.toLongLong()>0)) value=alias(s,value);
+        } else if (metrics.match(key).hasMatch() && numbers.match(value).hasMatch()) {
+            // Numerical observations only.
+        } else if (codes.match(key).hasMatch()) {
+            if (!labels.contains(value)) value=alias(s,value);
+        } else if (module=="RuntimeLog" && key=="git_sha" && value.size()==40
+                   && !value.contains(QRegularExpression("[^0-9a-f]"))) {
+        } else if ((key=="next_due_utc" || key=="next_due_local" || key=="current_local_time" || key=="next_due_at" || key=="next_eligible" ||
+                    key=="review_after" || key=="reported_at" || key=="event_time") && date.match(value).hasMatch()) {
+        } else if ((key=="committed" || key=="enabled" || key=="persistRaw" || key=="persistChat" || key=="reply"
+                    || key=="coverage_complete" || key=="length_recovery" || key=="budget_truncated")
+                   && (value=="true" || value=="false" || value=="0" || value=="1")) {
+        } else continue;
+        result += " "+key+"="+value;
+    }
+    return result;
+}
+
+QString protect(const Sink &s, QString message)
+{
+    for (const auto &secret : s.secrets) message.replace(secret,"[credential]");
+    static const QRegularExpression auth(R"re((?i)(authorization["']?\s*[:=]\s*["']?(?:bearer\s+)?|bearer\s+|(?:api[_-]?key|access_token|token)["']?\s*[:=]\s*["']?)[^\s"&,;']+)re");
+    static const QRegularExpression key(R"(\bsk-[a-zA-Z0-9_-]{8,})");
+    message.replace(auth,"\\1[credential]");
+    message.replace(key,"[credential]");
+    return message;
+}
+
 void handle(QtMsgType type, const QMessageLogContext &context, const QString &message)
 {
     auto &s = sink();
     QtMessageHandler previous;
+    QString console;
     {
         QMutexLocker lock(&s.mutex);
         const auto now = QDateTime::currentDateTime();
@@ -82,14 +250,23 @@ void handle(QtMsgType type, const QMessageLogContext &context, const QString &me
         if (s.file) {
             const QString level = type==QtDebugMsg ? "DEBUG" : type==QtInfoMsg ? "INFO" :
                 type==QtWarningMsg ? "WARN" : type==QtCriticalMsg ? "ERROR" : "FATAL";
-            const auto line = (now.toString(Qt::ISODateWithMs) + " [" + level + "] " + message + '\n').toUtf8();
-            if (s.file->write(line)!=line.size() || !s.file->flush())
-                std::fprintf(stderr,"[RuntimeLog] write failed: %s\n",qPrintable(s.file->errorString()));
-        }
+            const auto prefix = now.toString(Qt::ISODateWithMs) + " run_log="
+                + s.sessionName.right(16).left(12) + " seq=" + QString::number(++s.sequence) + " ["+level+"] ";
+            const auto raw = protect(s,message);
+            const auto safe = diagnostic(s,raw,context);
+            const auto write = [&](QFile &file,const QString &text) {
+                const auto line = (prefix+text+'\n').toUtf8();
+                if (file.write(line)!=line.size() || !file.flush())
+                    std::fprintf(stderr,"[RuntimeLog] write failed: %s\n",qPrintable(file.errorString()));
+            };
+            write(*s.file,safe);
+            if (s.raw) write(*s.raw,raw);
+            console = safe;
+        } else console = diagnostic(s,message,context);
         previous = s.previous;
     }
-    if (previous) previous(type,context,message);
-    else std::fprintf(stderr,"%s\n",qPrintable(qFormatLogMessage(type,context,message)));
+    if (previous) previous(type,context,console);
+    else std::fprintf(stderr,"%s\n",qPrintable(qFormatLogMessage(type,context,console)));
 }
 }
 
@@ -102,21 +279,65 @@ bool RuntimeLog::configure(const QString &directory, bool separateRuns, QString 
     return openFile(s,path,separateRuns,QDate::currentDate(),error);
 }
 
+bool RuntimeLog::applySettings(const QString &directory, const QJsonObject &settings, QString *error)
+{
+    auto &s=sink();
+    const bool full=settings["memory"].toObject()["debug_full_logs"].toBool(false);
+    const bool separate=settings["logging"].toObject()["separate_runs"].toBool(true);
+    const auto api=settings["api"].toObject();
+    const auto envName=settings["memory"].toObject()["retrieval"].toObject()["embedding_api_key_env"]
+        .toString("DASHSCOPE_API_KEY").toLocal8Bit();
+    {
+        QMutexLocker lock(&s.mutex);
+        for (const auto &secret : {api["deepseek_api_key"].toString(),api["dashscope_api_key"].toString(),
+                                  settings["qq"].toObject()["access_token"].toString(),
+                                  qEnvironmentVariable(envName.constData())}) {
+            if (!secret.isEmpty() && !s.secrets.contains(secret)) s.secrets.append(secret);
+        }
+        s.privateEnabled=full;
+        if (!full) s.raw.reset();
+        if (s.file && QDir::cleanPath(QDir(directory).absolutePath())==s.directory
+            && s.separate==separate && bool(s.raw)==full) return true;
+        if (!openFile(s,QDir(directory).absolutePath(),separate,QDate::currentDate(),error)) {
+            s.raw.reset();
+            s.privateEnabled=false;
+            if (!s.file) openFile(s,QDir(directory).absolutePath(),separate,QDate::currentDate(),nullptr);
+            return false;
+        }
+    }
+    return true;
+}
+
 void RuntimeLog::start(const QString &appData)
 {
     QFile config(QDir(appData).filePath("config/setting.json"));
     QJsonObject settings;
     if (config.open(QIODevice::ReadOnly))
-        settings = QJsonDocument::fromJson(config.readAll()).object()["logging"].toObject();
+        settings = QJsonDocument::fromJson(config.readAll()).object();
     auto &s = sink();
+    s.sequence=0;
+    // Each installation gets its own random pseudonym key, outside log exports.
+    QDir().mkpath(appData);
+    s.salt=QUuid::createUuid().toRfc4122();
+    QFile saltFile(QDir(appData).filePath(".diagnostic-salt"));
+    if (saltFile.open(QIODevice::ReadOnly)) {
+        const auto saved=saltFile.read(17);
+        if (saved.size()==16) s.salt=saved;
+    } else if (saltFile.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+        saltFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        if (saltFile.write(s.salt)!=16 || !saltFile.flush())
+            std::fprintf(stderr,"[RuntimeLog] identity aliases limited to this run\n");
+    }
+    const auto logging=settings["logging"].toObject();
+    WakeObservation::configured.store(logging["wake_observation"].toBool(false));
     s.sessionName = "logs_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz") + "_" +
                     QUuid::createUuid().toString(QUuid::Id128).left(12) + ".txt";
     const auto standard = QDir(appData).filePath("logs");
-    const auto configured = settings["directory"].toString().trimmed();
-    const bool separate = settings["separate_runs"].toBool(true);
+    const auto configured = logging["directory"].toString().trimmed();
     QString error;
-    if (!configure(configured.isEmpty() ? standard : QDir(appData).absoluteFilePath(configured),separate,&error))
-        configure(standard,separate);
+    if (!applySettings(configured.isEmpty() ? standard : QDir(appData).absoluteFilePath(configured),settings,&error)
+        && !s.file)
+        configure(standard,logging["separate_runs"].toBool(true));
     {
         QMutexLocker lock(&s.mutex);
         s.previous = qInstallMessageHandler(handle);
@@ -142,6 +363,7 @@ void RuntimeLog::start(const QString &appData)
              configFingerprint(configDir),
              QStringLiteral(MAKO_BUILD_GIT_SHA),
              QStringLiteral(MAKO_BUILD_WORKTREE));
+    qInfo().noquote() << "[WakeObservation] settings enabled=" << WakeObservation::enabled();
     if (!error.isEmpty()) qWarning().noquote() << "[RuntimeLog] requested directory unavailable:" << error;
 }
 
@@ -151,4 +373,6 @@ void RuntimeLog::stop()
     QMutexLocker lock(&s.mutex);
     qInstallMessageHandler(s.previous);
     s.file.reset();
+    s.raw.reset();
+    s.secrets.clear();
 }

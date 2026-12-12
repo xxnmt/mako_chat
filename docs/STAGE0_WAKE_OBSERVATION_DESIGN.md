@@ -60,7 +60,7 @@
 wake_id, kind, mode(actual|legacy), request_hash, messages_hash
 exposure[]: { ref, kind, version, facet, order }
 exposure_coverage: full | partial | unknown
-global_counts: { exposure_total, exposure_unique, dedup_rows, budget_omitted }
+global_counts: { exposure_total, unique_refs, dedup_rows, budget_omitted }
 unresolved_refs[]
 ```
 
@@ -137,8 +137,8 @@ detail: { finish_reason, protocol_error, network_error, elapsed_ms, note_len }
 
 ### 5.1 载体【设计】
 
-- 本地 JSONL：`app_data/observability/wake_exposure.jsonl`；**不进数据库**；
-- 每次唤醒 1 行 ≈1 KB；12 次/天 ≈12 KB/天；14 天 ≈168 KB；
+- 本地 JSONL：`app_data/observability/wake_observation.jsonl`；**不进数据库**；
+- 按 request / outcome / final 及可选 action / receipt 分行，单行上限 8192 字节，以实际写入字节数统计空间；
 - **不采样，完整记录**（规模允许；采样会漏掉异常与特殊组合）。
 
 ### 5.2 白名单（评审决策 Q1、Q5）

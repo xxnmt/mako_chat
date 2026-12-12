@@ -94,17 +94,17 @@ void ActionOutboxDispatcher::pollOnce()
             // 已经交付/冻结的终态不回退、不重复发；只安静跳过（不能把已送达写成 withheld）。
             if (reason == QStringLiteral("already_terminal")
                 || reason == QStringLiteral("outbox_terminal")) {
-                qInfo() << "[Outbox] skip_terminal" << actionKey << reason;
+                qInfo() << "[Outbox] skip_terminal key=" << actionKey << "reason=" << reason;
                 return;
             }
             // 永久失效：outbox failed/action withheld/提案 cancel_reason 审计，绝不发送。
             m_memory->cancelOutboxAction(actionKey,reason);
-            qInfo()<<"[Outbox] cancelled_before_send"<<actionKey<<reason;
+            qInfo()<<"[Outbox] cancelled_before_send key=" << actionKey << "reason=" << reason;
             emit actionSettled(actionKey,QStringLiteral("withheld"),settledPayload);
         } else {
             // 可恢复阻塞：回 queued（attempts 回退，不算一次发送），等下一拍。
             m_memory->deferOutboxAction(actionKey,reason);
-            qInfo()<<"[Outbox] deferred_before_send"<<actionKey<<reason;
+            qInfo()<<"[Outbox] deferred_before_send key=" << actionKey << "reason=" << reason;
         }
         return;
     }
@@ -123,19 +123,19 @@ void ActionOutboxDispatcher::pollOnce()
             const QString reason=afterSend.value(QStringLiteral("reason")).toString();
             if (reason == QStringLiteral("already_terminal")
                 || reason == QStringLiteral("outbox_terminal")) {
-                qInfo() << "[Outbox] skip_terminal_at_boundary" << actionKey << reason;
+                qInfo() << "[Outbox] skip_terminal_at_boundary key=" << actionKey << "reason=" << reason;
                 return;
             }
             settledPayload[QStringLiteral("detail")]=reason;
             m_memory->cancelOutboxAction(actionKey,reason);
-            qInfo()<<"[Outbox] cancelled_at_channel_boundary"<<actionKey<<reason;
+            qInfo()<<"[Outbox] cancelled_at_channel_boundary key=" << actionKey << "reason=" << reason;
             emit actionSettled(actionKey,QStringLiteral("withheld"),settledPayload);
             return;
         }
         // 落 rejected；attempts<2 时 outbox 回 queued，下一次 poll 受控重试一次。
         m_memory->settleOutboxAction(actionKey,QStringLiteral("rejected"),
                                      QStringLiteral("submit_failed"));
-        qInfo()<<"[Outbox] submit_failed"<<actionKey;
+        qInfo()<<"[Outbox] submit_failed key=" << actionKey;
         emit actionSettled(actionKey,QStringLiteral("rejected"),settledPayload);
         return;
     }

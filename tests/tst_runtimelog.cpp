@@ -9,21 +9,112 @@
 
 class TestRuntimeLog : public QObject {
     Q_OBJECT
+    static bool enableRaw(const QString &root)
+    {
+        QDir(root).mkpath("config");
+        QFile file(QDir(root).filePath("config/setting.json"));
+        return file.open(QIODevice::WriteOnly) && file.write(R"({"memory":{"debug_full_logs":true}})")>0;
+    }
 private slots:
+    void pairedPrivacyAndLiveSwitch()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        RuntimeLog::start(root.path());
+        auto stop=qScopeGuard([]{RuntimeLog::stop();});
+        const auto base=root.filePath("logs");
+        const auto diagnostic=base+"/diagnostic";
+        const auto raw=base+"/private";
+        QVERIFY(!QDir(raw).exists());
+        qInfo() << "unknown PRIVATE_BEFORE";
+        QJsonObject settings{{"memory",QJsonObject{{"debug_full_logs",true}}},
+                             {"api",QJsonObject{{"deepseek_api_key","SECRET_CONFIG"}}}};
+        QVERIFY(RuntimeLog::applySettings(base,settings));
+        qInfo().noquote() << "[Review] result kind=open_wake ref=wake/128 version=2 decision=contact stage=commit reason=-";
+        qDebug().noquote() << "[QQ]收到消息: qq_private 987654321 senderHash=123456 len=9";
+        qInfo().noquote() << "[QQChannel]已接受发送请求（非送达确认）: qq_private 987654321 chars=4";
+        qInfo().noquote() << "[LLM][debug] messages: PRIVATE_BODY\n[Review] id=987654321";
+        qWarning().noquote() << "SECRET_CONFIG Authorization: Bearer SECRET_TOKEN access_token=SECRET_QQ";
+        qInfo().noquote() << "[Outbox] settled key=wake:128:2:contact outcome=handed_off";
+        qInfo().noquote() << "[Semantic] declared claim request=private_abc refs=QJsonArray([\"chat/73\",\"PRIVATE_REF\"])";
+        qInfo() << "[Reflection] committed" << 128 << 2 << QString("keep") << QString("next_chat");
+        qInfo().noquote() << R"([Attention] backlog={"pending":{"message":2,"PRIVATE_KEY":1},"oldest_age_seconds":12})";
+        qInfo().noquote() << "[Activity] activity_created wake=128 activity=activity/5";
+        QVERIFY(RuntimeLog::applySettings(base,{}));
+        qInfo() << "PRIVATE_AFTER";
+        const auto name=QDir(raw).entryList({"*.txt"}).value(0);
+        QVERIFY(!name.isEmpty());
+        QFile privateFile(raw+"/"+name), safeFile(diagnostic+"/"+name);
+        QVERIFY(privateFile.open(QIODevice::ReadOnly) && safeFile.open(QIODevice::ReadOnly));
+        const auto full=privateFile.readAll(), safe=safeFile.readAll();
+        QVERIFY(full.contains("PRIVATE_BODY") && !full.contains("PRIVATE_BEFORE") && !full.contains("PRIVATE_AFTER"));
+        QVERIFY(!full.contains("SECRET_") && !safe.contains("SECRET_"));
+        QVERIFY(!safe.contains("PRIVATE") && !safe.contains("987654321") && !safe.contains("private_abc"));
+        QVERIFY(safe.contains("ref=wake/128") && safe.contains("decision=contact"));
+        QVERIFY(safe.contains("key=wake:128:2:contact") && safe.contains("outcome=handed_off"));
+        QVERIFY(safe.contains("evidence_ref=chat/73"));
+        QVERIFY(safe.contains("id=128 version=2 decision=keep timing=next_chat"));
+        QVERIFY(safe.contains("pending.message=2") && safe.contains("oldest_age_seconds=12"));
+        QVERIFY(safe.contains("activity=activity/5"));
+        const auto peer=QRegularExpression("session=anon_[0-9a-f]+").match(QString::fromUtf8(safe)).captured();
+        QVERIFY(!peer.isEmpty());
+        QCOMPARE(safe.count(peer.toUtf8()),2);
+        for (const auto &row : full.split('\n')) {
+            const int end=row.indexOf(" [");
+            if (end>0) QVERIFY(safe.contains(row.left(end)));
+        }
+    }
+
+    void stableAliasAndPrivateFailure()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QFile blocker(root.filePath("logs/private"));
+        QVERIFY(QDir(root.path()).mkpath("logs"));
+        QVERIFY(blocker.open(QIODevice::WriteOnly));
+        blocker.close();
+        QSet<QString> aliases;
+        for (int n=0;n<2;++n) {
+            RuntimeLog::start(root.path());
+            QString error;
+            const bool changed = RuntimeLog::applySettings(root.filePath("logs"),
+                {{"memory",QJsonObject{{"debug_full_logs",true}}}},&error);
+            qInfo().noquote()<<"[QQ]收到消息: qq_group 456789987 senderHash=123 len=9";
+            qInfo().noquote()<<"[Wake] tick selected=none reason=no_idle source=- next_due_epoch=200";
+            qInfo().noquote()<<"[LLM][debug] PRIVATE_FALLBACK";
+            RuntimeLog::stop();
+            QVERIFY(!changed && !error.isEmpty());
+        }
+        QDir dir(root.filePath("logs/diagnostic"));
+        const auto names=dir.entryList({"*.txt"});
+        QCOMPARE(names.size(),2);
+        for (const auto &name : names) {
+            QFile file(dir.filePath(name));
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const auto text=file.readAll();
+            QVERIFY(!text.contains("PRIVATE_FALLBACK") && !text.contains("456789987"));
+            QVERIFY(text.contains("reason=no_idle") && text.contains("next_due_epoch=200"));
+            const auto alias=QRegularExpression("session=anon_[0-9a-f]+").match(QString::fromUtf8(text)).captured();
+            QVERIFY(!alias.isEmpty());
+            aliases.insert(alias);
+        }
+        QCOMPARE(aliases.size(),1);
+    }
+
     void restoresSelectedDirectoryAndAppendsAcrossStarts()
     {
         QTemporaryDir root;
         QVERIFY(QDir(root.path()).mkdir("config"));
         QFile config(root.filePath("config/setting.json"));
         QVERIFY(config.open(QIODevice::WriteOnly));
-        config.write(R"({"logging":{"directory":"selected","separate_runs":false}})");
+        config.write(R"({"memory":{"debug_full_logs":true},"logging":{"directory":"selected","separate_runs":false}})");
         config.close();
         for (int n = 0; n < 2; ++n) {
             RuntimeLog::start(root.path());
             qInfo() << "session-marker" << n;
             RuntimeLog::stop();
         }
-        const QDir logs(root.filePath("selected"));
+        const QDir logs(root.filePath("selected/private"));
         QCOMPARE(logs.entryList({"logs_*.txt"}).size(),1);
         QFile log(logs.filePath(logs.entryList({"logs_*.txt"}).first()));
         QVERIFY(log.open(QIODevice::ReadOnly));
@@ -32,17 +123,18 @@ private slots:
     void savesImmediatelyAndChangesDirectory()
     {
         QTemporaryDir root;
+        QVERIFY(enableRaw(root.path()));
         QVERIFY(root.isValid());
         RuntimeLog::start(root.path());
         auto guard = qScopeGuard([] { RuntimeLog::stop(); });
-        const QDir initial(root.filePath("logs"));
+        const QDir initial(root.filePath("logs/private"));
         QCOMPARE(initial.entryList({"logs_*.txt"}).size(), 1);
         qInfo().noquote() << QStringLiteral("第一条消息");
         QFile file(initial.filePath(initial.entryList({"logs_*.txt"}).first()));
         QVERIFY(file.open(QIODevice::ReadOnly));
         QVERIFY(file.readAll().contains(QStringLiteral("[INFO] 第一条消息").toUtf8()));
-        const QDir selected(root.filePath("selected"));
-        QVERIFY(RuntimeLog::configure(selected.path(), false));
+        const QDir selected(root.filePath("selected/private"));
+        QVERIFY(RuntimeLog::configure(root.filePath("selected"), false));
         const QString name = selected.entryList({"logs_*.txt"}).value(0);
         QCOMPARE(name, "logs_" + QDate::currentDate().toString("yyyyMMdd") + ".txt");
         QFile daily(selected.filePath(name));
@@ -58,7 +150,7 @@ private slots:
         QTemporaryDir root;
         QVERIFY(root.isValid());
         QVERIFY(QDir(root.path()).mkdir("config"));
-        const QByteArray settings = R"({"logging":{"separate_runs":true}})";
+        const QByteArray settings = R"({"memory":{"debug_full_logs":true},"logging":{"separate_runs":true}})";
         const QByteArray identity = R"({"identity":{"master":{"qq":["10001"]}}})";
         QFile setting(root.filePath("config/setting.json"));
         QVERIFY(setting.open(QIODevice::WriteOnly));
@@ -73,7 +165,7 @@ private slots:
         auto guard = qScopeGuard([] { RuntimeLog::stop(); });
         qInfo().noquote() << QStringLiteral("header-marker");
 
-        const QDir logs(root.filePath("logs"));
+        const QDir logs(root.filePath("logs/private"));
         QCOMPARE(logs.entryList({"logs_*.txt"}).size(), 1);
         QFile log(logs.filePath(logs.entryList({"logs_*.txt"}).first()));
         QVERIFY(log.open(QIODevice::ReadOnly));
@@ -96,8 +188,9 @@ private slots:
     void newRunAndProcessTermination()
     {
         QTemporaryDir root;
+        QVERIFY(enableRaw(root.path()));
         QVERIFY(root.isValid());
-        QDir logs(root.filePath("logs"));
+        QDir logs(root.filePath("logs/private"));
         for (int run = 1; run <= 2; ++run) {
             QProcess child;
             // 不依赖 QProcess 管道读取子进程 stdout（部分受限环境管道不可用）：

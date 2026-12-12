@@ -1,6 +1,7 @@
 #include "configmanager.h"
 #include <QTemporaryFile>
 #include "debuglog.h"
+#include "wakeobservationconfig.h"
 #include "utterance.h"
 
 #include <QCoreApplication>
@@ -54,6 +55,8 @@ bool ConfigManager::loadSetting()
     QJsonObject rootObj = doc.object();
     m_inputPauseMs = qBound(0,rootObj["conversation"].toObject()["input_pause_ms"].toInt(1600),6000);
     const auto logging = rootObj["logging"].toObject();
+    m_observeWake = logging["wake_observation"].toBool(false);
+    WakeObservation::configured.store(m_observeWake, std::memory_order_relaxed);
     m_logDirectory = logging["directory"].toString().trimmed();
     m_separateLogRuns = logging["separate_runs"].toBool(true);
 
@@ -469,7 +472,7 @@ QJsonObject ConfigManager::effectiveSettings() const
     qqObj.insert("group_sender_allowlist", senderAllowMap);
 
     QJsonObject rootObj;
-    rootObj.insert("logging", QJsonObject{{"directory",m_logDirectory},{"separate_runs",m_separateLogRuns}});
+    rootObj.insert("logging", QJsonObject{{"directory",m_logDirectory},{"separate_runs",m_separateLogRuns},{"wake_observation",m_observeWake}});
     rootObj.insert("conversation", QJsonObject{{"input_pause_ms",m_inputPauseMs}});
     rootObj.insert("api", apiObj);
     rootObj.insert("memory", memoryObj);
@@ -559,7 +562,9 @@ bool ConfigManager::writeConfigDocument(const QString &name, const QByteArray &c
                 return fail(QStringLiteral("连续输入等待须为 0 至 6000 毫秒的整数"));
             if ((root.contains("logging") && !root["logging"].isObject())
                 || !checkType("logging","directory",QJsonValue::String)
-                || !checkType("logging","separate_runs",QJsonValue::Bool))
+                || !checkType("logging","separate_runs",QJsonValue::Bool)
+                || !checkType("logging","wake_observation",QJsonValue::Bool)
+                || !checkType("memory","debug_full_logs",QJsonValue::Bool))
                 return fail(QStringLiteral("日志设置格式无效"));
             const auto logging = root["logging"].toObject();
             const auto directory = logging["directory"].toString().trimmed();

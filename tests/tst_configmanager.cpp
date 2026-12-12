@@ -10,6 +10,7 @@
 
 #include "configmanager.h"
 #include "debuglog.h"
+#include "wakeobservationconfig.h"
 #include "utterance.h"
 
 class TestConfigManager : public QObject
@@ -422,6 +423,24 @@ private slots:
         QCOMPARE(agent.timeoutMs, 4000);
         QCOMPARE(agent.maxRounds, 4);
         QCOMPARE(agent.maxResults, 12);
+    }
+
+    void wakeObservationRoundTrip()
+    {
+        auto &cfg=ConfigManager::instance();
+        QVERIFY(cfg.writeConfigDocument("setting.json",R"({"logging":{"wake_observation":true,"future":17}})",nullptr));
+        QVERIFY(WakeObservation::configured.load());
+        QCOMPARE(WakeObservation::enabled(),WakeObservation::environmentOverride()!=0);
+        QVERIFY(cfg.saveSetting());
+        QFile f(m_configDir+"/setting.json");
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const auto saved=QJsonDocument::fromJson(f.readAll()).object()["logging"].toObject();
+        f.close();
+        QCOMPARE(saved["future"].toInt(),17);
+        QVERIFY(saved["wake_observation"].toBool());
+        QVERIFY(!cfg.writeConfigDocument("setting.json",R"({"logging":{"wake_observation":"false"}})",nullptr));
+        QVERIFY(cfg.writeConfigDocument("setting.json","{}",nullptr));
+        QVERIFY(!WakeObservation::configured.load());
     }
 
     void corruptSettingIsPreserved()

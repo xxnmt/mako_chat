@@ -26,6 +26,8 @@
 #include "memoryagent.h"
 #include "memoryexecutor.h"
 #include "memorymanager.h"
+#include "wakeobservation.h"
+#include <QScopeGuard>
 #include "memoryrecalltool.h"
 #include "memoryrecalltypes.h"
 #include "memorytimerange.h"
@@ -1456,6 +1458,15 @@ private slots:
             nullptr));
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
+        const auto observePath=dir.filePath("entry.jsonl");
+        const auto previous=qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        qputenv("MAKO_WAKE_OBSERVE_PATH",observePath.toUtf8());
+        qputenv("MAKO_WAKE_OBSERVE","1");
+        auto cleanupObservation=qScopeGuard([&] {
+            WakeObservation::detail::recorder().stop();
+            qputenv("MAKO_WAKE_OBSERVE","0");
+            qputenv("MAKO_WAKE_OBSERVE_PATH",previous);
+        });
         const QString path = dir.filePath(QStringLiteral("actual-review.db"));
         MemoryManager db(path);
         const QByteArray reviewMarker = QStringLiteral("【回顾输出协议").toUtf8();
@@ -1573,6 +1584,10 @@ private slots:
         QVERIFY(id > 0);
         model.requestPrivateReview(id, version, context);
         QTRY_VERIFY_WITH_TIMEOUT(finished.size() >= 1, 8000);
+        if (kind=="open_wake") QVERIFY(db.cancelOpenWake(id,version,"test"));
+        WakeObservation::detail::recorder().stop();
+        QCOMPARE(QFile::exists(observePath),kind=="open_wake");
+        QCOMPARE(WakeObservation::stats()["tracked"].toInt(),0);
         const int requests = reviewRequestCount(bodies, reviewMarker);
         QCOMPARE(requests, 1); // 实际投影不增加模型请求
         QVERIFY(bodies.last().contains("CURRENT_SHARED_PERSONA"));
@@ -4917,6 +4932,348 @@ private slots:
 
     // 1) 没有用户消息也能完成一次内部 rest：领取一次 OpenWake → 模型返回 rest →
     //    open_wake.state='committed'，不写 chat_history/proactive/outbox，下一次 due 前移。
+    void stageZeroObservation()
+    {
+        using namespace WakeObservation;
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("observed.jsonl");
+        const auto oldPath = qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        const auto oldFlag = qgetenv("MAKO_WAKE_OBSERVE");
+        qputenv("MAKO_WAKE_OBSERVE_PATH",path.toUtf8());
+        qputenv("MAKO_WAKE_OBSERVE","0");
+        auto cleanup = qScopeGuard([&] {
+            fixtureClock = {};
+            WakeObservation::detail::recorder().stop();
+            qputenv("MAKO_WAKE_OBSERVE",oldFlag);
+            qputenv("MAKO_WAKE_OBSERVE_PATH",oldPath);
+        });
+        OpenWakeConfigGuard config;
+        QVERIFY(config.write(openWakeTestJson(true,12,3),{{"private_writing",true}}));
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        QString reply;
+        serveCompletions(server,bodies,[&](int){return reply;});
+        const QUrl endpoint(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort()));
+        for (const bool actual : {false,true}) {
+            for (const auto &decision : QStringList{"rest","reflect","start_activity"}) {
+                QList<QByteArray> requests;
+                QStringList results;
+                // Both runs must sample the same ISO second. Compare the unmodified wire bytes.
+                while (QTime::currentTime().msec()>300) QTest::qWait(5);
+                fixtureClock = QDateTime::currentDateTimeUtc();
+                for (const bool enabled : {false,true}) {
+                    qputenv("MAKO_WAKE_OBSERVE",enabled ? "1":"0");
+                    const auto name = QString::number(actual)+decision+QString::number(enabled);
+                    MemoryManager db(dir.filePath(name+".db"));
+                    QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+                    auto context = db.claimOpenWake(12,60,12,100,3);
+                    QCOMPARE(context["id"].toInteger(),1);
+                    QVERIFY(execMemorySql("UPDATE open_wake SET run_id='controlled'"));
+                    context["run_id"]="controlled";
+                    context["next_due_at"]=100;
+                    context["kind"]="open_wake";
+                    context["private_writing"]=true;
+                    context["ref"]="SECRET_INVALID_REF";
+                    LLMService model("test",nullptr,endpoint);
+                    model.setMemoryManager(&db);
+                    model.setCognitiveContextActualEnabled(actual);
+                    QSignalSpy finished(&model,&LLMService::privateReviewFinished);
+                    QJsonObject activity{{"interest","SECRET_INTEREST"},{"goal","SECRET_GOAL"}};
+                    QJsonObject answer{{"schema_version",1},{"decision",decision},
+                        {"note",decision=="rest" ? "" : "SECRET_NOTE chat/5"},
+                        {"next_wake",QJsonObject{{"mode","after"},{"after_minutes",30}}}};
+                    if (decision=="start_activity") answer["start_activity"]=activity;
+                    reply=QString::fromUtf8(QJsonDocument(answer).toJson(QJsonDocument::Compact));
+                    const int before=bodies.size();
+                    model.requestPrivateReview(1,1,context);
+                    QTRY_COMPARE_WITH_TIMEOUT(finished.size(),1,3000);
+                    QCOMPARE(bodies.size(),before+1);
+                    requests.append(bodies.last());
+                    const auto parsed=finished.first()[2].toJsonObject();
+                    QCOMPARE(parsed["decision"].toString(),decision);
+                    const auto note=parsed["note"].toString();
+                    QString error;
+                    if (decision=="start_activity") {
+                        QJsonObject result;
+                        QVERIFY2(db.finishOpenWakeWithActivity(1,1,decision,note,{},30,
+                            parsed["start_activity"].toObject(),&result,&error),qPrintable(error));
+                    } else QVERIFY(db.finishOpenWake(1,1,decision,note,{},30,&error));
+                    results.append(textMemorySql("SELECT state||decision FROM open_wake"));
+                    QCOMPARE(scalarMemorySql("SELECT count(*) FROM internal_activity"),decision=="start_activity"?1:0);
+                    QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),0);
+                    QCOMPARE(scalarMemorySql("SELECT count(*) FROM cognitive_action"),0);
+                    if (!enabled && requests.size()==1 && !actual && decision=="rest")
+                        QVERIFY(!QFile::exists(path));
+                }
+                QCOMPARE(requests.first(),requests.last());
+                QCOMPARE(results.first(),results.last());
+            }
+        }
+        MemoryManager db(dir.filePath("faults.db"));
+        QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+        const auto claim=[&] {
+            if (!rewindOpenWakeClock()) return qint64(-1);
+            return db.claimOpenWake(100,0,100,100,3)["id"].toInteger();
+        };
+        QString error;
+        auto id=claim();
+        QVERIFY(id>0);
+        QVERIFY(!db.finishOpenWake(id,2,"rest","",{},30,&error));
+        QCOMPARE(error,QString("cas_conflict"));
+        QVERIFY(execMemorySql("CREATE TRIGGER stop_commit BEFORE UPDATE ON open_wake_state "
+                              "BEGIN SELECT RAISE(ABORT,'synthetic'); END"));
+        QVERIFY(!db.finishOpenWake(id,1,"rest","",{},30,&error));
+        QCOMPARE(error,QString("db_error"));
+        QJsonObject result;
+        QVERIFY(!db.finishOpenWakeWithActivity(id,1,"start_activity","",{},30,
+            {{"interest","test"},{"goal","test"}},&result,&error));
+        QCOMPARE(error,QString("db_error"));
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM internal_activity"),0);
+        QCOMPARE(textMemorySql("SELECT state FROM open_wake"),QString("running"));
+        QVERIFY(execMemorySql("DROP TRIGGER stop_commit"));
+        QVERIFY(db.deferOpenWake(id,1,0,"synthetic"));
+        id=claim();
+        QVERIFY(db.cancelOpenWake(id,1,"synthetic"));
+        id=claim();
+        QVERIFY(id>0);
+        QVERIFY(execMemorySql("UPDATE open_wake SET lease_until=1 WHERE state='running'"));
+        QCOMPARE(db.recoverOpenWakeLeases(0),1);
+        for (const int key : {90,91,92,93,94}) {
+            const auto token=request(key,1,"{}",{},nullptr);
+            QJsonObject raw{{"decision","SECRET_DECISION"},{"note","SECRET_NOTE"},{"unknown","SECRET_UNKNOWN"}};
+            if (key==91) raw.remove("note");
+            if (key==92) raw["note"]=7;
+            if (key==93) raw["decision"]=false;
+            outcome(key,1,token,key==94?"network_error":"",raw,"SECRET_NOTE chat/5");
+        }
+        for (const int key : {94,90,93,91,92}) terminal(key,1,"cancelled");
+        QVERIFY(validRef("wake/23:2"));
+        QVERIFY(validRef("activity/17@3"));
+        QVERIFY(!validRef("wake/23:2@3"));
+        QVERIFY(!validRef("chat/23:SECRET"));
+        Exposure unsafe;
+        unsafe.rows.append(QJsonObject{{"ref","SECRET_REF"}});
+        unsafe.rows.append(QJsonObject{{"ref","chat/8"},{"kind","SECRET_KIND"},{"private","SECRET_VALUE"}});
+        unsafe.unresolved.append("SECRET_UNRESOLVED");
+        request(96,1,"{}",{},&unsafe);
+        terminal(96,1,"rejected");
+        QVERIFY(stats()["discarded_fields"].toInt()>=5);
+        const auto stale=request(95,1,"{}",{},nullptr);
+        const auto latest=request(95,1,"{}",{},nullptr);
+        abandon(95,1,stale);
+        outcome(95,1,stale,"",{{"decision","reflect"}},"");
+        outcome(95,1,latest,"json_parse",{},"");
+        terminal(95,1,"deferred");
+        const auto interrupted=request(97,1,"{}",{},nullptr);
+        abandon(97,1,interrupted);
+        auto &rec=WakeObservation::detail::recorder();
+        rec.push({{"phase",QString(9000,'x')}});
+        QCOMPARE(stats()["serialize_failed"].toInt(),1);
+        QCOMPARE(stats()["tracked"].toInt(),0);
+        rec.stop();
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QSet<QString> states;
+        QHash<int,QString> tokens;
+        int created=0;
+        int observed=0;
+        while (!file.atEnd()) {
+            const auto line=file.readLine();
+            QVERIFY(!line.contains("SECRET"));
+            const auto row=QJsonDocument::fromJson(line).object();
+            QVERIFY(!row.isEmpty());
+            const int key=row["wake_id"].toInt();
+            if (row["phase"]=="request") {
+                tokens[key]=row["response_id"].toString();
+                if (key==1) {
+                    QCOMPARE(row["request_hash"].toString(),WakeObservation::detail::sha256(bodies[observed*2+1]));
+                    QCOMPARE(row["mode"].toString(),observed<3?"legacy":"actual");
+                    ++observed;
+                }
+            } else if (row["phase"]=="outcome") {
+                QCOMPARE(row["response_id"].toString(),tokens[key]);
+                if (key==91) QVERIFY(row["note_missing"].toBool() && !row["note_raw_empty"].toBool());
+                if (key==92) QVERIFY(row["note_invalid"].toBool() && !row["note_raw_empty"].toBool());
+                if (key==93) QCOMPARE(row["decision_raw"].toString(),"invalid_type");
+                if (key==95) QCOMPARE(row["error"].toString(),"json_parse");
+            } else {
+                if (key>=90) QCOMPARE(row["response_id"].toString(),tokens[key]);
+                const auto state=row["state"].toString();
+                states.insert(state);
+                if (state=="db_error" || state=="cas_conflict") QVERIFY(!row["persisted"].toBool());
+                if (row["activity_created"].toBool()) ++created;
+            }
+        }
+        QCOMPARE(observed,6);
+        QCOMPARE(created,2);
+        for (const auto &state : {"committed","deferred","cancelled","interrupted","cas_conflict","db_error"})
+            QVERIFY2(states.contains(state),state);
+    }
+
+    void stageZeroCallbacks()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path=dir.filePath("callbacks.jsonl");
+        const auto previous=qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        qputenv("MAKO_WAKE_OBSERVE_PATH",path.toUtf8());
+        qputenv("MAKO_WAKE_OBSERVE","1");
+        auto cleanup=qScopeGuard([&] {
+            WakeObservation::detail::recorder().stop();
+            qputenv("MAKO_WAKE_OBSERVE","0");
+            qputenv("MAKO_WAKE_OBSERVE_PATH",previous);
+        });
+        OpenWakeConfigGuard config;
+        QVERIFY(config.write(openWakeTestJson(true,12,3)));
+        for (const auto &mode : QStringList{"json_parse","network_error","superseded"}) {
+            MemoryManager db(dir.filePath(mode+".db"));
+            QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+            const auto prior=db.claimOpenWake(12,0,12,100,3);
+            QString error;
+            QVERIFY(db.finishOpenWake(prior["id"].toInteger(),1,"reflect","SECRET_PREVIOUS",{},30,&error));
+            QVERIFY(rewindOpenWakeClock());
+            PrivateReview review(db);
+            QSignalSpy requested(&review,&PrivateReview::requested);
+            QVERIFY(review.wake(12,60,ConfigManager::instance().getOpenWakeConfig()).started);
+            QCOMPARE(requested.size(),1);
+            const auto id=requested.first()[0].toLongLong();
+            const auto version=requested.first()[1].toInt();
+            QTcpServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            QList<QByteArray> bodies;
+            if (mode=="json_parse")
+                serveCompletions(server,bodies,[](int){return QString("SECRET_BAD_JSON");});
+            const auto endpoint=QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort()));
+            if (mode=="network_error") server.close();
+            LLMService model("test",nullptr,endpoint);
+            model.setMemoryManager(&db);
+            model.setCognitiveContextActualEnabled(true);
+            QSignalSpy finished(&model,&LLMService::privateReviewFinished);
+            model.requestPrivateReview(id,version,requested.first()[2].toJsonObject());
+            if (mode=="superseded") {
+                QTRY_VERIFY_WITH_TIMEOUT(server.hasPendingConnections(),3000);
+                model.cancelPrivateReview();
+                QCOMPARE(finished.size(),0);
+                QVERIFY(db.deferOpenWake(id,version,0,"yield"));
+            } else {
+                QTRY_COMPARE_WITH_TIMEOUT(finished.size(),1,8000);
+                if (mode=="json_parse") QVERIFY(bodies.first().contains("SECRET_PREVIOUS"));
+                QCOMPARE(finished.first()[3].toString(),mode);
+                review.receive(id,version,finished.first()[2].toJsonObject(),mode);
+            }
+            QCOMPARE(textMemorySql("SELECT state FROM open_wake ORDER BY id DESC LIMIT 1"),QString("deferred"));
+            QCOMPARE(WakeObservation::stats()["tracked"].toInt(),0);
+        }
+        WakeObservation::detail::recorder().stop();
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto bytes=file.readAll();
+        QVERIFY(!bytes.contains("SECRET"));
+        QVERIFY(bytes.contains("\"visibility\":\"body_visible\""));
+        QVERIFY(bytes.contains("\"facet\":\"motivation\""));
+        for (const auto mode : {"json_parse","network_error","superseded"})
+            QCOMPARE(bytes.count(mode),1);
+        QCOMPARE(bytes.count("\"state\":\"deferred\""),3);
+    }
+
+    void stageZeroSettingsToggle()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto &cfg=ConfigManager::instance();
+        const auto path=dir.filePath("settings.jsonl");
+        QFile config(QDir(cfg.getConfigDirPath()).filePath("setting.json"));
+        QVERIFY(config.open(QIODevice::ReadOnly));
+        const auto previous=config.readAll();
+        config.close();
+        const auto flag=qgetenv("MAKO_WAKE_OBSERVE");
+        const auto oldPath=qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        auto restore=qScopeGuard([&] {
+            WakeObservation::detail::recorder().stop();
+            qputenv("MAKO_WAKE_OBSERVE",flag);
+            qputenv("MAKO_WAKE_OBSERVE_PATH",oldPath);
+            cfg.writeConfigDocument("setting.json",previous,nullptr);
+        });
+        qunsetenv("MAKO_WAKE_OBSERVE");
+        qputenv("MAKO_WAKE_OBSERVE_PATH",path.toUtf8());
+        QVERIFY(cfg.writeConfigDocument("setting.json",R"({"logging":{"wake_observation":true}})",nullptr));
+        QVERIFY(WakeObservation::enabled());
+        MemoryManager db(dir.filePath("toggle.db"));
+        QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+        auto wake=db.claimOpenWake(12,0,12,100,3);
+        QVERIFY(db.cancelOpenWake(wake["id"].toInteger(),wake["version"].toInt(),"test"));
+        QVERIFY(cfg.writeConfigDocument("setting.json",R"({"logging":{"wake_observation":false}})",nullptr));
+        QVERIFY(!WakeObservation::enabled());
+        QVERIFY(rewindOpenWakeClock());
+        wake=db.claimOpenWake(12,0,12,100,3);
+        QVERIFY(db.cancelOpenWake(wake["id"].toInteger(),wake["version"].toInt(),"test"));
+        WakeObservation::detail::recorder().stop();
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll().count("\"state\":\"cancelled\""),1);
+    }
+
+    void stageZeroWriter()
+    {
+        using Recorder = WakeObservation::detail::Recorder;
+        struct Device {
+            bool shortWrite=false, flushOk=true;
+            qint64 write(const QByteArray &data) { return data.size()-int(shortWrite); }
+            bool flush() { return flushOk; }
+        } device;
+        device.shortWrite=true;
+        QVERIFY(!Recorder::writeLine(device,"{}"));
+        device.shortWrite=false;
+        device.flushOk=false;
+        QVERIFY(!Recorder::writeLine(device,"{}"));
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto old=qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        auto restore=qScopeGuard([&]{qputenv("MAKO_WAKE_OBSERVE_PATH",old);});
+        qputenv("MAKO_WAKE_OBSERVE_PATH",dir.path().toUtf8());
+        Recorder bad;
+        bad.push({});
+        bad.stop();
+        QCOMPARE(bad.writeFailed,1);
+        QCOMPARE(bad.written,0);
+        const auto flag=qgetenv("MAKO_WAKE_OBSERVE");
+        qputenv("MAKO_WAKE_OBSERVE","1");
+        auto guard=qScopeGuard([&] {
+            WakeObservation::detail::recorder().stop();
+            qputenv("MAKO_WAKE_OBSERVE",flag);
+        });
+        MemoryManager db(dir.filePath("failure.db"));
+        QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+        const auto wake=db.claimOpenWake(12,60,12,100,3);
+        QString error;
+        const auto before=WakeObservation::stats()["write_failed"].toInteger();
+        QVERIFY(db.finishOpenWake(wake["id"].toInteger(),wake["version"].toInt(),"rest","",{},30,&error));
+        WakeObservation::detail::recorder().stop();
+        QCOMPARE(WakeObservation::stats()["write_failed"].toInteger(),before+1);
+        QCOMPARE(textMemorySql("SELECT state FROM open_wake"),QString("committed"));
+        Recorder bounded;
+        for (int n=9;n<=41;++n) bounded.remember(QString::number(n),"uuid",{});
+        QCOMPARE(bounded.evicted,1);
+        QVERIFY(!bounded.responseByWake.contains("9") && bounded.responseByWake.contains("10"));
+        Recorder full;
+        full.queue.resize(WakeObservation::detail::kQueueCapacity);
+        full.push({});
+        QCOMPARE(full.dropped,1);
+        QVERIFY(!full.started);
+        qputenv("MAKO_WAKE_OBSERVE_PATH",dir.filePath("threads.jsonl").toUtf8());
+        Recorder concurrent;
+        std::vector<std::thread> workers;
+        for (int i=0;i<4;++i) workers.emplace_back([&] {
+            for (int j=0;j<20;++j) concurrent.push({{"phase","request"}});
+        });
+        for (auto &worker : workers) worker.join();
+        concurrent.stop();
+        QCOMPARE(concurrent.written,80);
+        QCOMPARE(concurrent.startFailed,0);
+    }
+
     void openWakeRestCompletesWithoutUserInput()
     {
         OpenWakeConfigGuard config;
@@ -5194,13 +5551,39 @@ private slots:
     void openWakeContactVerifiedAndCommitted_data()
     {
         QTest::addColumn<QString>("outcome");
-        for (const auto *name : {"accepted", "rejected", "corrected-before-send"})
-            QTest::newRow(name) << QString::fromLatin1(name);
+        QTest::addColumn<bool>("observe");
+        for (const auto *name : {"accepted", "rejected", "corrected-before-send"}) {
+            QTest::newRow(name) << QString::fromLatin1(name) << false;
+            QTest::newRow((QByteArray(name)+"-observed").constData()) << QString::fromLatin1(name) << true;
+        }
     }
 
     void openWakeContactVerifiedAndCommitted()
     {
         QFETCH(QString, outcome);
+        QFETCH(bool, observe);
+        QTemporaryDir observationDir;
+        QVERIFY(observationDir.isValid());
+        const auto fileName=observationDir.filePath("contact.jsonl");
+        const auto flag=qgetenv("MAKO_WAKE_OBSERVE");
+        const auto previous=qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        qputenv("MAKO_WAKE_OBSERVE_PATH",fileName.toUtf8());
+        qputenv("MAKO_WAKE_OBSERVE",observe?"1":"0");
+        auto cleanup=qScopeGuard([&] {
+            if (observe) WakeObservation::detail::recorder().stop();
+            qputenv("MAKO_WAKE_OBSERVE",flag);
+            qputenv("MAKO_WAKE_OBSERVE_PATH",previous);
+        });
+        auto checkObservation=[&] {
+            if (!observe) { QVERIFY(!QFile::exists(fileName)); return; }
+            WakeObservation::detail::recorder().stop();
+            QFile file(fileName);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const auto data=file.readAll();
+            QCOMPARE(data.count("\"phase\":\"action\""),1);
+            QVERIFY(data.contains("\"decision_final\":\"contact\""));
+            QCOMPARE(data.contains("\"state\":\"handed_off\""),outcome=="accepted");
+        };
         OpenWakeConfigGuard config;
         auto openWakeConfig = openWakeTestJson(true, 12, 3);
         openWakeConfig.insert(QStringLiteral("allow_contact"), true);
@@ -5379,6 +5762,7 @@ private slots:
             QVERIFY(db.cancelOutboxAction(actionKey, fence.value("reason").toString()));
             QVERIFY(db.claimOutbox("test-again", 60).isEmpty());
             QCOMPARE(scalarMemorySql("SELECT count(*) FROM chat_history WHERE turn_kind='proactive'"), qint64(0));
+            checkObservation();
             return;
         }
         int sends = 0;
@@ -5395,6 +5779,7 @@ private slots:
         });
         dispatcher.pollOnce();
         QCOMPARE(sends, 1);
+        checkObservation();
         if (outcome == "rejected") {
             QCOMPARE(scalarMemorySql("SELECT count(*) FROM chat_history WHERE turn_kind='proactive'"), qint64(0));
             return;
@@ -7224,6 +7609,7 @@ private slots:
 
     void initTestCase()
     {
+        qputenv("MAKO_WAKE_OBSERVE","0");
         qRegisterMetaType<MemoryAgentResult>("MemoryAgentResult");
     }
 

@@ -4,6 +4,8 @@
 #include "contactintentvalidation.h"
 #include "llmservice.h"
 #include "actionpolicy.h"
+#include "wakeobservation.h"
+#include <optional>
 #include <algorithm>
 #include "configmanager.h"
 #include <QCryptographicHash>
@@ -2813,6 +2815,107 @@ void LLMService::requestPrivateReview(qlonglong id, int version, const QJsonObje
     });
 }
 
+// Inspect structured references only. A reference in prose cannot establish identity.
+static WakeObservation::Exposure observeWakeExposure(const QJsonArray &messages,
+                                                     const CognitiveContext &context,
+                                                     const CognitiveProjection &projection)
+{
+    WakeObservation::Exposure result;
+    result.dedup = projection.stats.dedupRows;
+    result.omitted = projection.stats.budgetOmittedRows;
+    QSet<QString> seen;
+    const auto add = [&](const QString &ref, const QJsonObject &row, bool visible, const QString &domain = {}) {
+        if (!WakeObservation::validRef(ref)) {
+            ++result.discarded;
+            result.complete = false;
+            return;
+        }
+        if (visible) {
+            ++result.total;
+            seen.insert(ref);
+        }
+        QJsonObject entry{{"ref",ref},{"order",visible ? result.total : 0},
+                          {"kind","unknown"},{"facet","unknown"},{"version",0},
+                          {"visibility","unknown"},{"duplicated","unknown"},{"truncated","unknown"}};
+        // recentOpenWakeNotes emits wake/id:version. Snapshot facts retain this
+        // exact ref but carry version=0. Only recover an explicit matching suffix.
+        const int suffix = ref.startsWith("wake/") && ref.contains(':')
+            ? ref.section(':',1).section('@',0,0).toInt() : 0;
+        const CognitiveEvidence *match = nullptr;
+        for (const auto &item : context.evidence) {
+            if (!evidenceRefMatches(item,ref)) continue;
+            if (!domain.isEmpty() && item.purpose!=domain && !item.usages.contains(domain)) continue;
+            if (suffix && item.identity.version!=suffix
+                && (item.identity.version!=0 || item.identity.ref!=ref)) continue;
+            if (ref.contains('@') && ref.section('@',1).toInt()!=item.identity.version) continue;
+            if (match && (match->identity.stableKey()!=item.identity.stableKey()
+                          || match->kind!=item.kind || match->text!=item.text)) {
+                match = nullptr;
+                break;
+            }
+            match = &item;
+        }
+        static const QSet<QString> facets{"","user_statement","assistant_expression","summary","artifact","motivation","activity"};
+        const int version = suffix ? suffix : (match ? match->identity.version : 0);
+        if (match && match->identity.isValid() && match->identity.stable
+            && version>0 && facets.contains(match->identity.facet)
+            && (!row.contains("version") || row["version"].toInt()==version)) {
+            entry["kind"] = evidenceKindName(match->kind);
+            entry["version"] = version;
+            entry["facet"] = match->identity.facet;
+            if (!visible) entry["visibility"] = "not_exposed";
+            else if (!match->text.isEmpty()) {
+                if (row["dedup"].toBool()) entry["visibility"] = "reference_only";
+                for (const auto &field : {"text","message","summary","note","draft","progress"})
+                    if (row[field].toString()==match->text) entry["visibility"]="body_visible";
+            }
+        } else {
+            result.complete = false;
+            if (!result.unresolved.contains(ref)) result.unresolved.append(ref);
+        }
+        result.rows.append(entry);
+    };
+    const auto visit = [&](auto &&self, const QJsonValue &value, const QString &domain) -> void {
+        if (value.isArray()) {
+            for (const auto &v : value.toArray()) self(self,v,domain);
+        } else if (value.isObject()) {
+            const auto row = value.toObject();
+            for (auto it=row.begin(); it!=row.end(); ++it) {
+                const auto key = it.key();
+                if (key=="ref" || key=="source_ref" || key=="evidence_ref" ||
+                    (key=="id" && it.value().isString())) add(it.value().toString(),row,true,domain);
+                else if (key=="refs") {
+                    for (const auto &v : it.value().toArray()) add(v.toString(),{},true);
+                } else if (domain=="snapshot:") {
+                    self(self,it.value(),domain+key);
+                } else self(self,it.value(),domain);
+            }
+        }
+    };
+    for (const auto &message : messages) {
+        const auto content = message.toObject()["content"].toString();
+        if (content.startsWith(CognitiveSnapshotBuilder::promptPrefix())) {
+            const auto json = QJsonDocument(projection.snapshotJson).toJson(QJsonDocument::Compact);
+            if (content.endsWith(QString::fromUtf8(json))) visit(visit,projection.snapshotJson,"snapshot:");
+            else result.complete=false;
+        } else if (message.toObject()["role"]=="user") {
+            visit(visit,QJsonDocument::fromJson(content.toUtf8()).object(),{});
+        }
+    }
+    result.unique = seen.size();
+    for (const auto &item : context.evidence) {
+        const auto ref = item.identity.displayRef();
+        if (!item.sensitive && item.purpose.startsWith("snapshot:") && !seen.contains(ref)
+            && !projection.fullKeys.contains(item.identity.stableKey())
+            && !projection.refOnlyKeys.contains(item.identity.stableKey())) {
+            bool present = false;
+            for (const auto &r : seen) present |= evidenceRefMatches(item,r);
+            if (!present && WakeObservation::validRef(ref)) add(ref,{},false);
+        }
+    }
+    return result;
+}
+
 void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObject &thread)
 {
     const bool shadowEnabled = cognitiveShadowEnabled();
@@ -3167,6 +3270,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     messages.append(QJsonObject{{"role","user"},
         {"content",QString::fromUtf8(QJsonDocument(modelThread).toJson(QJsonDocument::Compact))}});
 
+    const bool observeWake = kind == QStringLiteral("open_wake") && WakeObservation::enabled();
+    std::optional<WakeObservation::Exposure> wakeExposure;
     // ===== R12-3a shadow：回顾入口共享同一套证据身份（只观测，不替换 messages）=====
     if (shadowEnabled || actualEnabled) {
         CognitiveContextRequest shadow;
@@ -3184,6 +3289,10 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         shadow.eventId = thread.value(QStringLiteral("event")).toString();
         shadow.hasSnapshot = true;
         shadow.snapshot = shadowSnapshot;
+#ifdef MAKO_WAKE_TEST_SWITCH
+        if (WakeObservation::fixtureClock.isValid())
+            shadow.snapshot.builtAtUtc = WakeObservation::fixtureClock.toUTC();
+#endif
         shadow.snapshotStats = shadowSnapshotStats;
         shadow.reviewThread = thread;
         shadow.reviewSourceTurn = id;
@@ -3334,6 +3443,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             }
             auto stats = measureProjection(messages, shadowContext, options, projection, refs,
                                            resolves, resolved, promptChars, promptBytes, comparison);
+            if (observeWake)
+                wakeExposure = observeWakeExposure(messages, shadowContext, projection);
             stats.modelRequests = m_modelRequestCount;
             report.insert(QStringLiteral("actual_mode"), true);
             report.insert(QStringLiteral("projection"), stats.toJson());
@@ -3394,14 +3505,21 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                      {"response_format", QJsonObject{{"type", "json_object"}}},
                      {"reasoning_effort", "minimal"},
                      {"max_tokens", 4096}};
-    auto *reply = m_extractManager->post(req,QJsonDocument(body).toJson(QJsonDocument::Compact));
+    const auto payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    const QString observationId = observeWake
+        ? WakeObservation::request(id, version, payload, messages, wakeExposure ? &*wakeExposure : nullptr)
+        : QString();
+    auto *reply = m_extractManager->post(req,payload);
     ++m_modelRequestCount;
     m_privateReviewReply = reply;
     connect(reply,&QNetworkReply::finished,this,
-            [this, reply, id, version, thread, generation = m_reviewGeneration,
+            [this, reply, id, version, thread, observationId, generation = m_reviewGeneration,
              personaRevision = m_reviewPersona.revision] {
         reply->deleteLater();
-        if (reply != m_privateReviewReply || generation != m_reviewGeneration) return;
+        if (reply != m_privateReviewReply || generation != m_reviewGeneration) {
+            if (!observationId.isEmpty()) WakeObservation::abandon(id,version,observationId);
+            return;
+        }
         m_privateReviewReply.clear();
         auto &cfg = ConfigManager::instance();
         const auto policy = cfg.getMemoryPolicyConfig();
@@ -3414,6 +3532,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         };
         QString error;
         QJsonObject proposal;
+        QString obsContent;   // 只用于提取显式引用提及；不写入观测文件
         if (reply->error() != QNetworkReply::NoError) {
             error = QStringLiteral("network_error");
         } else {
@@ -3431,6 +3550,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                 const auto choices = reviewResponse["choices"].toArray();
                 const auto choice = choices.isEmpty() ? QJsonObject{} : choices.first().toObject();
                 const auto content = choice["message"].toObject()["content"].toString();
+                if (!observationId.isEmpty()) obsContent = content;
                 const auto scanned = SensitiveContentFilter::sanitize(content, {}, policy.privacyRules);
                 if (scanned.redacted || scanned.blocked)
                     error = QStringLiteral("filtered");
@@ -3496,6 +3616,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                 return;
             }
         }
+        if (!observationId.isEmpty())
+            WakeObservation::outcome(id, version, observationId, error, proposal, obsContent);
         proposal["_consulted"]=thread["consulted"].toArray();
         proposal["_history"]=thread["history"].toArray();
         proposal["_prior"]=thread["prior"].toObject();
@@ -3830,7 +3952,7 @@ void logClaimAudit(const QString &requestId, const QJsonArray &claims, const Ver
 {
     const char *result = verdict.result == VerifierVerdict::Entailed ? "entailed"
         : verdict.result == VerifierVerdict::Contradicted ? "contradicted" : "insufficient";
-    qInfo() << "[Semantic] verification" << requestId << "payload_result=" << result
+    qInfo() << "[Semantic] verification request=" << requestId << "payload_result=" << result
             << "coverage_complete=" << verdict.coverageComplete << "missing_count=" << verdict.missingClaims.size();
     for (qsizetype index = 0; index < claims.size(); ++index) {
         const auto claim = claims.at(index).toObject();
@@ -3848,7 +3970,7 @@ void logClaimAudit(const QString &requestId, const QJsonArray &claims, const Ver
             break;
         }
         // Only registered source handles and schema-validated claim types. IDs may be free text.
-        qInfo() << "[Semantic] declared claim" << requestId << "ordinal=" << index
+        qInfo() << "[Semantic] declared claim request=" << requestId << "ordinal=" << index
                 << "item_result=" << itemResult << "item_reason=" << itemReason
                 << "type=" << claim.value("type").toString() << "refs=" << claim.value("refs").toArray();
     }
