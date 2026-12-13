@@ -1,3 +1,4 @@
+#include "evidencetime.h"
 #include "mattersemantics.h"
 #include "memorymanager.h"
 #include "personasnapshot.h"
@@ -2029,6 +2030,7 @@ QJsonArray MemoryManager::currentUnderstanding(const RequestMeta &audience, cons
                 auto semantics = QJsonDocument::fromJson(query.value(25).toByteArray()).object();
                 if (semantics.isEmpty()) semantics = MatterSemantics::legacy(query.value(6).toString());
                 record["semantics"] = semantics;
+                record["event_clock"] = EvidenceClock::historicalTime(record);
                 bool originAllowed = !config.isBlindZone(query.value(29).toString(),query.value(30).toString());
                 for (int column : {26,28}) {
                     const auto scan = SensitiveContentFilter::sanitize(query.value(column).toString(),{},rules);
@@ -2036,9 +2038,12 @@ QJsonArray MemoryManager::currentUnderstanding(const RequestMeta &audience, cons
                 }
                 if (localOnly && (query.value(29).toString() != audience.channel
                     || query.value(30).toString() != audience.sessionId)) originAllowed = false;
-                if (originAllowed)
-                    record["origin"] = QJsonObject{{"quote",query.value(26).toString()},
+                if (originAllowed) {
+                    QJsonObject origin{{"quote",query.value(26).toString()},
                         {"reported_at",query.value(27).toString()},{"event_time_expression",query.value(28).toString()}};
+                    origin["event_clock"] = EvidenceClock::historicalTime(origin);
+                    record["origin"] = origin;
+                }
 
                 const auto selfQuote = query.value(13).toString();
                 const auto selfVersion = query.value(14).toLongLong();
@@ -2331,7 +2336,7 @@ QList<HistoryTurn> MemoryManager::getUnsummarizedTurns(qlonglong &outLastEndId, 
     QSqlQuery query(m_db);
     // 摘要游标按 channel+session_id 双键取（与摘要分桶一致）
     QString sql = R"(
-        SELECT id, user_input, raw_reply, turn_kind, subject, speaker
+        SELECT id, user_input, raw_reply, turn_kind, subject, speaker, timestamp
         FROM chat_history
         WHERE channel = :channel AND session_id = :session_id
           AND (:through=0 OR id<=:through)
@@ -2350,6 +2355,7 @@ QList<HistoryTurn> MemoryManager::getUnsummarizedTurns(qlonglong &outLastEndId, 
             qlonglong id=query.value("id").toLongLong();
             HistoryTurn turn;
             turn.id = id;
+            turn.timestamp = query.value("timestamp").toDateTime();
             turn.userInput = query.value("user_input").toString();
             turn.rawReply = query.value("raw_reply").toString();
             turn.turnKind = query.value("turn_kind").toString();
@@ -2481,12 +2487,13 @@ bool MemoryManager::addEpisodicMemory(const QString &content, const QString &typ
                   "(content, event_time, importance, type, status, last_accessed, last_decay_at, source_ids, origin, visibility, subject, session_id) "
                   "VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)");
     query.addBindValue(content);
-    QDateTime et = eventTime.isValid() ? eventTime : QDateTime::currentDateTime();
-    query.addBindValue(et.toString("yyyy-MM-dd HH:mm:ss"));
+    const auto written = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
+    query.addBindValue(eventTime.isValid()
+        ? QVariant(eventTime.toLocalTime().toString("yyyy-MM-dd HH:mm:ss")) : QVariant());
     query.addBindValue(importance);
     query.addBindValue(type.isEmpty() ? "event" : type);
-    query.addBindValue(et.toString("yyyy-MM-dd HH:mm:ss"));
-    query.addBindValue(et.toString("yyyy-MM-dd HH:mm:ss"));
+    query.addBindValue(written);
+    query.addBindValue(written);
     query.addBindValue(sourceIds);
     query.addBindValue(origin.isEmpty() ? QStringLiteral("pet") : origin);
     query.addBindValue(visibility.isEmpty() ? QStringLiteral("private") : visibility);

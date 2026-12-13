@@ -1,3 +1,4 @@
+#include "evidencetime.h"
 #include "mattersemantics.h"
 #include "memorymanager.h"
 #include "configmanager.h"
@@ -97,12 +98,15 @@ QJsonArray MemoryManager::matterHeads(const QString &subject, const QStringList 
     q.addBindValue(QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(terms)).toJson(QJsonDocument::Compact)));
     QJsonArray heads;
     if (q.exec()) {
-        while (q.next())
-            heads.append(QJsonObject{{"matter",q.value(0).toString()},{"version",q.value(1).toLongLong()},
+        while (q.next()) {
+            QJsonObject head{{"matter",q.value(0).toString()},{"version",q.value(1).toLongLong()},
                 {"topic",q.value(2).toString()},{"status",q.value(3).toString()},{"quote",q.value(4).toString()},
                 {"kind",q.value(5).toString()},{"reported_at",q.value(6).toString()},{"event_time",q.value(7).toString()},{"understanding",q.value(8).toString()},
                 {"initial_quote",q.value(9).toString()},{"initial_reported_at",q.value(10).toString()},
-                {"semantics",q.value(11).isNull() ? MatterSemantics::legacy(q.value(3).toString()) : QJsonDocument::fromJson(q.value(11).toByteArray()).object()}});
+                {"semantics",q.value(11).isNull() ? MatterSemantics::legacy(q.value(3).toString()) : QJsonDocument::fromJson(q.value(11).toByteArray()).object()}};
+            head["event_clock"] = EvidenceClock::historicalTime(head);
+            heads.append(head);
+        }
     }
     // P0-B.2 任务 B（路径 1）：候选/命中/返回/截断统计。只读查询，不改变排序与 LIMIT。
     {
@@ -198,7 +202,10 @@ QJsonArray MemoryManager::internalMatters(const RequestMeta &meta, const QString
         const auto semanticsScan = SensitiveContentFilter::sanitize(
             QString::fromUtf8(QJsonDocument(row["semantics"].toObject()).toJson()),{},policy.privacyRules);
         if (semanticsScan.blocked || semanticsScan.redacted) allowed = false;
-        if (allowed) result.append(row);
+        if (allowed) {
+            row["event_clock"] = EvidenceClock::historicalTime(row);
+            result.append(row);
+        }
         else restricted.insert(row["matter"].toString());
     }
     for (qsizetype i=result.size(); i>0; --i)
@@ -400,7 +407,9 @@ bool MemoryManager::commitObservation(qint64 source, const QJsonObject &proposal
         const QString quote = change["quote"].toString().trimmed();
         QString status = change["status"].toString();
         const QString kind = change["kind"].toString();
-        const QString time = change["event_time"].toString();
+        if (change.contains("event_time") && !change["event_time"].isString()
+            && !change["event_time"].isNull()) return abort("invalid_event_time");
+        const QString time = change["event_time"].toString().trimmed();
         const auto understanding = change["understanding"].toString().trimmed();
         if (proposal["semantics_version"].toInt() == 1 && !change.contains("semantics"))
             return abort("missing_semantics");
@@ -444,7 +453,8 @@ bool MemoryManager::commitObservation(qint64 source, const QJsonObject &proposal
         }
         QJsonObject semantics = change["semantics"].toObject();
         if (!semantics.isEmpty()) {
-            const auto expression = semantics["time_expression"].toString();
+            const auto expression = semantics["time_expression"].toString().trimmed();
+            semantics["time_expression"] = expression;
             QString anchor;
             if (!expression.isEmpty()) {
                 if (input.contains(expression)) anchor = reported;
@@ -462,6 +472,10 @@ bool MemoryManager::commitObservation(qint64 source, const QJsonObject &proposal
                     q.finish();
                 }
             }
+            // Preserve both supported expressions. A mismatch is not permission
+            // to choose a date or to reject an otherwise valid revision.
+            if (!time.isEmpty() && !expression.isEmpty() && time!=expression)
+                semantics["expression_conflict"] = true;
             semantics["time_anchor"] = anchor;
             semantics["legacy"] = false;
         }

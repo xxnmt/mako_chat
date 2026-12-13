@@ -116,6 +116,7 @@ QJsonArray buildMemoryItems(const RequestMeta &meta,
         QJsonObject item;
         item["kind"] = "episodic";
         if (memory.id > 0) item["evidence_ref"] = QString("episodic/%1").arg(memory.id);
+        item["event_time_status"] = memory.eventTime.isValid() ? "parsed" : "unknown";
         item["time"] = memory.eventTime.toString("yyyy-MM-dd HH:mm:ss");
         item["type"] = memory.type;
         item["status"] = memory.status;

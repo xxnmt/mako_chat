@@ -126,6 +126,8 @@ void applyTimeContract(QJsonObject &row, const CognitiveEvidence &evidence)
     row.insert(QStringLiteral("event_time"),
                eventIso.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(eventIso));
     row.insert(QStringLiteral("event_time_status"), status);
+    row.remove("event_clock");
+    if (!evidence.time.eventClock.isEmpty()) row["event_clock"] = evidence.time.eventClock;
     if (!eventIso.isEmpty())
         row.insert(QStringLiteral("at"), eventIso);   // 兼容位：只代表事件时间
     if (evidence.time.reportedAtUtc.isValid())
@@ -662,6 +664,7 @@ CognitiveProjection projectModelInput(const CognitiveContext &context,
                        "approximate 区间近似 / disputed 有争议）；reported_at 是这条资料被报告的时间；"
                        "effective_at 是认识或约定开始生效的时间；recorded_at 是数据被写入的时间；due_at 是到期时间。"
                        "事件时间未知时，不得用 reported_at 或其他时间字段推断事件发生在何时。"
+                       "事项 event_clock 按原报告解释；event_date_local 只确定日期，不补时刻。expression_conflict 为真时保留分歧，勿自行择一。时间明确不代表计划已执行或事实已确认。"
                        "旧消息里的“今天/明天/刚才”不是当前时间；检索失败、权限拒绝、预算裁剪与真正没有历史是不同状态；"
                        "私聊跨渠道资料只允许在主人私聊入口使用，群聊/第三方不得获得私人资料。")
             .arg(context.time.localIso, context.time.utcIso, context.time.timezone,

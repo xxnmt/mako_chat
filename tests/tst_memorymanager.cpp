@@ -2,6 +2,7 @@
 #include <QTemporaryDir>
 #include <QDateTime>
 #include <QCryptographicHash>
+#include "evidencetime.h"
 #include "benchmarksnapshot.h"
 #include <QSqlDatabase>
 #include <QSqlQuery>
@@ -6991,6 +6992,43 @@ private slots:
     }
 
     // R12-1a：存储写入失败不报成功，且事务回滚不留半写状态。
+    void historicalClockConservative()
+    {
+        QVERIFY(!EvidenceClock::completeSpan("大前天上午9点半","前天上午9点半"));
+        QVERIFY(!EvidenceClock::completeSpan("昨天9点半去","昨天9点"));
+        const QDateTime midnight(QDate(2026,1,1),QTime(0,1));
+        QJsonObject row{{"reported_at",midnight.toUTC().toString(Qt::ISODate)},
+                        {"event_time_expression","昨天"},{"status","confirmed"}};
+        auto clock=EvidenceClock::historicalTime(row);
+        QCOMPARE(clock["event_date_local"].toString(),QString("2025-12-31"));
+        QVERIFY(clock["event_time"].isNull());
+        row["semantics"]=QJsonObject{{"time_expression","今天上午9:30"}};
+        clock=EvidenceClock::historicalTime(row);
+        QVERIFY(clock["expression_conflict"].toBool());
+        QVERIFY(!clock.contains("event_date_local"));
+        row.remove("event_time_expression");
+        QVERIFY(!EvidenceClock::historicalTime(row).contains("event_date_local"));
+        for (auto invalid: {"2026-02-29","昨天25:20","上周某天","明年","11月27日上午9:30"})
+            QVERIFY(!EvidenceClock::resolve(invalid,midnight).day.isValid());
+        QCOMPARE(EvidenceClock::resolve("2024年2月29日下午3点半",{}).instant.time(),QTime(15,30));
+    }
+    void episodeUnknownTimeIsNotNow()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path=dir.filePath("times.db");
+        MemoryManager db(path);
+        QVERIFY(db.addEpisodicMemory("untimed","event",0.5));
+        QVERIFY(db.addEpisodicMemory("past","event",0.6,QDateTime(QDate(2000,1,1),QTime(8,30))));
+        RawDb raw(path,"episode-times");
+        QVERIFY(raw.open());
+        QCOMPARE(raw.scalar("SELECT count(*) FROM episodic_memory WHERE event_time IS NULL").toInt(),1);
+        QCOMPARE(raw.scalar("SELECT count(*) FROM episodic_memory WHERE last_accessed IS NOT NULL AND last_decay_at IS NOT NULL AND last_decay_at>'2001-01-01'").toInt(),2);
+        const auto rows=db.getActiveEpisodicMemories();
+        QCOMPARE(rows.size(),2);
+        QVERIFY(!rows.last().eventTime.isValid());
+    }
+
     void reviewFailureWriteFailureRollsBack()
     {
         QTemporaryDir dir;
@@ -9471,6 +9509,14 @@ void TestMemoryManager::commitShapeAuditRecordsTimeFieldCombination()
             QVERIFY2(db.commitObservation(source, QJsonObject{{"outcome","updated"},
                                                               {"changes",QJsonArray{change}}}),
                      qPrintable(QString("case %1 rejected").arg(index)));
+            const auto latest = db.matterHeads(meta.subject);
+            bool checked=false;
+            for (const auto &v:latest) {
+                if (v.toObject()["version"].toInteger()!=source) continue;
+                QCOMPARE(v.toObject()["semantics"].toObject()["expression_conflict"].toBool(),index==1);
+                checked=true;
+            }
+            QVERIFY(checked);
             ++index;
         }
     }

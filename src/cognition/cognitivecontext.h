@@ -69,6 +69,7 @@ struct EvidenceTime
     // 文本含“今天/明天/昨晚”等相对表达，但服务端没有锚定事件时间：
     // 统一上下文必须把它标记为“相对时间未锚定”，不能继承旧消息里的今天/明天。
     bool relativeExpressionUnanchored = false;
+    QJsonObject eventClock;
 };
 
 // 证据身份。eventKey 用于“同一原始事件跨模块识别”；stableKey 在 eventKey 上再带

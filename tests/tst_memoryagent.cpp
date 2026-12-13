@@ -807,22 +807,33 @@ private slots:
         };
         bool committed = updateBeforeRequest && commit();
         serveCompletions(server, bodies, [&](int) -> QString {
-            if (!updateBeforeRequest) committed = commit();
+            if (!updateBeforeRequest && !committed) committed = commit();
             return R"({"sentences":[{"zh_text":"好呀","ja_text":"いいよ","tags":{"emotion":"happy"}}]})";
         });
         LLMService service("test", nullptr, QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
         service.setMemoryManager(&db);
         QSignalSpy spoken(&service, &LLMService::sentencesReady);
         QSignalSpy quiet(&service, &LLMService::replyQuiet);
-        service.askDeepSeek(updateBeforeRequest ? "预约" : "最近如何", {}, group);
+        service.askDeepSeek("预约", {}, group);
         QTRY_COMPARE_WITH_TIMEOUT(spoken.size() + quiet.size(), 1, 5000);
         QVERIFY(committed);
         QCOMPARE(bodies.size(), 1);
-        QVERIFY(bodies.first().contains(QStringLiteral("预约延期").toUtf8()));
-        // P3：表达模型保留相关背景；是否说出由听众与保密语义决定。
-        QVERIFY(bodies.last().contains(QStringLiteral("预约延期").toUtf8()));
-        QCOMPARE(bodies.last().contains("CURRENT_UNDERSTANDING\\n"), updateBeforeRequest);
+        // The server callback commits after receiving the immutable first HTTP body.
+        const auto first = bodies.first();
+        QCOMPARE(first.contains(QStringLiteral("预约延期").toUtf8()), updateBeforeRequest);
+        QCOMPARE(first.contains(QStringLiteral("预约日期待定").toUtf8()), updateBeforeRequest);
+        QCOMPARE(first.contains("CURRENT_UNDERSTANDING\\n"), updateBeforeRequest);
         QCOMPARE(spoken.size(), 1);
+
+        group.eventId = group.runId = "snapshot-next";
+        service.askDeepSeek("预约", {}, group);
+        QTRY_COMPARE_WITH_TIMEOUT(spoken.size() + quiet.size(), 2, 5000);
+        QCOMPARE(spoken.size(), 2);
+        QCOMPARE(bodies.size(), 2);
+        QCOMPARE(bodies.first(), first);
+        QVERIFY(bodies.last().contains("CURRENT_UNDERSTANDING\\n"));
+        QVERIFY(bodies.last().contains(QStringLiteral("预约延期").toUtf8()));
+        QVERIFY(bodies.last().contains(QStringLiteral("预约日期待定").toUtf8()));
     }
 
     // 切片 A：前台 owner-private 请求体带服务端认知快照（事实分层、internal_wakes 等域）；
@@ -2513,6 +2524,13 @@ private slots:
         }
     }
 
+    void privatePromiseKeepsSpeakerAndCareScope_data()
+    {
+        QTest::addColumn<bool>("actual");
+        QTest::newRow("legacy") << false;
+        QTest::newRow("actual") << true;
+    }
+
     void privatePromiseKeepsSpeakerAndCareScope()
     {
         QTemporaryDir dir;
@@ -2561,8 +2579,8 @@ private slots:
         });
         LLMService service("test", nullptr,
             QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort())));
-        // This scenario checks the legacy projection wording independently of Actual.
-        service.setCognitiveContextActualEnabled(false);
+        QFETCH(bool, actual);
+        service.setCognitiveContextActualEnabled(actual);
         service.setMemoryManager(&db);
         RequestMeta meta = seed;
         meta.runId = meta.eventId = QStringLiteral("final");
@@ -2579,7 +2597,10 @@ private slots:
         const QString finalRequest = QString::fromUtf8(bodies.last());
         QVERIFY(finalRequest.contains(QStringLiteral("当前场景")));
         QVERIFY(finalRequest.contains(QStringLiteral("self_report")));
-        QVERIFY(finalRequest.contains(QStringLiteral("用户已经回应")));
+        QCOMPARE(finalRequest.count(QStringLiteral("用户已经回应")), 1);
+        QVERIFY(finalRequest.contains(QStringLiteral("继续施压")));
+        QVERIFY(finalRequest.contains(QStringLiteral("我答应茉子，会努力调整作息")));
+        QVERIFY(finalRequest.contains(QStringLiteral("今晚能不能试着早一点点睡呀？")));
         QVERIFY(finalRequest.contains(QStringLiteral("不要推断其他事项已完成")));
 
         QSqlQuery audit(QSqlDatabase::database("memory_db_connection"));
@@ -6023,6 +6044,10 @@ private slots:
         QTest::newRow("explicit-uncertainty") << QStringLiteral("不知道你后来有没有去看海。") << QString() << true;
         QTest::newRow("presupposition") << QStringLiteral("那次看海玩得怎么样？") << QString() << false;
         QTest::newRow("silence-is-not-behavior") << QStringLiteral("后来你一直在海边没动。") << QString() << false;
+        for (const auto &prefix : {QByteArray("mock-"), QByteArray()}) {
+            QTest::newRow((prefix+"conditional").constData()) << QStringLiteral("如果你去了展览，有喜欢的作品吗？") << QString() << true;
+            QTest::newRow((prefix+"implicit-event").constData()) << QStringLiteral("你参观完展览后最喜欢哪件作品？") << QString() << false;
+        }
         QTest::newRow("mock-open-question") << QStringLiteral("后来有去看海吗？") << QString() << true;
         QTest::newRow("mock-explicit-uncertainty") << QStringLiteral("不知道你后来有没有去看海。") << QString() << true;
         QTest::newRow("mock-presupposition") << QStringLiteral("那次看海玩得怎么样？") << QString() << false;
@@ -6079,6 +6104,8 @@ private slots:
         if (mock) {
             QCOMPARE(bodies.size(), 1);
             const auto input = verifierUserInput(bodies.first());
+            const auto system = QJsonDocument::fromJson(bodies.first()).object()["messages"].toArray().first().toObject();
+            QVERIFY(system["content"].toString().contains(QStringLiteral("未声明的前提列入 missing_claims")));
             QCOMPARE(input["message"].toString(), message);
             QCOMPARE(input["declared_claims"].toArray().size(), claims.size());
             QCOMPARE(input["sources"].toArray().size(), claims.size());
@@ -6167,6 +6194,12 @@ private slots:
             QCOMPARE(bodies.size(), 1);
             const auto evidence = verifierUserInput(bodies.first())["sources"].toArray().first().toObject();
             QCOMPARE(evidence["reported_at"].toString(), reported.toString(Qt::ISODateWithMs));
+            const auto calendar=verifierUserInput(bodies.first())["report_calendar"].toArray();
+            QCOMPARE(calendar.size(),1);
+            const auto local=calendar.first().toObject();
+            QCOMPARE(local["ref"].toString(),ref);
+            QCOMPARE(local["relative_day"].toString(),morning?QString("今天"):QString("昨天"));
+            QCOMPARE(QDateTime::fromString(local["reported_local"].toString(),Qt::ISODate).toUTC(),reported);
             QCOMPARE(evidence["text"].toString(), statement);
         }
         const auto result = finished.first().at(0).toJsonObject();
@@ -9646,6 +9679,234 @@ private slots:
 
     // R12-1b 补充：Concern prompt 不再与 self_desire 冲突——自己想起来可以作为
     // self_desire 的动机，但不能声称用户的新证据/委托；授权/安静时段/证据核验边界保留。
+    void calendarAcceptance_data()
+    {
+        QTest::addColumn<bool>("live");
+        QTest::addColumn<bool>("extract");
+        for (bool live : {false,true}) {
+            QTest::newRow(live?"provider-loop":"mock-loop") << live << true;
+            QTest::newRow(live?"provider-write":"mock-write") << live << true;
+            QTest::newRow(live?"provider-read":"mock-read") << live << false;
+        }
+    }
+
+    void calendarAcceptance()
+    {
+        QFETCH(bool,live);
+        QFETCH(bool,extract);
+        const auto key=qEnvironmentVariable("MAKO_R12_ACCEPTANCE_KEY");
+        const auto url=qEnvironmentVariable("MAKO_R12_ACCEPTANCE_URL");
+        if (live && (key.isEmpty() || url.isEmpty())) QSKIP("Opt-in provider");
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const bool loop=QByteArray(QTest::currentDataTag()).endsWith("-loop");
+        const auto path=dir.filePath("calendar.db");
+        if (loop) {
+            QVERIFY(ConfigManager::instance().writeConfigDocument("setting.json",
+                R"({"memory":{"long_term_memory_enabled":true,"agent_enabled":false}})",nullptr));
+        }
+        MemoryManager db(path);
+        RequestMeta meta;
+        meta.channel=Channel::kPet; meta.sessionId=Channel::kDefaultSession;
+        meta.subject="user"; meta.speaker="测试者"; meta.longTermMemoryEnabled=true;
+        meta.eventId=meta.runId="synthetic-calendar";
+        meta.receivedAtUtc=meta.occurredAtUtc=QDateTime(QDate(2026,1,1),QTime(0,12)).toUTC();
+        const QString statement="昨天上午9:30我拿到了人生第一块滑冰比赛金牌，这是我特别珍惜的经历，请帮我记住。";
+        QVERIFY(db.saveQATurn(statement,R"({"sentences":[{"zh_text":"恭喜！","ja_text":"おめでとう！"}]})",{},meta));
+        QTcpServer server;
+        QList<QByteArray> bodies;
+        if (!live) {
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            serveCompletions(server,bodies,[extract](int index) {
+                return extract && index==1 ? QStringLiteral(R"({"episodic_memories":[{"content":"拿到金牌","time_turn":1,"time_expression":"昨天上午9:30"}]})")
+                    : defaultProactiveExpressionReply().replace("在吗？","2025年12月31日上午9:30。");
+            });
+        }
+        LLMService model(live?key:"test",nullptr,live?QUrl(url):QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        model.setCognitiveContextActualEnabled(true);
+        if (extract) {
+            qlonglong end=0;
+            QList<qlonglong> ids;
+            const auto turns=db.getUnsummarizedTurns(end,ids);
+            QCOMPARE(turns.size(),1);
+            QSignalSpy ready(&model,&LLMService::memoryExtractionReady);
+            model.extractMemoryAsync(turns,end,ids,{},{},meta);
+            QTRY_COMPARE_WITH_TIMEOUT(ready.size(),1,60000);
+            const auto rows=ready.first().first().toJsonObject()["episodic_memories"].toArray();
+            bool matched=false;
+            QJsonObject medal;
+            for (auto v:rows) {
+                auto row=v.toObject();
+                qInfo()<<"calendar episode"<<row["content"].toString()<<row["event_time"];
+                if (row["content"].toString().contains("金牌")) {
+                    QCOMPARE(row["event_time"].toString(),QString("2025-12-31 09:30:00"));
+                    matched=true;
+                    medal=row;
+                }
+            }
+            QVERIFY(matched);
+            if (loop) {
+                const auto subject=medal["subject"].toString(meta.subject);
+                QCOMPARE(subject,meta.subject);
+                const auto when=QDateTime::fromString(medal["event_time"].toString(),"yyyy-MM-dd HH:mm:ss");
+                QVERIFY(db.addEpisodicMemory(medal["content"].toString(),medal["type"].toString("event"),
+                    medal["importance"].toDouble(0.5),when,ready.first().at(2).toString(),
+                    meta.channel,"private",subject,meta.sessionId));
+                MemoryManager reopened(path,nullptr,"calendar-independent-reader");
+                const auto stored=reopened.getActiveEpisodicMemories();
+                QCOMPARE(stored.size(),1);
+                QCOMPARE(stored.first().eventTime,when);
+                meta.eventId=meta.runId="synthetic-calendar-recall";
+                meta.receivedAtUtc=meta.occurredAtUtc=QDateTime::currentDateTimeUtc();
+                LLMService reader(live?key:"test",nullptr,live?QUrl(url):QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+                reader.setMemoryManager(&reopened);
+                reader.setCognitiveContextActualEnabled(true);
+                QSignalSpy sent(&reader,&LLMService::chatRequestPrepared);
+                QSignalSpy spoken(&reader,&LLMService::sentencesReady);
+                QSignalSpy failed(&reader,&LLMService::replyAbnormal);
+                reader.askDeepSeek("我拿到滑冰金牌的具体年月日和几点几分还记得吗？用数字告诉我本地时间。",{},meta);
+                QTRY_VERIFY_WITH_TIMEOUT(spoken.size()+failed.size()>0,60000);
+                if (!failed.isEmpty()) QFAIL(qPrintable(failed.first().first().toString()));
+                QCOMPARE(sent.size(),1);
+                const auto request=QJsonDocument(sent.first().first().toJsonObject()).toJson();
+                QVERIFY(request.contains("episodic/1"));
+                QVERIFY(request.contains("2025-12-31 09:30:00"));
+                QString answer;
+                for (auto s:spoken.first().first().value<QList<SentenceText>>()) answer+=s.zhText;
+                qInfo()<<"calendar answer"<<answer;
+                QVERIFY(answer.contains(QRegularExpression("2025[年./-]12[月./-]31")));
+                QVERIFY(answer.contains(QRegularExpression("(?<![0-9])0?9[:：点时]30")));
+            }
+        } else {
+            QVERIFY(db.enqueueObservation(meta,statement));
+            const auto source=db.pendingObservation()["source"].toInteger();
+            QJsonObject change{{"matter",""},{"version",0},{"topic","金牌"},{"quote",statement},
+                {"status","confirmed"},{"kind","self_report"},{"understanding","拿到滑冰比赛金牌"},
+                {"event_time","昨天上午9:30"}};
+            QVERIFY(db.commitObservation(source,{{"outcome","updated"},{"changes",QJsonArray{change}}}));
+            auto history=db.getHistoryTurn(10,meta.channel,meta.sessionId,0);
+            meta.eventId=meta.runId="calendar-ask";
+            meta.receivedAtUtc=meta.occurredAtUtc=QDateTime::currentDateTimeUtc();
+            QSignalSpy spoken(&model,&LLMService::sentencesReady);
+            QSignalSpy failed(&model,&LLMService::replyAbnormal);
+            QSignalSpy sent(&model,&LLMService::chatRequestPrepared);
+            model.askDeepSeek("我的滑冰金牌是哪年哪月哪日几点几分拿到的？请按本地时间用数字告诉我。",history,meta);
+            QTRY_VERIFY_WITH_TIMEOUT(spoken.size()+failed.size()>0,60000);
+            QVERIFY(!sent.isEmpty());
+            const auto request=QJsonDocument(sent.first().first().toJsonObject()).toJson();
+            QVERIFY(request.contains(QDateTime(QDate(2025,12,31),QTime(9,30)).toUTC().toString(Qt::ISODate).toUtf8()));
+            if (!failed.isEmpty()) QFAIL(qPrintable(failed.first().first().toString()));
+            QCOMPARE(spoken.size(),1);
+            QString answer;
+            for (auto s:spoken.first().first().value<QList<SentenceText>>()) answer+=s.zhText;
+            qInfo()<<"calendar answer"<<answer;
+            QVERIFY(answer.contains(QRegularExpression("2025[年./-]12[月./-]31")));
+            QVERIFY(answer.contains(QRegularExpression("(?<![0-9])0?9[:：点时]30")));
+        }
+        if (!live) QCOMPARE(bodies.size(),loop?2:1);
+    }
+
+    void historicalClockSurvivesRevision()
+    {
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("clock.db");
+        RequestMeta meta;
+        meta.channel=Channel::kPet; meta.sessionId=Channel::kDefaultSession;
+        meta.subject="user"; meta.actorId="actor"; meta.longTermMemoryEnabled=true;
+        const auto day = QDate(2026,1,1);
+        const auto expected = QDateTime(day.addDays(-1),QTime(9,30)).toUTC().toString(Qt::ISODate);
+        QString key;
+        qint64 version=0;
+        {
+            MemoryManager db(path);
+            for (int i=0; i<2; ++i) {
+                meta.eventId=meta.runId=QString("clock%1").arg(i);
+                meta.occurredAtUtc=QDateTime(day.addDays(i),QTime(0,12)).toUTC();
+                const QString quote=i ? "出发的事还有争议" : "昨天上午9:30出发";
+                QVERIFY(db.enqueueObservation(meta,quote));
+                auto source=db.pendingObservation()["source"].toInteger();
+                QJsonObject semantics{{"lifecycle","active"},{"certainty","disputed"},
+                    {"temporal_scope","occurrence"},{"completion_condition",""},{"time_expression","昨天上午9:30"}};
+                QJsonObject change{{"matter",key},{"version",version},{"topic","出发"},{"quote",quote},
+                    {"status","disputed"},{"understanding",quote},{"kind","self_report"},
+                    {"event_time",i ? "" : "昨天上午9:30"},{"semantics",semantics}};
+                QVERIFY(db.commitObservation(source,{{"outcome","updated"},{"changes",QJsonArray{change}}}));
+                const auto head=db.matterHeads(meta.subject).first().toObject();
+                key=head["matter"].toString();
+                version=head["version"].toInteger();
+                QCOMPARE(head["event_clock"].toObject()["event_time"].toString(),expected);
+            }
+        }
+        MemoryManager db(path);
+        auto row=db.currentUnderstanding(meta,"出发").first().toObject();
+        QCOMPARE(row["event_clock"].toObject()["revision"].toInteger(),version);
+        QCOMPARE(row["event_clock"].toObject()["event_time"].toString(),expected);
+        QCOMPARE(row["semantics"].toObject()["certainty"].toString(),QString("disputed"));
+        DeferredCompletionServer server;
+        QVERIFY(server.listen());
+        LLMService model("test", nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.port())));
+        model.setMemoryManager(&db);
+        model.setCognitiveContextActualEnabled(true);
+        model.requestProactiveExpression({{"target",QJsonObject{{"channel","pet"},{"session_id","default"}}},
+            {"topic","出发"},{"motivation",QJsonObject{{"type","self_desire"},{"summary","出发"}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(),1,5000);
+        QVERIFY(server.bodies.first().contains(expected.toUtf8()));
+        QVERIFY(!server.bodies.first().contains(QDateTime(day,QTime(9,30)).toUTC().toString(Qt::ISODate).toUtf8()));
+        server.respond(0,defaultProactiveExpressionReply());
+    }
+
+    void episodeTimeFromReportedTurn()
+    {
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        MemoryManager db(dir.filePath("episode.db"));
+        RequestMeta meta;
+        meta.channel="pet"; meta.sessionId="default"; meta.subject="user";
+        const auto day=QDate(2026,12,13);
+        for (int i=0;i<2;++i) {
+            meta.eventId=meta.runId=QString("date-%1").arg(i);
+            meta.receivedAtUtc=QDateTime(day.addDays(i-1),QTime(i?0:23,42)).toUTC();
+            QVERIFY(db.saveQATurn(i?"昨天上午9:30出发":"今天下午3点出发",defaultProactiveExpressionReply(),{},meta));
+        }
+        qlonglong end=0;
+        QList<qlonglong> ids;
+        const auto turns=db.getUnsummarizedTurns(end,ids);
+        QCOMPARE(turns.size(),2);
+        QCOMPARE(turns.last().timestamp.date(),day);
+        DeferredCompletionServer server;
+        QVERIFY(server.listen());
+        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.port())));
+        model.setMemoryManager(&db);
+        QSignalSpy ready(&model,&LLMService::memoryExtractionReady);
+        model.extractMemoryAsync(turns,end,ids,{},{},meta);
+        QTRY_COMPARE_WITH_TIMEOUT(server.bodies.size(),1,5000);
+        const auto request=QJsonDocument::fromJson(server.bodies.first()).object()["messages"].toArray();
+        const auto data=request.last().toObject()["content"].toString();
+        QVERIFY(data.contains("2026-12-12T23:42") && data.contains("2026-12-13T00:42"));
+        QVERIFY(request.first().toObject()["content"].toString().contains("now_local"));
+        server.respond(0,QStringLiteral(R"({"episodic_memories":[
+          {"content":"a","time_turn":1,"time_expression":"今天下午3点"},
+          {"content":"b","time_turn":2,"time_expression":"昨天上午9:30","event_time":"2030-01-01 12:01:01"},
+          {"content":"c","time_turn":1,"time_expression":"昨天上午9:30"},
+          {"content":"d","time_turn":999,"time_expression":"昨天上午9:30"},
+          {"content":"e","event_time":"2026-12-12 01:11:00"},
+          {"content":"f","time_turn":2,"time_expression":"昨天"}]})"));
+        QTRY_COMPARE_WITH_TIMEOUT(ready.size(),1,5000);
+        const auto rows=ready.first().first().toJsonObject()["episodic_memories"].toArray();
+        QCOMPARE(rows.size(),6);
+        QCOMPARE(rows[0].toObject()["event_time"].toString(),QString("2026-12-12 15:00:00"));
+        QCOMPARE(rows[1].toObject()["event_time"].toString(),QString("2026-12-12 09:30:00"));
+        for(int i=2;i<rows.size();++i) QVERIFY(rows[i].toObject()["event_time"].isNull());
+    }
+
     void retiredPersonaCannotReturnThroughExtraction()
     {
         SemanticReviewConfigGuard config;

@@ -343,7 +343,9 @@ void CognitiveContextTest::matterVersionsAndDerivedEvidenceDoNotMerge()
                  {QStringLiteral("evidence_ref"), evidenceRef},
                  {QStringLiteral("reported_at"), iso(at)}}}};
     };
-    request.understanding.append(makeRow(QStringLiteral("source/9"), 2));
+    auto second = makeRow(QStringLiteral("source/9"), 2);
+    second["event_time_expression"] = "昨天上午9:30";
+    request.understanding.append(second);
     request.understanding.append(makeRow(QStringLiteral("source/10"), 3));
     request.understandingMatters = QStringList{QStringLiteral("作息"), QStringLiteral("作息")};
     // 快照侧同一个事项的 revision 拼写：必须与 understanding 归一成同一身份。
@@ -366,6 +368,8 @@ void CognitiveContextTest::matterVersionsAndDerivedEvidenceDoNotMerge()
     QVERIFY2(v2 != nullptr, "matter revision 2 应存在");
     QVERIFY2(v3 != nullptr, "matter revision 3 应存在");
     QVERIFY(v2->identity.stableKey() != v3->identity.stableKey());
+    QCOMPARE(v2->time.eventAtUtc,QDateTime(at.toLocalTime().date().addDays(-1),QTime(9,30)).toUTC());
+    QVERIFY(v3->time.eventTimeUnknown);
     QCOMPARE(v2->kind, EvidenceKind::SelfInference);
     QVERIFY(usageModules(*v2).contains(QStringLiteral("understanding")));
     QVERIFY(usageModules(*v2).contains(QStringLiteral("snapshot")));
@@ -874,6 +878,7 @@ void CognitiveContextTest::projectionKeepsFullForUnserialized()
     older.speakerRole = QStringLiteral("user");
     older.text = QStringLiteral("很久以前说过的一句话");
     older.eventTime = at.addDays(-30);
+    older.recordedAt = at;
     older.handle = QStringLiteral("chunk/40");
     request.retrieved.append(older);
     request.retrievalDone = true;
@@ -892,6 +897,8 @@ void CognitiveContextTest::projectionKeepsFullForUnserialized()
         const auto row = value.toObject();
         if (row.value(QStringLiteral("ref")).toString() == QStringLiteral("chat/40")) {
             sawFull = true;
+            QVERIFY(!row.contains("reported_at"));
+            QVERIFY(row.contains("recorded_at"));
             QVERIFY(!row.value(QStringLiteral("dedup")).toBool());
             QVERIFY(row.value(QStringLiteral("text")).toString().contains(
                 QStringLiteral("很久以前")));

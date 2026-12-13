@@ -607,8 +607,7 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
                 continue;
             if (timeRange.valid
                 && timeTarget == MemoryTimeTarget::EventTime
-                && memory.eventTime.isValid()
-                && (memory.eventTime < timeRange.from
+                && (!memory.eventTime.isValid() || memory.eventTime < timeRange.from
                     || memory.eventTime >= timeRange.to))
                 continue;
             MemoryAgentItem item;

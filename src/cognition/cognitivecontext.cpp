@@ -1,3 +1,4 @@
+#include "evidencetime.h"
 #include "cognitivecontext.h"
 #include "historyprojection.h"
 #include "projectiontext.h"
@@ -308,6 +309,7 @@ QJsonObject CognitiveEvidence::toJson() const
     if (time.recordedAtUtc.isValid())
         timeJson.insert(QStringLiteral("recorded_at"), time.recordedAtUtc.toString(Qt::ISODateWithMs));
     timeJson.insert(QStringLiteral("event_time_unknown"), time.eventTimeUnknown);
+    if (!time.eventClock.isEmpty()) timeJson["event_clock"] = time.eventClock;
     timeJson.insert(QStringLiteral("relative_unanchored"), time.relativeExpressionUnanchored);
 
     QJsonObject identityJson{
@@ -610,7 +612,8 @@ void CognitiveContextBuilder::addEvidence(CognitiveContext &context, CognitiveEv
         evidence.purpose = evidence.purposes.first();
     ShadowComparison *comparison = comparisonIn ? comparisonIn : m_comparison;
     context.budget.totalMaterialBytes += evidence.text.toUtf8().size();
-    if (evidence.time.eventTimeUnknown && hasRelativeTimeExpression(evidence.text))
+    if (evidence.time.eventTimeUnknown && !evidence.time.eventClock.contains("event_date_local")
+        && hasRelativeTimeExpression(evidence.text))
         evidence.time.relativeExpressionUnanchored = true;
     if (evidence.time.relativeExpressionUnanchored && comparison)
         ++comparison->relativeTimeUnanchored;
@@ -636,6 +639,10 @@ void CognitiveContextBuilder::addEvidence(CognitiveContext &context, CognitiveEv
             if (!existing.modelHandles.contains(handle)) existing.modelHandles.append(handle);
         for (const QString &source : evidence.derivedFrom)
             if (!existing.derivedFrom.contains(source)) existing.derivedFrom.append(source);
+        // The snapshot can arrive first. Only the matching revision has
+        // authoritative event timing, including explicit unknown/conflict.
+        if (!evidence.time.eventClock.isEmpty() && existing.time.eventClock.isEmpty())
+            existing.time = evidence.time;
         if (existing.text.isEmpty()) existing.text = evidence.text;
         if (existing.purpose.isEmpty()) existing.purpose = evidence.purpose;
         if (comparison
@@ -942,7 +949,7 @@ void CognitiveContextBuilder::ingestMemoryContext(CognitiveContext &context,
         evidence.usages.append(QStringLiteral("memory_data:%1").arg(kindName));
         evidence.text = truncateText(text, 400);
         evidence.time.eventAtUtc = eventAt;
-        evidence.time.reportedAtUtc = reportedAt.isValid() ? reportedAt : eventAt;
+        evidence.time.reportedAtUtc = reportedAt;
         evidence.time.eventTimeUnknown = !eventAt.isValid();
         evidence.derivedFrom = derivedFrom;
         addEvidence(context, evidence, nullptr);
@@ -960,7 +967,7 @@ void CognitiveContextBuilder::ingestMemoryContext(CognitiveContext &context,
                     EvidenceKind::DerivedSummary, EvidenceAuthority::UserStatement, {});
     for (const EpisodicMemory &memory : material.memories)
         addMaterial(QStringLiteral("episodic"), memory.id, QString(), memory.content,
-                    memory.origin, memory.sessionId, memory.eventTime, memory.eventTime,
+                    memory.origin, memory.sessionId, memory.eventTime, {},
                     memory.visibility == QStringLiteral("public")
                         ? QStringLiteral("public") : QStringLiteral("private"),
                     EvidenceKind::DerivedSummary, EvidenceAuthority::SelfInference, {});
@@ -1052,13 +1059,19 @@ void CognitiveContextBuilder::ingestUnderstanding(CognitiveContext &context,
             evidence.usages.append(QStringLiteral("understanding:matter"));
             evidence.text = truncateText(firstNonEmpty({understanding, quote, topic}), 400);
             evidence.time.reportedAtUtc = parseUtcFlexible(reportedAt);
-            evidence.time.eventTimeUnknown = true;
+            evidence.time.eventClock = EvidenceClock::historicalTime(row);
+            // matter_revision.recorded is SQLite CURRENT_TIMESTAMP (UTC).
+            const auto recorded = row["interpretation_recorded_at"].toString();
+            if (!recorded.isEmpty())
+                evidence.time.recordedAtUtc = QDateTime::fromString(
+                    recorded.size()==19 && recorded.at(10)==u' ' ? recorded + "Z" : recorded,Qt::ISODate).toUTC();
+            evidence.time.eventAtUtc = parseUtcFlexible(evidence.time.eventClock["event_time"].toString());
+            evidence.time.eventTimeUnknown = !evidence.time.eventAtUtc.isValid();
             evidence.derivedFrom = derived;
-            if (row.contains(QStringLiteral("event_time_expression"))) {
-                evidence.time.relativeExpressionUnanchored =
-                    hasRelativeTimeExpression(row.value(QStringLiteral("event_time_expression")).toString())
-                    && !evidence.time.eventAtUtc.isValid();
-            }
+            const auto semantics = row["semantics"].toObject();
+            evidence.time.relativeExpressionUnanchored = !evidence.time.eventClock.contains("event_date_local")
+                && (hasRelativeTimeExpression(row["event_time_expression"].toString())
+                    || hasRelativeTimeExpression(semantics["time_expression"].toString()));
             addEvidence(context, evidence, nullptr);
             auto &view = context.domain(QStringLiteral("understanding"));
             view.queriedDomain = true;
@@ -1359,8 +1372,7 @@ void CognitiveContextBuilder::ingestRetrieval(CognitiveContext &context,
         }
         evidence.text = truncateText(entry.text, 400);
         evidence.time.eventAtUtc = entry.eventTime.toUTC();
-        evidence.time.reportedAtUtc = entry.speechAt.isValid() ? entry.speechAt.toUTC()
-            : (entry.recordedAt.isValid() ? entry.recordedAt.toUTC() : QDateTime{});
+        evidence.time.reportedAtUtc = entry.speechAt.toUTC();
         evidence.time.recordedAtUtc = entry.recordedAt.toUTC();
         evidence.time.eventTimeUnknown = !entry.eventTime.isValid();
         addEvidence(context, evidence, nullptr);
@@ -1556,7 +1568,7 @@ void CognitiveContextBuilder::ingestToolItems(CognitiveContext &context,
         if (!item.id.isEmpty()) evidence.modelHandles.append(item.id);
         evidence.text = truncateText(item.text, 400);
         evidence.time.eventAtUtc = item.time.toUTC();
-        evidence.time.reportedAtUtc = evidence.time.eventAtUtc;
+        if (item.kind != "episodic") evidence.time.reportedAtUtc = evidence.time.eventAtUtc;
         evidence.time.eventTimeUnknown = !item.time.isValid();
         addEvidence(context, evidence, nullptr);
         auto &view = context.domain(QStringLiteral("memory_tool"));
