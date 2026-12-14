@@ -5639,6 +5639,15 @@ private slots:
         QVERIFY(config.write(openWakeTestJson(true,30,0,100),{{"private_writing",true}},40));
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
+        const auto trace=dir.filePath("transaction.jsonl");
+        const auto enabled=qgetenv("MAKO_WAKE_OBSERVE"), oldPath=qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        qputenv("MAKO_WAKE_OBSERVE_PATH",trace.toUtf8());
+        qputenv("MAKO_WAKE_OBSERVE","1");
+        auto restoreTrace=qScopeGuard([&]{
+            WakeObservation::detail::recorder().stop();
+            qputenv("MAKO_WAKE_OBSERVE",enabled);
+            qputenv("MAKO_WAKE_OBSERVE_PATH",oldPath);
+        });
         const auto path=dir.filePath("transaction.db");
         MemoryManager db(path);
         RawSqlConnection raw(path,"source");
@@ -5722,6 +5731,13 @@ private slots:
             QCOMPARE(db.recentOpenWakeNotes().size(),1);
         else QVERIFY(db.recentOpenWakeNotes().isEmpty());
         if (saved) QCOMPARE(db.openWakeInputs().size(),1);
+        WakeObservation::detail::recorder().stop();
+        QFile events(trace);
+        QVERIFY(events.open(QIODevice::ReadOnly));
+        const auto bytes=events.readAll();
+        QVERIFY(!bytes.contains("private-thought") && !bytes.contains("synthetic-owner"));
+        QCOMPARE(bytes.count("\"event\":\"append\""),saved?1:0);
+        if (scenario=="invalid") QVERIFY(bytes.contains("\"event\":\"rejected\""));
         if (scenario=="source_deleted") QVERIFY(raw.exec("DELETE FROM chat_history"));
         if (scenario=="correction") QVERIFY(addReport(2));
         if (scenario=="privacy") {
@@ -5863,6 +5879,29 @@ private slots:
             const auto data=file.readAll();
             QVERIFY(!data.contains("-731"));
             QCOMPARE(data.count("\"phase\":\"request\""),7);
+            int reads=0, writes=0;
+            for (const auto &line:data.split('\n')) {
+                if (line.isEmpty()) continue;
+                const auto item=QJsonDocument::fromJson(line).object();
+                QVERIFY(!item.isEmpty());
+                if (item["phase"]!="thought") continue;
+                const auto id=item["wake_id"].toInteger();
+                QCOMPARE(item["trace_id"].toString(),QString("wake:%1:1").arg(id));
+                if (item["event"]=="request_bound") {
+                    ++reads;
+                    QVERIFY(!item["response_id"].toString().isEmpty());
+                    QCOMPARE(item["session_id"].toInteger(),id==6?2:1);
+                } else {
+                    QCOMPARE(item["event"].toString(),QString("append"));
+                    QCOMPARE(item["session_id"].toInteger(),++writes);
+                    if (writes>1) {
+                        QCOMPARE(item["previous_session_id"].toInteger(),writes-1);
+                        QCOMPARE(item["relation"].toString(),writes==2?QString("correct"):QString("close"));
+                    }
+                }
+            }
+            QCOMPARE(reads,5);
+            QCOMPARE(writes,3);
         } else QVERIFY(!QFile::exists(observation));
     }
 

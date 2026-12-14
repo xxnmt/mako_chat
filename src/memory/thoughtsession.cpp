@@ -220,11 +220,12 @@ QJsonObject MemoryManager::bindWakeThought(const QJsonObject &thread, const QJso
 }
 
 bool MemoryManager::appendWakeThought(qlonglong wake,int version,const QString &choice,
-                                      const QString &note,const QJsonObject &draft)
+                                      const QString &note,const QJsonObject &draft,QJsonObject *trace)
 {
     // Invoked after wake CAS and before commit. Semantic rejection leaves the
     // internal decision intact. SQL failure aborts the whole local transaction.
     const auto reject=[&](const char *why) {
+        if (trace) *trace={{"event","rejected"},{"reason",QLatin1String(why)}};
         qInfo().noquote()<<"[OpenWake] thought_rejected wake="<<wake<<"reason="<<why;
         return true;
     };
@@ -320,5 +321,14 @@ bool MemoryManager::appendWakeThought(qlonglong wake,int version,const QString &
         q.addBindValue(parent?relation:QStringLiteral("basis")); q.addBindValue(reason);
         if (!q.exec()) return false;
     }
-    return audit(m_db,"thought_append",run,id,disposition);
+    if (!audit(m_db,"thought_append",run,id,disposition)) return false;
+    // Export only checked enums and server-side ids. The caller publishes after commit.
+    if (trace) {
+        *trace={{"event","append"},{"session_id",id},{"disposition",disposition}};
+        if (!prior.isEmpty()) {
+            trace->insert("previous_session_id",visible[prior].toObject()["id"].toInteger());
+            trace->insert("relation",relation);
+        }
+    }
+    return true;
 }

@@ -71,7 +71,10 @@ struct Recorder
 {
     std::mutex mutex;
     std::condition_variable cv;
-    std::deque<QByteArray> queue;
+    struct PendingLine { QString path; QByteArray bytes; };
+    std::deque<PendingLine> queue;
+    QString runLog;
+    qint64 traceSequence=0;
     std::thread worker;
     bool started = false;
     bool stopping = false;
@@ -114,9 +117,9 @@ struct Recorder
 
     void run()
     {
-        QFile file(target);
+        QFile file;
         for (;;) {
-            QByteArray line;
+            PendingLine line;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 cv.wait(lock, [this] { return stopping || !queue.empty(); });
@@ -126,10 +129,14 @@ struct Recorder
             }
             QElapsedTimer timer;
             timer.start();
+            if (file.fileName()!=line.path) {
+                if (file.isOpen()) file.close();
+                file.setFileName(line.path);
+            }
             const bool opened = file.isOpen() ||
-                (QDir().mkpath(QFileInfo(target).absolutePath()) &&
+                (QDir().mkpath(QFileInfo(line.path).absolutePath()) &&
                  file.open(QIODevice::WriteOnly | QIODevice::Append));
-            const bool ok = opened && writeLine(file, line);
+            const bool ok = opened && writeLine(file, line.bytes);
             if (!ok) file.close();
             std::lock_guard<std::mutex> lock(mutex);
             if (ok) ++written;
@@ -142,7 +149,7 @@ struct Recorder
     {
         if (started) return true;
         try {
-            target = path();
+            if (target.isEmpty()) target = path();
             worker = std::thread([this] { run(); });
             started = true;
             return true;
@@ -173,13 +180,30 @@ struct Recorder
         }
     }
 
-    void push(const QJsonObject &record)
+    void configureRun(const QString &directory,const QString &sessionName)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto id=sessionName.right(16).left(12);
+        if (id!=runLog) traceSequence=0;
+        runLog=id;
+        const auto custom=qEnvironmentVariable("MAKO_WAKE_OBSERVE_PATH");
+        target=custom.isEmpty() ? QDir(directory).filePath("trace/trace_"+sessionName.mid(5).chopped(4)+".jsonl") : custom;
+    }
+
+    void push(QJsonObject record)
     {
         QElapsedTimer timer;
         timer.start();
-        const QByteArray line = QJsonDocument(record).toJson(QJsonDocument::Compact);
         {
             std::lock_guard<std::mutex> lock(mutex);
+            if (stopping) { ++dropped; return; }
+            record["ts"]=QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+            record["trace_seq"]=++traceSequence;
+            if (!runLog.isEmpty()) record["run_log"]=runLog;
+            const auto wake=record.value("wake_id").toInteger();
+            const int version=record.value("wake_version").toInt();
+            if (wake>0 && version>0) record["trace_id"]=QString("wake:%1:%2").arg(wake).arg(version);
+            const auto line=QJsonDocument(record).toJson(QJsonDocument::Compact);
             if (line.size() > kMaxLineBytes) {
                 ++serializeFailed;
                 lastEnqueueMs = timer.elapsed();
@@ -191,7 +215,7 @@ struct Recorder
                 return;
             }
             if (!ensureStarted()) return;
-            queue.push_back(line);
+            queue.push_back({target,line});
             ++enqueued;
             lastEnqueueMs = timer.elapsed();
         }
@@ -206,9 +230,10 @@ struct Recorder
         }
         cv.notify_all();
         if (worker.joinable()) worker.join();
-#ifdef MAKO_WAKE_TEST_SWITCH
-        started = stopping = false; // Allow a new isolated test directory after draining.
-#endif
+        std::lock_guard<std::mutex> lock(mutex);
+        started = stopping = false;
+        target.clear();
+        runLog.clear();
     }
 
     ~Recorder()
@@ -432,6 +457,16 @@ inline void abandon(qint64 id, int version, const QString &token)
     }
     rec.push({{"phase","outcome"},{"response_id",token},{"wake_id",id},
               {"wake_version",version},{"error","superseded"}});
+}
+
+inline void thoughtCommitted(qint64 id,int version,const QJsonObject &result)
+{
+    if (result.isEmpty()) return;
+    QJsonObject event=result;
+    event["phase"]="thought";
+    event["wake_id"]=id;
+    event["wake_version"]=version;
+    detail::recorder().push(event);
 }
 
 inline void terminal(qint64 id,int version,const QString &state,const QString &decision={},

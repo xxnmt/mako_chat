@@ -1,0 +1,26 @@
+# 运行追踪使用说明
+
+在设置里打开“记录运行追踪与 OpenWake 观测”。沿用 logging.wake_observation，旧配置开启后会增加脱敏事件覆盖面。MAKO_WAKE_OBSERVE=0/1 的优先级更高。与 MAKO_THOUGHT_SESSIONS 和 memory.debug_full_logs 分别控制，不打开私人日志也能追踪。没有增加数据库表或模型请求。
+
+## 文件
+
+- diagnostic/*.txt 保留人可读的脱敏行。private/*.txt 的独立开关和凭据保护不变。共享 run_log 和 seq。
+- 正常启动使用日志根目录下 trace/trace_日期_时间_毫秒_运行编号.jsonl。即便文本日志按天合并，追踪仍按启动分开。切换目录后，已入队的记录留在旧目录，新事件进入新目录。MAKO_WAKE_OBSERVE_PATH 覆盖为指定文件时可能跨启动追加。
+- 原有 observability/wake_observation.jsonl 无须移动、合并或删除。旧版及未初始化 RuntimeLog 的独立调用仍可能使用原路径。不要把历史文件内的全部样本归属本次启动。
+- 使用原有异步队列，最多 128 条、单行 8192 字节，逐条 flush，正常退出排空。异常退出、超限、队列满、写失败均可能丢记录。trace_seq 间断提示需复核，进程内计数见 WakeObservation::stats()。切换开关时可能只记录一部分阶段。
+
+## 关联方式
+
+按 run_log 分组，trace_seq 为入队顺序，ts 为 UTC。diagnostic 事件的 seq 可以对应双日志中的原行。其他事件由业务直接写入，不伪造文本行号。trace_id 在来源明确时使用类型、编号、版本，例如 wake:149:1。同号不同类型或不同版本要分开。OpenWake 的 response_id 区分同一次唤醒的请求轮次。缺少来源的事件可能仅有匿名 run_id 或模块字段，不按时间邻近猜测关联。不同数据库间不可仅凭编号合并。
+
+- diagnostic 复用脱敏白名单，记录可识别的调度、回顾、关注、活动、认知、工具、联系、核验和投递等模块字段。没有把所有文本复制进 JSONL，也没有为每个任务新建日志文件。未结构化的事件可能缺字段，模块输出格式变化仍会影响提取。
+- request、outcome、final、action、receipt 沿用 OpenWake 原语义。曝光不能证明模型理解，渠道接受不能证明用户已读。
+- thought / request_bound 表示前序短记通过请求绑定检查，带 session_id 和 response_id。只证明进入了待发送请求。
+- thought / append 在普通唤醒或活动事务提交后发出，包含新 session_id、disposition。存在 previous_session_id 与 relation 时，证明发生明确的前序关联，如 correct 或 close。没有隐式推断模型使用了其他资料。
+- thought / rejected 表示唤醒已提交但短记未被接受，reason 是程序固定原因码。事务失败只认失败终态，不发送成功追加事件。未提交草稿、主动不保留、观测关闭或数据缺失不能从没有 append 单独判定。
+
+未记录短记、问题、修正理由、对话或模型正文。结构化事件仍包含时间、行为类别和本地编号，应保存在受控目录。业务数据库中的审计、历史和回执保持原有职责，不依赖追踪文件恢复。
+
+## 本轮现场基线
+
+旧版 05e0b53 的脱敏日志 2026-12-14 22:01:56 至 22:53:11，626 行。51 次检查中 46 次无候选，2 次未空闲，2 次关注 keep，1 次唤醒 rest。没有出现联系提议、WARN、ERROR、CRITICAL 或 SQLite 5。仅对齐本次 wake/149 的三条观测，提交成功，note_len=68，42 条曝光中 5 条确认正文、1 条未曝光、36 条未知。无法确认是否保留私人思考。该样本不用于断言主动意愿、观测改进幅度或数据库竞争已经消失。

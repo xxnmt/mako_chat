@@ -3575,6 +3575,16 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     const QString observationId = observeWake
         ? WakeObservation::request(id, version, payload, messages, wakeExposure ? &*wakeExposure : nullptr)
         : QString();
+    if (observeWake && !observationId.isEmpty()) {
+        const auto visible=thoughtBinding.value("visible").toObject();
+        for (const auto &item:visible) {
+            const auto row=item.toObject();
+            if (row["kind"]=="thought_session" && row["id"].toInteger()>0)
+                WakeObservation::detail::recorder().push({{"phase","thought"},{"event","request_bound"},
+                    {"wake_id",id},{"wake_version",version},{"response_id",observationId},
+                    {"session_id",row["id"].toInteger()}});
+        }
+    }
     auto *reply = m_extractManager->post(req,payload);
     ++m_modelRequestCount;
     m_privateReviewReply = reply;

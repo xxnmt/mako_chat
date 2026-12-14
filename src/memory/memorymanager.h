@@ -838,7 +838,7 @@ private:
     bool m_thoughtSchema = false;
     bool migrateThoughtSessions();
     bool appendWakeThought(qlonglong wake, int version, const QString &choice,
-                           const QString &note, const QJsonObject &draft);
+                           const QString &note, const QJsonObject &draft, QJsonObject *trace);
     QJsonObject applyActivityActionImpl(const QString &ref, int expectedVersion, const QString &action,
                                         int afterMinutes, const QString &reason, QString *error,
                                         bool inTransaction);

@@ -100,7 +100,7 @@ QString settingHelp(const Field &field)
         {"conversation.input_pause_ms", "同一会话、发送者和引用目标的连续输入可一起回答。每条新输入重新计时，从第一条起最多等待 6 秒。0 表示逐条处理。"},
         {"logging.separate_runs", "开启后每次运行生成独立文件。关闭后按本地日期追加，跨午夜自动换文件。"},
         {"memory.debug_full_logs", "另存原始运行日志，含对话、模型请求和私人记忆，仅供本地查阅。默认关闭。关闭后停止写入原始文件，已有文件保留。脱敏日志始终开启。"},
-        {"logging.wake_observation", "额外记录自主唤醒的请求指纹、证据引用、决策及提交结果，不记录正文。默认关闭。建议空闲时切换，以免一轮记录不完整。文件在 app_data/observability/wake_observation.jsonl，独立于日志目录。环境变量 MAKO_WAKE_OBSERVE 为 0 或 1 时优先。"},
+        {"logging.wake_observation", "按启动记录脱敏运行事件、自主唤醒、思考接续和行动结果，不含正文。默认关闭。建议空闲时切换。文件在日志目录的 trace 子目录，MAKO_WAKE_OBSERVE_PATH 可指定文件。环境变量 MAKO_WAKE_OBSERVE 为 0 或 1 时优先。"},
         {"cognition.open_wake.enabled", "允许系统按计划创建内部唤醒（OpenWake）。关闭后不再创建新的唤醒；已有的提醒、回顾和主动联系仍按各自开关执行。"},
         {"cognition.open_wake.allow_contact", "允许内部唤醒在符合条件时主动联系主人。与启用唤醒独立：只开启唤醒、不开启此项时，唤醒只做内部回顾。"},
         {"cognition.open_wake.max_per_day", "0 停止 OpenWake 领取。正值同时受每日共享额度与共享预算占比限制。"},
@@ -857,7 +857,7 @@ QList<Page> pages()
                 field("logging.directory", "日志文件夹", "", "log_directory"),
                 field("logging.separate_runs", "每次启动单独创建日志", true, "bool"),
                 field("memory.debug_full_logs", "另存私人原始日志（含对话与模型请求）", false, "bool"),
-                field("logging.wake_observation", "记录 OpenWake 自主唤醒观测", false, "bool"),
+                field("logging.wake_observation", "记录运行追踪与 OpenWake 观测", false, "bool"),
             }},
         }},
         {"时间与状态", "设置昼夜切换与桌宠状态持续时间。", "setting.json", {

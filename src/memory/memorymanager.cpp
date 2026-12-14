@@ -6963,7 +6963,9 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
     if (!q.exec()) return fail(QStringLiteral("db_error"));
     if (q.numRowsAffected() != 1) return fail(QStringLiteral("cas_conflict"));
     // 成功提交（rest 与 reflect 都算成功）时清掉该 wake 的失败记录。
-    if (!thoughtDraft.isEmpty() && !appendWakeThought(id, version, decision, trimmedNote, thoughtDraft))
+    QJsonObject thoughtTrace;
+    if (!thoughtDraft.isEmpty() && !appendWakeThought(id, version, decision, trimmedNote, thoughtDraft,
+            WakeObservation::enabled() ? &thoughtTrace : nullptr))
         return fail(QStringLiteral("db_error"));
     q.prepare(QStringLiteral(
         "DELETE FROM review_failure WHERE source_kind='open_wake' AND source_ref IN (?,?)"));
@@ -6972,8 +6974,10 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
     if (!q.exec()) return fail(QStringLiteral("db_error"));
     if (!m_db.commit()) return fail(QStringLiteral("db_error"));
     rollback.dismiss();
-    if (WakeObservation::enabled())
+    if (WakeObservation::enabled()) {
+        WakeObservation::thoughtCommitted(id,version,thoughtTrace);
         WakeObservation::terminal(id, version, "committed", decision, trimmedNote.size());
+    }
     if (changesActivity && action == "abandon")
         bumpActionContextEpoch(QStringLiteral("activity_abandoned"));
     qInfo() << "[OpenWake] finished id=" << id << "decision=" << decision
@@ -8007,7 +8011,9 @@ bool MemoryManager::finishOpenWakeWithActivity(qlonglong id, int version,
     q.addBindValue(scope);
     if (!q.exec()) return fail(QStringLiteral("db_error"));
     if (q.numRowsAffected() != 1) return fail(QStringLiteral("cas_conflict"));
-    if (!thoughtDraft.isEmpty() && !appendWakeThought(id, version, decision, trimmedNote, thoughtDraft))
+    QJsonObject thoughtTrace;
+    if (!thoughtDraft.isEmpty() && !appendWakeThought(id, version, decision, trimmedNote, thoughtDraft,
+            WakeObservation::enabled() ? &thoughtTrace : nullptr))
         return fail(QStringLiteral("db_error"));
     q.prepare(QStringLiteral(
         "DELETE FROM review_failure WHERE source_kind='open_wake' AND source_ref IN (?,?)"));
@@ -8020,8 +8026,10 @@ bool MemoryManager::finishOpenWakeWithActivity(qlonglong id, int version,
         return fail(loadError.isEmpty() ? QStringLiteral("db_error") : loadError);
     if (!m_db.commit()) return fail(QStringLiteral("db_error"));
     rollback.dismiss();
-    if (WakeObservation::enabled())
+    if (WakeObservation::enabled()) {
+        WakeObservation::thoughtCommitted(id,version,thoughtTrace);
         WakeObservation::terminal(id, version, "committed", decision, trimmedNote.size(), activityId);
+    }
     if (result) {
         *result = view;
         result->insert(QStringLiteral("decision"), decision);

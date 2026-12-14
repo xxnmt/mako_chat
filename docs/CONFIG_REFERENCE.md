@@ -403,4 +403,4 @@ QQ 群与私聊账号分别使用权限表。群的「允许记录」指长期�
 - `diagnostic/` 默认写入。仅输出允许的模块、事件、枚举、数量、时长、引用与匿名关联号。未识别的自由文本保留级别、序号、长度或调用位置，部分未知原因以匿名码表示。Qt 控制台使用同一脱敏消息。匿名代号依赖本地 `app_data/.diagnostic-salt`，不要分享该文件。时间与活动轨迹仍可能涉及隐私，外发前请检查。
 - `private/` 由原 `memory.debug_full_logs` 控制，默认关闭。开启后另存 Qt 原始事件并打开正文调试输出。过滤配置中的凭据和常见认证格式，文件仍属敏感资料。关闭不会删除已有文件。仅记录程序实际输出的内容，不录制全部网络流量。
 - `logging.separate_runs` 默认开启，每次运行新建带毫秒和随机后缀的文件。关闭则按本地日追加。两份文件同名，用 `run_log` 和 `seq` 配对，时间戳一致。原始事件可能跨多行。每条写入后立即 flush，不承诺断电持久性。
-- `logging.wake_observation` 默认关闭，保存后热更新，不改变唤醒计划、预算或联系权限。建议没有进行中的回顾时切换。进程环境变量 `MAKO_WAKE_OBSERVE=0/1` 优先。观测文件独立追加到 `app_data/observability/wake_observation.jsonl`，可用 `MAKO_WAKE_OBSERVE_PATH` 指定文件。首次产生事件后才创建文件，按 wake_id、wake_version 与诊断日志对应。关闭后已排队事件仍可能完成写入，进程中的写盘线程可保持待命。
+- `logging.wake_observation` 默认关闭，保存后热更新，不改变唤醒计划、预算或联系权限。建议没有进行中的回顾时切换。进程环境变量 `MAKO_WAKE_OBSERVE=0/1` 优先。运行追踪写入日志目录下的 `trace/trace_<启动时间>_<运行编号>.jsonl`，每次启动独立建档，可用 `MAKO_WAKE_OBSERVE_PATH` 指定文件。旧 `app_data/observability/wake_observation.jsonl` 不搬迁、不续写。通过 run_log 和 seq 关联诊断日志，通过 trace_id 关联带明确来源与版本的事件。详见 [运行追踪说明](RUNTIME_TRACE.md)。关闭后已排队事件仍可能完成写入，进程中的写盘线程可保持待命。

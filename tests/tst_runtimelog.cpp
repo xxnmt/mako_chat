@@ -16,6 +16,54 @@ class TestRuntimeLog : public QObject {
         return file.open(QIODevice::WriteOnly) && file.write(R"({"memory":{"debug_full_logs":true}})")>0;
     }
 private slots:
+    void sharedTrace()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto first=dir.filePath("logs"), second=dir.filePath("moved");
+        QJsonObject settings{{"logging",QJsonObject{{"wake_observation",true}}}};
+        RuntimeLog::start(dir.path());
+        QVERIFY(!QDir(first+"/trace").exists());
+        QVERIFY(RuntimeLog::applySettings(first,settings));
+        qInfo().noquote()<<"[Review] result kind=open_wake ref=wake/128 version=2 decision=rest stage=commit reason=-";
+        qInfo().noquote()<<"[Review] result kind=reflection ref=reflection/128 version=2 reason=PRIVATE_BODY";
+        qInfo().noquote()<<"[LLM][debug] PRIVATE_CHAT";
+        QVERIFY(RuntimeLog::applySettings(second,settings));
+        qInfo().noquote()<<"[Review] attempt kind=concern ref=concern/128 version=2 run_id=PRIVATE_RUN";
+        QVERIFY(RuntimeLog::applySettings(second,{}));
+        qInfo().noquote()<<"[Review] attempt kind=concern ref=concern/888 version=1";
+        RuntimeLog::stop();
+        QString run;
+        qint64 prev=0;
+        for (const auto &root:{first,second}) {
+            QDir traces(root+"/trace");
+            const auto names=traces.entryList({"trace_*.jsonl"});
+            QCOMPARE(names.size(),1);
+            QFile trace(traces.filePath(names.first()));
+            QVERIFY(trace.open(QIODevice::ReadOnly));
+            const auto bytes=trace.readAll();
+            QVERIFY(!bytes.contains("PRIVATE") && !bytes.contains("888 version") && !bytes.contains("concern/888"));
+            QFile diag(root+"/diagnostic/logs_"+names.first().mid(6).chopped(6)+".txt");
+            QVERIFY(diag.open(QIODevice::ReadOnly));
+            const auto diagnostics=diag.readAll();
+            QStringList ids;
+            for (const auto &line:bytes.split('\n')) {
+                if (line.isEmpty()) continue;
+                const auto row=QJsonDocument::fromJson(line).object();
+                const auto session=row["run_log"].toString();
+                if (run.isEmpty()) run=session;
+                QCOMPARE(session,run);
+                QCOMPARE(run.size(),12);
+                QCOMPARE(row["trace_seq"].toInteger(),++prev);
+                const auto prefix="run_log="+run+" seq="+QString::number(row["seq"].toInteger())+" ";
+                QVERIFY(diagnostics.contains(prefix.toUtf8()));
+                ids<<row["trace_id"].toString();
+            }
+            if (root==first) QCOMPARE(ids,QStringList({"wake:128:2","reflection:128:2"}));
+            else QCOMPARE(ids,QStringList({"concern:128:2"}));
+        }
+    }
+
     void pairedPrivacyAndLiveSwitch()
     {
         QTemporaryDir root;
@@ -229,6 +277,8 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     const auto args = app.arguments();
+    qunsetenv("MAKO_WAKE_OBSERVE");
+    qunsetenv("MAKO_WAKE_OBSERVE_PATH");
     if (args.size()==3 && args[1]=="--child-log") {
         RuntimeLog::start(args[2]);
         qInfo() << "last-before-termination";

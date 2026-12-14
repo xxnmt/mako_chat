@@ -18,7 +18,7 @@
 #include <QMessageAuthenticationCode>
 #include <QRegularExpression>
 #include <QSet>
-#include "wakeobservationconfig.h"
+#include "wakeobservation.h"
 #include <QUuid>
 #include <cstdio>
 #include <memory>
@@ -66,6 +66,7 @@ bool openFile(Sink &s, const QString &directory, bool separate, QDate date, QStr
     s.raw = std::move(raw);
     s.file = std::move(file);
     s.directory = directory;
+    WakeObservation::detail::recorder().configureRun(directory,s.sessionName);
     s.date = date;
     s.separate = separate;
     return true;
@@ -241,6 +242,40 @@ QString protect(const Sink &s, QString message)
     return message;
 }
 
+// Only the diagnostic allowlist's output crosses this boundary. No free text,
+// console lines or arbitrary module names are forwarded to the trace.
+void traceEvent(const QString &safe, quint64 sequence)
+{
+    const auto module=safe.section(']',0,0).mid(1);
+    static const QSet<QString> modules{"RuntimeLog","Wake","Review","Reflection","Concern",
+        "Contact","Activity","Attention","Cognition","Cognitive","ProactiveExpression",
+        "Semantic","ActionCommitter","Outbox","Delivery","Receipt","Reply","MemoryTool",
+        "SessionRouter","Conversation","Timing","Proposal","Share","WakeObservation"};
+    if (!modules.contains(module) || safe.contains(" redacted ")) return;
+    QJsonObject fields;
+    QJsonArray refs;
+    const auto parts=safe.split(' ',Qt::SkipEmptyParts);
+    for (const auto &part:parts) {
+        const auto pos=part.indexOf('=');
+        if (pos<=0) continue;
+        const auto key=part.left(pos), value=part.mid(pos+1);
+        if (key=="evidence_ref") refs.append(value);
+        else if (key!="site") fields[key]=value;
+    }
+    if (fields.isEmpty()) return;
+    if (!refs.isEmpty()) fields["evidence_refs"]=refs;
+    QJsonObject row{{"phase","diagnostic"},{"module",module},{"seq",qint64(sequence)},{"fields",fields}};
+    const auto ref=fields["ref"].toString();
+    static const QRegularExpression source(R"(^(wake|reflection|concern|activity|thought)/([1-9][0-9]*)(?:[:@]([1-9][0-9]*))?$)");
+    const auto match=source.match(ref);
+    const auto version=fields["version"].toString();
+    if (match.hasMatch() && version.toInt()>0 && (match.captured(3).isEmpty() || match.captured(3)==version))
+        row["trace_id"]=match.captured(1)+":"+match.captured(2)+":"+version;
+    else if (fields["run_id"].toString().startsWith("anon_"))
+        row["trace_id"]=fields["run_id"];
+    WakeObservation::detail::recorder().push(row);
+}
+
 void handle(QtMsgType type, const QMessageLogContext &context, const QString &message)
 {
     auto &s = sink();
@@ -268,6 +303,7 @@ void handle(QtMsgType type, const QMessageLogContext &context, const QString &me
             };
             write(*s.file,safe);
             if (s.raw) write(*s.raw,raw);
+            if (WakeObservation::enabled()) traceEvent(safe,s.sequence);
             console = safe;
         } else console = diagnostic(s,message,context);
         previous = s.previous;
@@ -289,6 +325,7 @@ bool RuntimeLog::configure(const QString &directory, bool separateRuns, QString 
 bool RuntimeLog::applySettings(const QString &directory, const QJsonObject &settings, QString *error)
 {
     auto &s=sink();
+    WakeObservation::configured.store(settings["logging"].toObject()["wake_observation"].toBool(false));
     const bool full=settings["memory"].toObject()["debug_full_logs"].toBool(false);
     const bool separate=settings["logging"].toObject()["separate_runs"].toBool(true);
     const auto api=settings["api"].toObject();
@@ -336,7 +373,6 @@ void RuntimeLog::start(const QString &appData)
             std::fprintf(stderr,"[RuntimeLog] identity aliases limited to this run\n");
     }
     const auto logging=settings["logging"].toObject();
-    WakeObservation::configured.store(logging["wake_observation"].toBool(false));
     s.sessionName = "logs_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz") + "_" +
                     QUuid::createUuid().toString(QUuid::Id128).left(12) + ".txt";
     const auto standard = QDir(appData).filePath("logs");
@@ -379,6 +415,7 @@ void RuntimeLog::stop()
     auto &s = sink();
     QMutexLocker lock(&s.mutex);
     qInstallMessageHandler(s.previous);
+    WakeObservation::detail::recorder().stop();
     s.file.reset();
     s.raw.reset();
     s.secrets.clear();
