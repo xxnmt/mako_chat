@@ -5849,6 +5849,14 @@ void MemoryManager::initDatabase(const QString &dbFilePath, const QString &conne
         // 关注了结的独立流水（v22 的补充表）。与 reflection_change（回顾链修订）分开：
         // 前者由正常对话写回，后者由私下回顾写，共用 turn 主键会互相覆盖。
         // 用 IF NOT EXISTS 幂等补表，不改变结构版本号，旧库升级与新库初始化走同一句。
+        if (currentVersion == 33 && qEnvironmentVariableIntValue("MAKO_THOUGHT_SESSIONS") == 1) {
+            if (!migrateThoughtSessions()) {
+                m_db.rollback();
+                qWarning() << "[MemoryManager] thought_migration_failed";
+                return;
+            }
+            currentVersion = 34;
+        }
         if (!query.exec("CREATE TABLE IF NOT EXISTS concern_resolution(id INTEGER PRIMARY KEY AUTOINCREMENT,"
                         "turn INTEGER NOT NULL,prior_turn INTEGER NOT NULL UNIQUE,"
                         "action TEXT NOT NULL,kind TEXT NOT NULL,"
@@ -5858,6 +5866,7 @@ void MemoryManager::initDatabase(const QString &dbFilePath, const QString &conne
                            "BEGIN DELETE FROM concern_resolution WHERE prior_turn=OLD.turn_id; END"))
             throw query.lastError();
         if (!m_db.commit()) throw m_db.lastError();
+        m_thoughtSchema = currentVersion == 34;
         qDebug()<<"[MemoryManager]数据库初始化完成,结构版本为:"<<currentVersion;
     }
     catch(const QSqlError &error){
@@ -6877,7 +6886,8 @@ QJsonObject MemoryManager::claimOpenWake(int dailyLimit, int cooldownSeconds,
 
 bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &decision,
                                    const QString &note, const QJsonObject &intent,
-                                   int nextWakeMinutes, QString *error, const QJsonObject &activityAction)
+                                   int nextWakeMinutes, QString *error, const QJsonObject &activityAction,
+                                   const QJsonObject &thoughtDraft)
 {
     if (error) error->clear();
     const auto fail = [error, id, version, &decision](const QString &code) {
@@ -6930,7 +6940,8 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
         "finished_at=?,lease_until=NULL,next_due_at=? "
         "WHERE id=? AND version=? AND state='running'"));
     q.addBindValue(decision);
-    q.addBindValue(trimmedNote);
+    // 私人思考和被拒草稿均不经兼容 note 重新暴露。
+    q.addBindValue(thoughtDraft.isEmpty() ? trimmedNote : QString());
     q.addBindValue(intentJson);
     q.addBindValue(now);
     q.addBindValue(nextDue);
@@ -6950,6 +6961,8 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
     if (!q.exec()) return fail(QStringLiteral("db_error"));
     if (q.numRowsAffected() != 1) return fail(QStringLiteral("cas_conflict"));
     // 成功提交（rest 与 reflect 都算成功）时清掉该 wake 的失败记录。
+    if (!thoughtDraft.isEmpty() && !appendWakeThought(id, version, decision, trimmedNote, thoughtDraft))
+        return fail(QStringLiteral("db_error"));
     q.prepare(QStringLiteral(
         "DELETE FROM review_failure WHERE source_kind='open_wake' AND source_ref IN (?,?)"));
     q.addBindValue(QStringLiteral("wake/%1:%2").arg(id).arg(version));
@@ -7871,7 +7884,8 @@ bool MemoryManager::finishOpenWakeWithActivity(qlonglong id, int version,
                                                const QString &decision, const QString &note,
                                                const QJsonObject &intent, int nextWakeMinutes,
                                                const QJsonObject &activityProposal,
-                                               QJsonObject *result, QString *error)
+                                               QJsonObject *result, QString *error,
+                                               const QJsonObject &thoughtDraft)
 {
     if (result) *result = QJsonObject{};
     if (error) error->clear();
@@ -7970,7 +7984,8 @@ bool MemoryManager::finishOpenWakeWithActivity(qlonglong id, int version,
         "finished_at=?,lease_until=NULL,next_due_at=? "
         "WHERE id=? AND version=? AND state='running'"));
     q.addBindValue(decision);
-    q.addBindValue(trimmedNote);
+    // 私人思考和被拒草稿均不经兼容 note 重新暴露。
+    q.addBindValue(thoughtDraft.isEmpty() ? trimmedNote : QString());
     q.addBindValue(intentJson);
     q.addBindValue(now);
     q.addBindValue(nextDue);
@@ -7990,6 +8005,8 @@ bool MemoryManager::finishOpenWakeWithActivity(qlonglong id, int version,
     q.addBindValue(scope);
     if (!q.exec()) return fail(QStringLiteral("db_error"));
     if (q.numRowsAffected() != 1) return fail(QStringLiteral("cas_conflict"));
+    if (!thoughtDraft.isEmpty() && !appendWakeThought(id, version, decision, trimmedNote, thoughtDraft))
+        return fail(QStringLiteral("db_error"));
     q.prepare(QStringLiteral(
         "DELETE FROM review_failure WHERE source_kind='open_wake' AND source_ref IN (?,?)"));
     q.addBindValue(QStringLiteral("wake/%1:%2").arg(id).arg(version));

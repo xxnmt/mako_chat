@@ -3177,6 +3177,30 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     }
     // 内部排序/匹配字段不进模型上下文，避免模型把它当成置信度依据。
     QJsonObject modelThread=thread;
+    const bool thoughtEnabled = kind=="open_wake" && m_memoryManager
+        && thread["origin"].toObject()["scope"]=="owner" && m_memoryManager->thoughtSessionsEnabled();
+    if (kind=="open_wake") {
+        // Recheck source and permissions after queueing.
+        auto notes=modelThread.value("recent_open_wake_notes").toArray();
+        for (int i=notes.size()-1;i>=0;--i) {
+            if (!notes.at(i).toObject()["ref"].toString().startsWith("thought_session/")) continue;
+            if (!thoughtEnabled || !m_memoryManager->openWakeInputs().contains(notes.at(i))) {
+                notes.removeAt(i);
+                modelThread["recent_open_wake_notes"]=notes;
+            }
+        }
+    }
+    if (thoughtEnabled) {
+        instruction += QStringLiteral(
+            "\n可选私人短记：仅当你愿意留给以后再想时，复用 note（≤240字），另附 thought 对象。"
+            "不必每次保留，不要求行动或结论，不写推理过程。过去的短记是当时想法，不能证明外部事实，最新更正优先。"
+            "thought 字段：retain=true，process_kind=intent|decision，formation_mode=direct|inductive|derived|hypothesis|unknown，"
+            "uncertain 布尔值，disposition=open|continue|paused|closed，open_question 可选≤120字。"
+            "refs 数组只填 current_understanding 中实际依据的 self_report 的 source/N，直接依据至少一条，归纳列全且至少两条。"
+            "自发想法可用 hypothesis 和空数组，未知用 unknown 和空数组，两者 uncertain=true。"
+            "接续时 previous 填 recent_open_wake_notes 内的 thought_session/N:1，relation=continue|refine|correct|pause|close，"
+            "附简短 reason≤120字。derived 必须有前序，暂停和结束前序分别用 pause 和 close。");
+    }
     modelThread.remove(QStringLiteral("prior_reason"));
     modelThread.remove(QStringLiteral("concern_matches"));
     // 来源会话是服务端内部定位键；快照已经用它取数，模型上下文里仍旧剥掉。
@@ -3536,6 +3560,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                      {"reasoning_effort", "minimal"},
                      {"max_tokens", 4096}};
     const auto payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    const auto thoughtBinding = thoughtEnabled
+        ? m_memoryManager->bindWakeThought(thread, messages, m_reviewPersona.revision) : QJsonObject{};
     const QString observationId = observeWake
         ? WakeObservation::request(id, version, payload, messages, wakeExposure ? &*wakeExposure : nullptr)
         : QString();
@@ -3543,7 +3569,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     ++m_modelRequestCount;
     m_privateReviewReply = reply;
     connect(reply,&QNetworkReply::finished,this,
-            [this, reply, id, version, thread, observationId, generation = m_reviewGeneration,
+            [this, reply, id, version, thread, observationId, thoughtBinding, generation = m_reviewGeneration,
              personaRevision = m_reviewPersona.revision] {
         reply->deleteLater();
         if (reply != m_privateReviewReply || generation != m_reviewGeneration) {
@@ -3657,6 +3683,21 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         // Bind the accepted output to the persona used in the actual generation.
         // Never accept a revision supplied by the model or sampled at commit time.
         proposal.insert(QStringLiteral("_persona_revision"), personaRevision);
+        proposal.remove("_thought_draft");
+        if (kind=="open_wake") {
+            const auto spec=proposal.take("thought");
+            if (!thoughtBinding.isEmpty() && !spec.isUndefined()
+                && spec.toObject().value("retain")!=QJsonValue(false)) {
+                auto draft=thoughtBinding;
+                draft.insert("spec",spec);
+                draft.insert("raw",proposal.value("decision"));
+                draft.insert("formed",QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+                proposal.insert("_thought_draft",draft);
+            } else if (thoughtBinding["private_context"].toBool()) {
+                // Avoid copying a paraphrase into ordinary wake history.
+                proposal.insert("_thought_draft",QJsonObject{{"private_context",true}});
+            }
+        }
         finalizePrivateReview(id,version,thread,proposal,error);
     });
 

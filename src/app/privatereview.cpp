@@ -809,7 +809,7 @@ WakeResult PrivateReview::wakeOpenWake(const OpenWakeConfig &openWake, int daily
     context.insert(QStringLiteral("trigger"), QStringLiteral("due"));
     context.insert(QStringLiteral("time_context"), openWakeTimeContext(store, options));
     context.insert(QStringLiteral("recent_open_wake_notes"),
-                   store.recentOpenWakeNotes(2, QStringLiteral("owner")));
+                   store.openWakeInputs());
     QJsonArray pausedActivities;
     if (context.value("private_writing").toBool()) {
         for (const auto &entry : store.currentActivitiesUnified(8)) {
@@ -1823,13 +1823,14 @@ void PrivateReview::receiveOpenWake(const Attempt &attempt, const QJsonObject &p
     const QJsonObject intent{{QStringLiteral("mode"), QStringLiteral("after")},
                              {QStringLiteral("requested_after_minutes"), requestedMinutes},
                              {QStringLiteral("after_minutes"), effectiveMinutes}};
+    const auto draft = proposal.value("_thought_draft").toObject();
     QString commitError;
     if (decision == QStringLiteral("start_activity")) {
         // R12-1b：同一事务创建 internal 活动 + 完成 open_wake + 更新调度；失败整体回滚。
         QJsonObject activityResult;
         if (store.finishOpenWakeWithActivity(id, version, decision, note, intent,
                                              effectiveMinutes, startActivityProposal,
-                                             &activityResult, &commitError)) {
+                                             &activityResult, &commitError, draft)) {
             store.clearReviewFailure(QStringLiteral("open_wake"), ref);
             const qint64 nextDue = activityResult.value(QStringLiteral("next_due_at")).toInteger();
             qInfo().noquote()
@@ -1854,7 +1855,7 @@ void PrivateReview::receiveOpenWake(const Attempt &attempt, const QJsonObject &p
         logResult(decision, QStringLiteral("commit"), reason);
         return;
     }
-    if (store.finishOpenWake(id, version, decision, note, intent, effectiveMinutes, &commitError, activityAction)) {
+    if (store.finishOpenWake(id, version, decision, note, intent, effectiveMinutes, &commitError, activityAction, draft)) {
         store.clearReviewFailure(QStringLiteral("open_wake"), ref);
         const qint64 nextDue = QDateTime::currentSecsSinceEpoch() + qint64(effectiveMinutes) * 60;
         qInfo().noquote()

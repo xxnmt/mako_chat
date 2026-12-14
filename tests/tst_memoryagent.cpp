@@ -5481,6 +5481,252 @@ private slots:
 
     // 2) reflect 的 note 成为可读的内部记录，但不做 UserStatement、不写用户行；
     //    下一轮不会立即重领（finish 已更新 next_due）。
+    void thoughtTransaction_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        for (const char *s : {"activity","activity_failure","failure","rest","invalid","wrong_kind",
+                              "unauthorized","stale","cancel","source","correction","source_deleted","forged",
+                              "missing","decline","contact_denied","privacy","wrong_run","late_correction"})
+            QTest::newRow(s)<<QString(s);
+    }
+
+    void thoughtTransaction()
+    {
+        QFETCH(QString,scenario);
+        const auto flag=qgetenv("MAKO_THOUGHT_SESSIONS");
+        auto restore=qScopeGuard([&]{ qputenv("MAKO_THOUGHT_SESSIONS",flag); });
+        qputenv("MAKO_THOUGHT_SESSIONS","1");
+        OpenWakeConfigGuard config;
+        QVERIFY(config.write(openWakeTestJson(true,30,0,100),{{"private_writing",true}},40));
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path=dir.filePath("transaction.db");
+        MemoryManager db(path);
+        RawSqlConnection raw(path,"source");
+        QVERIFY(raw.open());
+        const bool direct=QStringList{"source","correction","source_deleted","late_correction"}.contains(scenario);
+        auto addReport=[&](int version) {
+            RequestMeta meta;
+            meta.channel=Channel::kPet; meta.sessionId=Channel::kDefaultSession;
+            meta.subject="user"; meta.turnKind="reply";
+            meta.eventId=meta.runId=QString("clock-%1").arg(version);
+            meta.receivedAtUtc=QDateTime::currentDateTimeUtc();
+            const auto text=QString("synthetic-owner-%1").arg(version);
+            const auto turn=db.recordInput(text,meta,true);
+            return turn>0 && db.recordQuiet(turn,"close")
+                && raw.exec(QString("INSERT INTO matter_revision(matter,version,source,topic,status,quote,kind,understanding) "
+                                    "SELECT 'clock',%1,id,'clock','active',input,'self_report',input FROM cognitive_source "
+                                    "WHERE event='clock-%1'").arg(version));
+        };
+        if (direct) QVERIFY(addReport(1));
+        QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+        PrivateReview review(db);
+        QSignalSpy requested(&review,&PrivateReview::requested);
+        const auto wake=review.wake(40,0,ConfigManager::instance().getOpenWakeConfig());
+        QVERIFY2(wake.started,qPrintable(wake.reason));
+        QCOMPARE(wake.kind,QString("open_wake"));
+        const auto job=requested.first();
+        const auto id=job[0].toLongLong();
+        const int version=job[1].toInt();
+        const auto thread=job[2].toJsonObject();
+        const bool activity=scenario.startsWith("activity");
+        const auto decision=activity?"start_activity":scenario=="rest"?"rest":scenario=="contact_denied"?"contact":"reflect";
+        auto answer=openWakeProposal({},decision,"private-thought");
+        if (activity) answer["start_activity"]=QJsonObject{{"interest","rain"},{"goal","story"},{"initial_review_after_minutes",60}};
+        if (scenario=="contact_denied") answer["contact"]=QJsonObject{{"timing","now"},{"topic","test"}};
+        QJsonObject spec{{"retain",true},{"process_kind","intent"},{"disposition","open"},
+                         {"formation_mode","hypothesis"},{"uncertain",true},{"refs",QJsonArray{}}};
+        if (direct || scenario=="wrong_kind" || scenario=="invalid") {
+            spec["formation_mode"]="direct";
+            spec["refs"]=QJsonArray{direct?"source/1":scenario=="wrong_kind"?"chat/1":"source/999"};
+        }
+        if (scenario=="decline") spec["retain"]=false;
+        if (scenario=="forged") answer["_thought_draft"]=spec;
+        else if (scenario!="missing") answer["thought"]=spec;
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server,bodies,[&](int){return QString::fromUtf8(QJsonDocument(answer).toJson());});
+        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        model.setCognitiveContextActualEnabled(true);
+        QSignalSpy done(&model,&LLMService::privateReviewFinished);
+        model.requestPrivateReview(id,version,thread);
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,8000);
+        QCOMPARE(bodies.size(),1);
+        if (direct) QVERIFY(bodies[0].contains("synthetic-owner-1"));
+        auto proposal=done.first()[2].toJsonObject();
+        QVERIFY(done.first()[3].toString().isEmpty());
+        const bool failure=scenario.endsWith("failure");
+        if (failure)
+            QVERIFY(raw.exec("CREATE TRIGGER fail_insert BEFORE INSERT ON thought_session BEGIN SELECT RAISE(ABORT,'injected'); END"));
+        if (scenario=="cancel") QVERIFY(db.cancelOpenWake(id,version,"interrupted"));
+        if (scenario=="unauthorized") qputenv("MAKO_THOUGHT_SESSIONS","0");
+        if (scenario=="stale") db.bumpActionContextEpoch("test");
+        if (scenario=="late_correction") QVERIFY(addReport(2));
+        if (scenario=="wrong_run") {
+            auto draft=proposal["_thought_draft"].toObject();
+            auto origin=draft["origin"].toObject();
+            origin["run_id"]="another";
+            draft["origin"]=origin;
+            proposal["_thought_draft"]=draft;
+        }
+        review.receive(id,version,proposal,{});
+        const bool saved=QStringList{"rest","activity","source","source_deleted","correction","privacy","contact_denied"}.contains(scenario);
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_session"),saved?1:0);
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM open_wake WHERE state='committed'"),failure||scenario=="cancel"?0:1);
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM internal_activity"),scenario=="activity"?1:0);
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),0);
+        if (scenario=="contact_denied")
+            QCOMPARE(textMemorySql("SELECT raw_choice||':'||final_choice FROM thought_session"),QString("contact:reflect"));
+        if (scenario=="missing" || scenario=="decline" || scenario=="forged")
+            QCOMPARE(db.recentOpenWakeNotes().size(),1);
+        else QVERIFY(db.recentOpenWakeNotes().isEmpty());
+        if (saved) QCOMPARE(db.openWakeInputs().size(),1);
+        if (scenario=="source_deleted") QVERIFY(raw.exec("DELETE FROM chat_history"));
+        if (scenario=="correction") QVERIFY(addReport(2));
+        if (scenario=="privacy") {
+            QString error;
+            QVERIFY(ConfigManager::instance().writeConfigDocument("setting.json",
+                R"({"memory":{"long_term_memory_enabled":false}})",&error));
+        }
+        if (scenario=="source_deleted" || scenario=="correction" || scenario=="privacy")
+            QVERIFY(db.openWakeInputs().isEmpty());
+    }
+
+    void thoughtAcrossRestart_data()
+    {
+        QTest::addColumn<bool>("observe");
+        QTest::newRow("off") << false;
+        QTest::newRow("on") << true;
+        QTest::newRow("revoked") << false;
+        QTest::newRow("real") << false;
+    }
+
+    void thoughtAcrossRestart()
+    {
+        QFETCH(bool,observe);
+        const bool real=QByteArray(QTest::currentDataTag())=="real";
+        const bool revoke=QByteArray(QTest::currentDataTag())=="revoked";
+        const auto key=qEnvironmentVariable("MAKO_R12_ACCEPTANCE_KEY");
+        const auto url=qEnvironmentVariable("MAKO_R12_ACCEPTANCE_URL");
+        if (real && (key.isEmpty() || url.isEmpty())) QSKIP("isolated real model opt-in");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto flag=qgetenv("MAKO_THOUGHT_SESSIONS"), obs=qgetenv("MAKO_WAKE_OBSERVE");
+        const auto dest=qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        auto cleanup=qScopeGuard([&]{
+            if (observe) WakeObservation::detail::recorder().stop();
+            qputenv("MAKO_WAKE_OBSERVE_PATH",dest);
+            qputenv("MAKO_WAKE_OBSERVE",obs);
+            qputenv("MAKO_THOUGHT_SESSIONS",flag);
+        });
+        const auto observation=dir.filePath("test.jsonl");
+        qputenv("MAKO_WAKE_OBSERVE_PATH",observation.toUtf8());
+        qputenv("MAKO_WAKE_OBSERVE",observe?"1":"0");
+        qputenv("MAKO_THOUGHT_SESSIONS","1");
+        OpenWakeConfigGuard config;
+        QVERIFY(config.write(openWakeTestJson(true,30,0,100),{},40));
+        const auto path=dir.filePath("continuity.db");
+        const auto question=QStringLiteral("synthetic-unresolved-731");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        QJsonObject reply;
+        serveCompletions(server,bodies,[&](int) {
+            return QString::fromUtf8(QJsonDocument(reply).toJson(QJsonDocument::Compact));
+        });
+        for (int step=0;step<((real||revoke)?2:7);++step) {
+            MemoryManager db(path);
+            QVERIFY(db.thoughtSessionsEnabled());
+            QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+            RawSqlConnection raw(path,"step");
+            QVERIFY(raw.open());
+            QVERIFY(raw.exec("UPDATE open_wake_state SET next_due_at=unixepoch()-1"));
+            QVERIFY(raw.exec("UPDATE thought_review_log SET started_at=unixepoch()-120"));
+            PrivateReview review(db);
+            QSignalSpy requested(&review,&PrivateReview::requested);
+            auto wake=review.wake(40,0,ConfigManager::instance().getOpenWakeConfig());
+            QVERIFY2(wake.started,qPrintable(wake.reason));
+            QCOMPARE(wake.kind,QString("open_wake"));
+            auto job=requested.first();
+            const auto thread=job[2].toJsonObject();
+            const auto notes=thread["recent_open_wake_notes"].toArray();
+            QVERIFY(notes.size()<=2);
+            reply=openWakeProposal({}, "reflect",QString("ordinary-%1").arg(step));
+            QJsonObject thought{{"retain",true},{"formation_mode","hypothesis"},{"uncertain",true},
+                {"refs",QJsonArray{}},{"process_kind","intent"},{"disposition","open"},{"open_question",question}};
+            if (step==0) {
+                reply["note"]="private-seed-731";
+                reply["thought"]=thought;
+            } else if (step==4 || step==5) {
+                const auto previous=notes.last().toObject()["ref"].toString();
+                QCOMPARE(previous,QString("thought_session/%1:1").arg(step-3));
+                thought["previous"]=previous;
+                thought["formation_mode"]="derived";
+                thought["relation"]=step==4?"correct":"close";
+                thought["reason"]="new interpretation";
+                thought["disposition"]=step==4?"continue":"closed";
+                reply["note"]=step==4?"revised-731":"closed-731";
+                reply["thought"]=thought;
+            }
+            const bool live=real && step==1;
+            if (step==1 && revoke) qputenv("MAKO_THOUGHT_SESSIONS","0");
+            if (step==2) reply["note"]="echo-731";
+            LLMService model(live?key:QString("test"),nullptr,live?QUrl(url):QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+            model.setMemoryManager(&db);
+            model.setCognitiveContextActualEnabled(true);
+            QSignalSpy finished(&model,&LLMService::privateReviewFinished);
+            model.requestPrivateReview(job[0].toLongLong(),job[1].toInt(),thread);
+            QTRY_COMPARE_WITH_TIMEOUT(finished.size(),1,(live?45000:8000));
+            if (live) {
+                const auto answer=finished.first();
+                QVERIFY(answer[3].toString().isEmpty());
+                review.receive(job[0].toLongLong(),job[1].toInt(),answer[2].toJsonObject(),{});
+                QCOMPARE(scalarMemorySql("SELECT count(*) FROM cognitive_audit WHERE kind='thought_read'"),1);
+                QCOMPARE(scalarMemorySql("SELECT count(*) FROM open_wake WHERE state='committed'"),2);
+                QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),0);
+                qInfo()<<"STAGE1_PROVIDER sessions"<<scalarMemorySql("SELECT count(*) FROM thought_session");
+                continue;
+            }
+            QCOMPARE(bodies.size(),step+1);
+            const auto body=bodies.last();
+            if (revoke && step==1) {
+                QVERIFY(!body.contains("-731"));
+                QVERIFY(!body.contains("可选私人短记"));
+                continue;
+            }
+            QVERIFY(body.contains("可选私人短记"));
+            QCOMPARE(body.contains("private-seed-731"),step>0 && step<=4);
+            QCOMPARE(body.contains("revised-731"),step==5);
+            QCOMPARE(body.contains(question.toUtf8()),step>=1 && step<=5);
+            const auto result=finished.first();
+            QVERIFY(result[3].toString().isEmpty());
+            review.receive(job[0].toLongLong(),job[1].toInt(),result[2].toJsonObject(),{});
+            review.receive(job[0].toLongLong(),job[1].toInt(),result[2].toJsonObject(),{});
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM open_wake WHERE state='committed'"),step+1);
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_session"),step<4?1:step==4?2:3);
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_link"),step<4?0:step==4?1:2);
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),0);
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM cognitive_audit WHERE kind='thought_use'"),step<4?0:step==4?1:2);
+            QVERIFY(!QJsonDocument(db.recentOpenWakeNotes(20)).toJson().contains("-731"));
+            if (step==0) {
+                QVERIFY(!raw.exec("UPDATE thought_session SET note='changed'"));
+                qputenv("MAKO_THOUGHT_SESSIONS","0");
+                QVERIFY(db.openWakeInputs().isEmpty());
+                qputenv("MAKO_THOUGHT_SESSIONS","1");
+            }
+        }
+        if (observe) {
+            WakeObservation::detail::recorder().stop();
+            QFile file(observation);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const auto data=file.readAll();
+            QVERIFY(!data.contains("-731"));
+            QCOMPARE(data.count("\"phase\":\"request\""),7);
+        } else QVERIFY(!QFile::exists(observation));
+    }
+
     void openWakeReflectRecordReadableNextRound()
     {
         OpenWakeConfigGuard config;
@@ -5690,10 +5936,15 @@ private slots:
             QTest::newRow(name) << QString::fromLatin1(name) << false;
             QTest::newRow((QByteArray(name)+"-observed").constData()) << QString::fromLatin1(name) << true;
         }
+        QTest::newRow("accepted-thought-insert-fault") << QString("accepted") << false;
     }
 
     void openWakeContactVerifiedAndCommitted()
     {
+        const bool fault=QByteArray(QTest::currentDataTag())=="accepted-thought-insert-fault";
+        const auto previousThought=qgetenv("MAKO_THOUGHT_SESSIONS");
+        auto resetThought=qScopeGuard([&]{ qputenv("MAKO_THOUGHT_SESSIONS",previousThought); });
+        if (fault) qputenv("MAKO_THOUGHT_SESSIONS","1");
         QFETCH(QString, outcome);
         QFETCH(bool, observe);
         QTemporaryDir observationDir;
@@ -5738,6 +5989,11 @@ private slots:
         QVERIFY(dir.isValid());
         const QString path = dir.filePath("openwake-contact.db");
         MemoryManager db(path);
+        if (fault) {
+            QVERIFY(db.thoughtSessionsEnabled());
+            QVERIFY(execMemorySql("CREATE TRIGGER thought_fault BEFORE INSERT ON thought_session "
+                                  "BEGIN SELECT RAISE(ABORT,'test'); END"));
+        }
         QVERIFY(db.ensureOpenWakeScheduled(QStringLiteral("owner"), 0));
 
         QTcpServer server;
@@ -5753,8 +6009,9 @@ private slots:
                                       QStringLiteral("entailed"),
                                       QStringLiteral("pure_self_desire"));
             }
-            return QStringLiteral(
-                R"({"schema_version":1,"decision":"contact","note":"想问候一下",)"
+            return QStringLiteral(R"({"schema_version":1,"decision":"contact","note":"想问候一下",)")
+                + (fault ? QStringLiteral(R"("thought":{"retain":true,"formation_mode":"hypothesis","uncertain":true,"refs":[],"process_kind":"intent","disposition":"open"},)") : QString())
+                + QStringLiteral(
                 R"("next_wake":{"mode":"after","after_minutes":30},)"
                 R"("contact":{"reason":"突然想到你","topic":"问候主人今天的状态",)"
                 R"("motivation":{"type":"self_desire","summary":"想问候主人"},)"
@@ -5850,6 +6107,13 @@ private slots:
 
         // PrivateReview 接线：persist → proposed→verified → commit（只入 Outbox）。
         review.receive(wakeId, wakeVersion, proposal, {});
+        if (fault) {
+            QVERIFY(proposal["_thought_draft"].isObject());
+            review.receive(wakeId,wakeVersion,proposal,{});
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_session"),0);
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM open_wake WHERE state='committed'"),1);
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM review_failure"),0);
+        }
         const QString actionKey = QStringLiteral("wake:%1:%2:contact").arg(wakeId).arg(wakeVersion);
         QCOMPARE(textMemorySql(QStringLiteral("SELECT state FROM action_proposal WHERE action_key='")
                                    + actionKey + QStringLiteral("'")),

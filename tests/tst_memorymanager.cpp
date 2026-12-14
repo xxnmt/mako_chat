@@ -764,6 +764,48 @@ class TestMemoryManager : public QObject
     Q_OBJECT
 
 private slots:
+    void thoughtMigration()
+    {
+        const auto previous=qgetenv("MAKO_THOUGHT_SESSIONS");
+        auto restore=qScopeGuard([&]{ qputenv("MAKO_THOUGHT_SESSIONS",previous); });
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path=dir.filePath("upgrade.db");
+        qputenv("MAKO_THOUGHT_SESSIONS","0");
+        {
+            MemoryManager db(path);
+            QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+            const auto row=db.claimOpenWake(12,0,12,100,4);
+            QVERIFY(db.finishOpenWake(row["id"].toInteger(),1,"reflect","legacy-note",{},30));
+        }
+        RawDb raw(path,"thought-migration");
+        QVERIFY(raw.open());
+        QCOMPARE(raw.scalar("PRAGMA user_version").toInt(),33);
+        const auto history=raw.scalar("SELECT json_array(id,run_id,note,created_at,finished_at) FROM open_wake");
+        QVERIFY(history.isValid());
+        // DDL conflict after the first CREATE must roll back the entire upgrade.
+        QVERIFY(raw.exec("CREATE TABLE thought_link(blocker)"));
+        qputenv("MAKO_THOUGHT_SESSIONS","1");
+        { MemoryManager failed(path); QVERIFY(!failed.thoughtSessionsEnabled()); }
+        QCOMPARE(raw.scalar("PRAGMA user_version").toInt(),33);
+        QCOMPARE(raw.scalar("SELECT count(*) FROM sqlite_master WHERE name='thought_session'").toInt(),0);
+        QVERIFY(raw.exec("DROP TABLE thought_link"));
+        for (int i=0;i<2;++i) {
+            MemoryManager db(path);
+            QCOMPARE(raw.scalar("PRAGMA user_version").toInt(),34);
+            QCOMPARE(raw.scalar("SELECT count(*) FROM thought_session").toInt(),0);
+            QCOMPARE(raw.scalar("SELECT count(*) FROM thought_link").toInt(),0);
+            QCOMPARE(raw.scalar("SELECT json_array(id,run_id,note,created_at,finished_at) FROM open_wake"),history);
+            QCOMPARE(raw.scalar("PRAGMA integrity_check").toString(),QString("ok"));
+            QCOMPARE(raw.scalar("SELECT count(*) FROM pragma_foreign_key_check").toInt(),0);
+        }
+        qputenv("MAKO_THOUGHT_SESSIONS","0");
+        MemoryManager off(path);
+        QVERIFY(!off.thoughtSessionsEnabled());
+        QCOMPARE(off.recentOpenWakeNotes().first().toObject()["note"].toString(),QString("legacy-note"));
+        QCOMPARE(raw.scalar("PRAGMA user_version").toInt(),34);
+    }
+
     // P0-B.2：观测与 disputed 端到端
     void commitShapeAuditRecordsTimeFieldCombination();
     void contextShapeStatsPerPath();

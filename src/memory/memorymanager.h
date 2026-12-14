@@ -386,7 +386,7 @@ public:
                               const QString &scopeKey=QStringLiteral("owner"));
     bool finishOpenWake(qlonglong id,int version,const QString &decision,const QString &note,
                         const QJsonObject &intent,int nextWakeMinutes,QString *error=nullptr,
-                        const QJsonObject &activityAction={});
+                        const QJsonObject &activityAction={},const QJsonObject &thoughtDraft={});
     // R12-1b：OpenWake 的 start_activity 提交。与 finishOpenWake 一样是带 version CAS 的
     // 单一事务：先创建 internal 活动（origin_kind=open_wake、origin_ref=wake/<id>、
     // run_id=open_wake.run_id，单 active 跨存储检查），再完成 open_wake/更新调度状态；
@@ -399,7 +399,12 @@ public:
     bool finishOpenWakeWithActivity(qlonglong id,int version,const QString &decision,
                                     const QString &note,const QJsonObject &intent,
                                     int nextWakeMinutes,const QJsonObject &activityProposal,
-                                    QJsonObject *result=nullptr,QString *error=nullptr);
+                                    QJsonObject *result=nullptr,QString *error=nullptr,
+                                    const QJsonObject &thoughtDraft={});
+    bool thoughtSessionsEnabled() const;
+    QJsonArray openWakeInputs() const;
+    QJsonObject bindWakeThought(const QJsonObject &thread, const QJsonArray &messages,
+                                const QString &persona) const;
     bool deferOpenWake(qlonglong id,int version,int retrySeconds,const QString &reason);
     bool cancelOpenWake(qlonglong id,int version,const QString &reason);
     int recoverOpenWakeLeases(int staleSeconds=1800);
@@ -830,6 +835,10 @@ signals:
     void searchChunksChanged();
 
 private:
+    bool m_thoughtSchema = false;
+    bool migrateThoughtSessions();
+    bool appendWakeThought(qlonglong wake, int version, const QString &choice,
+                           const QString &note, const QJsonObject &draft);
     QJsonObject applyActivityActionImpl(const QString &ref, int expectedVersion, const QString &action,
                                         int afterMinutes, const QString &reason, QString *error,
                                         bool inTransaction);

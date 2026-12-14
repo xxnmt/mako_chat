@@ -5,7 +5,7 @@ qt6_add_resources(CALENDAR_RESOURCES ${PROJECT_SOURCE_DIR}/calendar.qrc)
 
 set(PHASE0_CORE_SOURCES
     ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.h
-    ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.cpp
+    ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.cpp ${PROJECT_SOURCE_DIR}/src/memory/thoughtsession.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/matterstore.cpp ${PROJECT_SOURCE_DIR}/src/memory/privatereflection.cpp
     ${PROJECT_SOURCE_DIR}/src/cognition/actionorigin.h
     ${PROJECT_SOURCE_DIR}/src/cognition/actionpolicy.h
@@ -57,7 +57,7 @@ add_phase0_test(tst_memorymanager
     ${PROJECT_SOURCE_DIR}/src/memory/memorypolicy.cpp
     ${PROJECT_SOURCE_DIR}/src/channels/qq/qqreplypolicy.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.h
-    ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.cpp
+    ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.cpp ${PROJECT_SOURCE_DIR}/src/memory/thoughtsession.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/memoryevidence.h
     ${PROJECT_SOURCE_DIR}/src/memory/memoryevidence.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/memoryretrieval.h
@@ -126,7 +126,7 @@ add_phase0_test(tst_groupmembership
     ${PROJECT_SOURCE_DIR}/src/channels/qq/qqprotocolclient.h
     ${PROJECT_SOURCE_DIR}/src/channels/qq/qqprotocolclient.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.h
-    ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.cpp
+    ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.cpp ${PROJECT_SOURCE_DIR}/src/memory/thoughtsession.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/matterstore.cpp ${PROJECT_SOURCE_DIR}/src/memory/privatereflection.cpp
     ${PROJECT_SOURCE_DIR}/src/cognition/actionpolicy.h
     ${PROJECT_SOURCE_DIR}/src/cognition/actionpolicy.cpp
@@ -188,7 +188,7 @@ add_phase0_test(tst_memoryagent
     ${PROJECT_SOURCE_DIR}/src/memory/memoryexecutor.h
     ${PROJECT_SOURCE_DIR}/src/memory/memoryexecutor.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.h
-    ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.cpp
+    ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.cpp ${PROJECT_SOURCE_DIR}/src/memory/thoughtsession.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/matterstore.cpp ${PROJECT_SOURCE_DIR}/src/memory/privatereflection.cpp
     ${PROJECT_SOURCE_DIR}/src/cognition/actionpolicy.h
     ${PROJECT_SOURCE_DIR}/src/cognition/actionpolicy.cpp
@@ -334,7 +334,7 @@ add_phase0_test(tst_concern
     ${PROJECT_SOURCE_DIR}/src/memory/memorypolicy.cpp
     ${PROJECT_SOURCE_DIR}/src/channels/qq/qqreplypolicy.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.h
-    ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.cpp
+    ${PROJECT_SOURCE_DIR}/src/memory/memorymanager.cpp ${PROJECT_SOURCE_DIR}/src/memory/thoughtsession.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/memoryevidence.h
     ${PROJECT_SOURCE_DIR}/src/memory/memoryevidence.cpp
     ${PROJECT_SOURCE_DIR}/src/memory/memoryretrieval.h

@@ -64,7 +64,7 @@ qt_add_executable(Windows_AI
     src/ui/chatwidget.h src/ui/chatwidget.cpp
     src/ui/anchorstrategy.h
     src/ui/anchormanager.h src/ui/anchormanager.cpp
-    src/memory/memorymanager.h src/memory/memorymanager.cpp src/memory/matterstore.cpp src/memory/privatereflection.cpp
+    src/memory/memorymanager.h src/memory/memorymanager.cpp src/memory/thoughtsession.cpp src/memory/matterstore.cpp src/memory/privatereflection.cpp
     src/memory/historyturn.h
     src/app/utterance.h
     src/app/ichanneladapter.h
