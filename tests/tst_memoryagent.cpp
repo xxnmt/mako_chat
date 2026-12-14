@@ -117,7 +117,7 @@ void serveCompletions(QTcpServer &server,QList<QByteArray> &bodies,std::function
                     ? QStringLiteral("memory_read") : QStringLiteral("memory_recall");
                 const QJsonObject call{{"id",QString("call_%1").arg(bodies.size())},{"type","function"},
                     {"function",QJsonObject{{"name",name},{"arguments",answer}}}};
-                msg["message"] = QJsonObject{{"role","assistant"},{"tool_calls",QJsonArray{call}}};
+                msg["message"] = QJsonObject{{"role","assistant"},{"tool_calls",QJsonArray{call}},{"reasoning_content","mock-round"}};
             }
             QJsonObject envelope{{"choices",QJsonArray{msg}}};
             // R12-2c-final-1：可选 usage（prompt/completion/reasoning tokens），用于验证
@@ -362,6 +362,16 @@ qlonglong seedDueConcernForSemanticReview(MemoryManager &db, const QString &path
 // OpenWake 是独立的内部认知入口。析构时恢复原文件，避免影响其它用例。
 class OpenWakeConfigGuard
 {
+    static bool save(const QString &file, const QByteArray &data, const char *stage)
+    {
+        QString error;
+        if (ConfigManager::instance().writeConfigDocument(file, data, &error)) return true;
+        qWarning() << "OpenWake fixture" << stage << file
+                   << (error.isEmpty() ? "reload" : "validation_or_save")
+                   << (error.isEmpty() ? QByteArray() :
+                       QCryptographicHash::hash(error.toUtf8(), QCryptographicHash::Sha256).toHex().left(12));
+        return false;
+    }
 public:
     OpenWakeConfigGuard()
     {
@@ -379,10 +389,9 @@ public:
     ~OpenWakeConfigGuard()
     {
         auto &cfg = ConfigManager::instance();
-        cfg.writeConfigDocument(QStringLiteral("setting.json"),
-                                m_settingExisted ? m_setting : QByteArray("{}"), nullptr);
+        save(QStringLiteral("setting.json"), m_settingExisted ? m_setting : QByteArray("{}"), "restore");
         if (m_identityExisted) {
-            cfg.writeConfigDocument(QStringLiteral("identity.json"), m_identity, nullptr);
+            save(QStringLiteral("identity.json"), m_identity, "restore");
         } else {
             QFile::remove(m_identityPath);
             cfg.reloadIdentity();
@@ -392,12 +401,11 @@ public:
     bool write(const QJsonObject &openWake, const QJsonObject &proactiveOverrides = {},
                int dailyLimit = -1)
     {
-        auto &cfg = ConfigManager::instance();
-        if (!cfg.writeConfigDocument(QStringLiteral("setting.json"),
+        if (!save(QStringLiteral("setting.json"),
                 QJsonDocument(QJsonObject{{QStringLiteral("memory"),
                                            QJsonObject{{QStringLiteral("long_term_memory_enabled"), true}}}})
                     .toJson(),
-                nullptr))
+                "setup"))
             return false;
         QJsonObject proactive{{QStringLiteral("enabled"), false},
                               {QStringLiteral("private_writing"), false},
@@ -408,8 +416,7 @@ public:
         const QJsonObject root{
             {QStringLiteral("proactive"), proactive},
             {QStringLiteral("cognition"), QJsonObject{{QStringLiteral("open_wake"), openWake}}}};
-        return cfg.writeConfigDocument(QStringLiteral("identity.json"),
-                                       QJsonDocument(root).toJson(QJsonDocument::Compact), nullptr);
+        return save(QStringLiteral("identity.json"), QJsonDocument(root).toJson(QJsonDocument::Compact), "setup");
     }
 
 private:
@@ -4499,6 +4506,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(finished.count() >= 1, 8000);
         const QByteArray body = bodies.first();
         const QJsonObject reviewRequest = QJsonDocument::fromJson(body).object();
+        QVERIFY(body.contains(QStringLiteral("motivation.summary 不能替代 reason").toUtf8()));
         QCOMPARE(reviewRequest.value(QStringLiteral("max_tokens")).toInt(), 4096);
         QCOMPARE(reviewRequest.value(QStringLiteral("reasoning_effort")).toString(),
                  QStringLiteral("minimal"));
@@ -6153,16 +6161,24 @@ private slots:
         QVERIFY(dir.isValid());
         const auto path = dir.filePath("time-premise.db");
         MemoryManager db(path);
-        const auto day = QDate::currentDate();
-        const auto reported = (morning ? QDateTime(day, QTime(7, 43))
+        const auto now = QDateTime::currentDateTime();
+        const auto day = now.date();
+        const auto reported = (morning ? QDateTime(day, qMin(QTime(7, 43), QTime(now.time().hour(), now.time().minute())))
                                        : QDateTime(day.addDays(-1), QTime(21, 30))).toUTC();
         int version = 0;
         const QString statement = QStringLiteral("我每天睡前听音乐。");
         const auto turn = seedDueConcernForSemanticReview(db, path, "time-premise", &version,
-                                                          statement, reported);
+                                                          statement);
         QVERIFY(turn > 0);
         const auto source = scalarMemorySql("SELECT id FROM cognitive_source WHERE event='semantic-coverage-time-premise'");
         QVERIFY(source > 0);
+        // 领取资格只覆盖最近 24 小时。领取后再设置待核验的报告时间，避免晚间跑不到核验器。
+        {
+            RawSqlConnection raw(path, "time-premise-evidence");
+            QVERIFY(raw.open());
+            QVERIFY(raw.exec(QStringLiteral("UPDATE cognitive_source SET reported=? WHERE id=%1").arg(source),
+                             reported.toString(Qt::ISODateWithMs)));
+        }
         const QString ref = QStringLiteral("source/%1").arg(source);
         const QString question = QStringLiteral("你昨晚说自己每天睡前听音乐，后来又睡着了吗？");
         QTcpServer server;
@@ -8482,6 +8498,8 @@ private slots:
             for (const auto &value : QJsonDocument::fromJson(bodies.at(n)).object()["messages"].toArray()) {
                 const auto msg = value.toObject();
                 const auto content = msg["content"].toString();
+                if (native && msg.contains("tool_calls"))
+                    QCOMPARE(msg["reasoning_content"].toString(),QString("mock-round"));
                 if (native ? msg["role"] == "tool" : content.startsWith("【MEMORY_AGENT_DATA")) {
                     const auto json = native ? content : content.sliced(content.indexOf(QLatin1Char('{'))).trimmed();
                     const auto payload = QJsonDocument::fromJson(json.toUtf8()).object();
@@ -8614,6 +8632,8 @@ private slots:
         QTest::newRow("private") << QString("private") << QJsonValue("think about the book") << QString();
         QTest::newRow("next-chat") << QString("next_chat") << QJsonValue("ask about the book when relevant") << QString();
         QTest::newRow("none") << QString("none") << QJsonValue() << QString();
+        QTest::newRow("absent-reason") << QString("private") << QJsonValue(QJsonValue::Undefined) << QString("contact_reason_missing");
+        QTest::newRow("blank-reason") << QString("private") << QJsonValue("   ") << QString("contact_reason_missing");
         QTest::newRow("missing-reason") << QString("next_chat") << QJsonValue() << QString("contact_reason_missing");
         QTest::newRow("invalid-reason") << QString("private") << QJsonValue(42) << QString("contact_reason_invalid");
         QTest::newRow("long-reason") << QString("private") << QJsonValue(QString(241, 'a')) << QString("contact_reason_too_long");
@@ -8704,6 +8724,69 @@ private slots:
         }
     }
 
+    // Opt-in wire compatibility check. Synthetic history only, no dispatcher.
+    void proactiveNativeHistoryWire_data()
+    {
+        QTest::addColumn<bool>("live");
+        QTest::newRow("mock") << false;
+        QTest::newRow("provider") << true;
+    }
+
+    void proactiveNativeHistoryWire()
+    {
+        QFETCH(bool,live);
+        const auto key = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_KEY");
+        const auto url = qEnvironmentVariable("MAKO_R12_ACCEPTANCE_URL");
+        if (live && (key.isEmpty() || url.isEmpty())) QSKIP("Opt-in synthetic provider check");
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        MemoryManager db(dir.filePath("wire.db"));
+        RequestMeta meta;
+        meta.subject="user";
+        meta.channel="pet";
+        meta.sessionId="default";
+        meta.eventId=meta.runId="wire-synthetic";
+        SentenceText sentence;
+        sentence.zhText="Hello";
+        QVERIFY(db.saveQATurn("Hello",defaultProactiveExpressionReply(),{sentence},meta));
+        QTcpServer server;
+        QList<QByteArray> bodies;
+        if (!live) {
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            serveCompletions(server,bodies,[](int){return defaultProactiveExpressionReply();});
+        }
+        LLMService model(live ? key : QString("test"),nullptr,
+            live ? QUrl(url) : QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy requests(&model,&LLMService::chatRequestPrepared);
+        QSignalSpy done(&model,&LLMService::proactiveExpressionFinished);
+        model.requestProactiveExpression({{"source_kind","reflection"},{"topic","A book"},
+            {"target",QJsonObject{{"channel","pet"},{"session_id","default"}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,60000);
+        QVERIFY(!requests.isEmpty());
+        const auto first=requests.first().first().toJsonObject();
+        QCOMPARE(first["tool_choice"].toString(),QString("auto"));
+        bool sawReply=false;
+        for (const auto &value:first["messages"].toArray()) {
+            const auto row=value.toObject();
+            if (row["role"]=="assistant") {
+                sawReply=true;
+                QVERIFY(row["reasoning_content"].isString());
+                QVERIFY(row["reasoning_content"].toString().isEmpty());
+            }
+        }
+        QVERIFY(sawReply);
+        if (!live) QCOMPARE(QJsonDocument::fromJson(bodies.first()).object(),first);
+        for (const auto &args:requests)
+            QVERIFY(!QJsonDocument(args.first().toJsonObject()).toJson().contains(QStringLiteral("【记忆工具协议】").toUtf8()));
+        const auto result=done.first().first().toJsonObject();
+        qInfo()<<"[Acceptance] wire requests="<<requests.size()<<"state="<<result["state"].toString();
+        QVERIFY(result["state"]=="expressed" || result["state"]=="declined");
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),qint64(0));
+    }
+
     void proactiveClaimAuthority_data()
     {
         QTest::addColumn<QString>("relation");
@@ -8714,6 +8797,7 @@ private slots:
         QTest::newRow("assistant-history") << QString("assistant_expression") << QString("assistant") << QString("assistant_expression") << 400;
         QTest::newRow("inference-basis") << QString("current_inference") << QString("user") << QString("current_inference") << 422;
         QTest::newRow("role-mismatch") << QString("assistant_expression") << QString("user") << QString("expression_ref_authority_mismatch") << 200;
+        QTest::newRow("review-origin-is-not-user-evidence") << QString("historical_fact") << QString("origin") << QString("expression_ref_unregistered") << 200;
         QTest::newRow("invented-self-alias") << QString("reported_fact") << QString("mixed") << QString("expression_ref_unregistered") << 200;
         QTest::newRow("retry-fails") << QString("reported_fact") << QString("user") << QString("network_error") << 403;
     }
@@ -8742,7 +8826,8 @@ private slots:
         const auto turn = history.first().id;
         const auto user = QStringLiteral("chat/%1").arg(turn);
         const auto assistant = QStringLiteral("reply/%1").arg(turn);
-        const QJsonArray refs = handle == "mixed" ? QJsonArray{user, "self/" + user}
+        const QJsonArray refs = handle == "origin" ? QJsonArray{QString("reflection/%1").arg(turn)}
+                             : handle == "mixed" ? QJsonArray{user, "self/" + user}
                              : QJsonArray{handle == "assistant" ? assistant : user};
         auto answer = QJsonDocument::fromJson(defaultProactiveExpressionReply().toUtf8()).object();
         answer.remove("action_claims");
@@ -8771,6 +8856,19 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(complete.size(),1,8000);
         QCOMPARE(bodies.size(), http == 200 ? 1 : 2);
         QVERIFY(QJsonDocument::fromJson(bodies.first()).object().contains("tools"));
+        const auto native = QJsonDocument::fromJson(bodies.first()).object();
+        QCOMPARE(native["tool_choice"].toString(), QString("auto"));
+        QCOMPARE(native["tools"].toArray().size(), 2);
+        bool assistantSeen = false;
+        for (const auto &v : native["messages"].toArray()) {
+            const auto row = v.toObject();
+            if (row["role"] != "assistant") continue;
+            assistantSeen = true;
+            QVERIFY(row["reasoning_content"].isString());
+            QVERIFY(row["reasoning_content"].toString().isEmpty());
+        }
+        QVERIFY(assistantSeen);
+        QVERIFY(bodies.first().contains(QStringLiteral("不能证明用户事实").toUtf8()));
         if (bodies.size() > 1)
             QVERIFY(!QJsonDocument::fromJson(bodies.last()).object().contains("tools"));
         const auto result = complete.first().first().toJsonObject();

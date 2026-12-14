@@ -141,6 +141,19 @@ MemoryAgentScope conversationMemoryScope(const RequestMeta &meta, const MemoryAc
 
 void exposeNativeMemoryTools(QJsonObject &body)
 {
+    // DeepSeek thinking + tools requires this field on assistant history after
+    // the last user message. History stores no reasoning. Keep live tool rounds intact.
+    auto messages = body.value("messages").toArray();
+    for (qsizetype i = messages.size(); i > 0; --i) {
+        auto row = messages.at(i-1).toObject();
+        if (row["role"] == "user") break;
+        if (row["role"] == "assistant" && !row.contains("reasoning_content")
+            && !row.contains("tool_calls")) {
+            row["reasoning_content"] = QStringLiteral("");
+            messages.replace(i-1, row);
+        }
+    }
+    body["messages"] = messages;
     body["tools"] = QJsonArray{MemoryRecallTool::definition(), MemoryRecallTool::readDefinition()};
     body["tool_choice"] = QStringLiteral("auto");
 }
@@ -265,9 +278,12 @@ QString proactiveExpressionInstruction()
         "不要只把意图摘要改写成通知，也不要用模板问候填充。表达要接住最近交谈和已经说过的话，"
         "发言的日期与话中事件的日期可能不同；重新提起时区分对方已答过的事实与此后未知的变化。回顾来源可能早于其后的交流；结合后来用户的态度、已交给渠道的表达，重新判断动机现在是否仍成立。具体事实、用户承诺、当前状态和执行结果仍按共享输出契约声明。"
         "可选 intent_reason 用一句不新增外部事实的话说明为什么此刻表达，"
-        "它会与 message 一起接受证据覆盖检查。"
+        "它会与 message 一起接受证据覆盖检查。逐项声明每句实际断言及问句预设的事实，包括时间和行为；"
+        "不要把这些内容仅标为 conversational。单纯询问未知情况无需预先知道答案。"
         "外发核验优先使用 action_claims [{id,type,text,refs,core}]。一项只说明一个事实或推断，"
-        "引用本轮可见资料编号。回忆用户曾经的自述用 historical_fact，当前事实用 current_state，"
+        "只引用有正文的对应证据。origin、reflection、concern 和 wake 是动机来源，不能证明用户事实。"
+        "不要把动机编号放进外部事实的 refs，也不要按相同数字转换编号；缺少依据时可补查或不作断言。"
+        "回忆用户曾经的自述用 historical_fact 引 chat/N 等用户原话，当前事实用 current_state，"
         "助手曾说过的话用 assistant_expression 并引用 reply；明确为猜测的表达用 current_inference。"
         "承诺、真实执行、已完成成果分别用 user_commitment、execution_result、artifact_result。"
         "用户的计划只支持有过该计划。纯问候或无事实前提的问题无需编造声明。"
@@ -300,6 +316,7 @@ QJsonArray normalizedProactiveClaims(const QJsonObject &decision,
             if (!evidence.contains(ref)) {
                 static const QRegularExpression handle(QStringLiteral("^[a-z_]{1,24}/[0-9]{1,18}$"));
                 qInfo() << "[ProactiveExpression] unresolved claim" << "ordinal=" << claimOrdinal
+                        << "type=" << claim.value("type").toString().trimmed()
                         << "ref=" << (handle.match(ref).hasMatch() ? ref : QStringLiteral("unrecognized_handle"));
                 *error = QStringLiteral("expression_ref_unregistered");
                 return false;
@@ -2353,6 +2370,11 @@ void LLMService::handleProactiveExpressionReply(QNetworkReply *reply, quint64 ge
                .arg(usage.value("prompt_tokens").toInt(-1)).arg(usage.value("completion_tokens").toInt(-1))
                .arg(usage.value("completion_tokens_details").toObject().value("reasoning_tokens").toInt(-1))
                .arg(m_proactiveExpression->attemptTimer.elapsed());
+    if (fallback) {
+        const auto details = envelope.value("error").toObject().value("message").toString();
+        qInfo() << "[ProactiveExpression] protocol_rejection request=" << m_proactiveExpression->requestId
+                << "reason=" << (details.contains("reasoning_content") ? "reasoning_field" : "unknown");
+    }
     if (reply->error() != QNetworkReply::NoError) {
         if (fallback) {
             m_proactiveExpression->fallbackUsed = true;
@@ -3073,7 +3095,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             .arg(quiet ? QStringLiteral("处于") : QStringLiteral("不在"));
         instruction += QStringLiteral(" 开启了联系主人的权限。留下想法时可附 contact 对象，timing 为 private（留给自己）、"
             "next_chat（下次自然聊起）或 now（此刻主动开口）。reason 写简短理由，最多240字。"
-            "now 只填 topic（最多120字），说明你想交流什么以及为什么是现在；"
+            "三种 timing 的 contact.reason 和 contact.topic 都必须是非空字符串，motivation.summary 不能替代 reason。"
+            "topic（最多120字）说明你想交流什么；now 时 reason 还要说明为什么是现在；"
             "最终正文由后续共享交谈入口结合最近对话生成，不要直接填写 message。"
             "【新契约（优先使用）】contact.motivation{type,ref,summary} 说明动机："
             "self_desire 是你自己想开口/问候，不需要主人新证据；"
@@ -3967,6 +3990,12 @@ void logClaimAudit(const QString &requestId, const QJsonArray &claims, const Ver
         : verdict.result == VerifierVerdict::Contradicted ? "contradicted" : "insufficient";
     qInfo() << "[Semantic] verification request=" << requestId << "payload_result=" << result
             << "coverage_complete=" << verdict.coverageComplete << "missing_count=" << verdict.missingClaims.size();
+    for (qsizetype i = 0; i < verdict.missingClaims.size(); ++i) {
+        const auto type = verdict.missingClaims.at(i).toObject().value("type").toString().trimmed();
+        EvidencePurpose purpose;
+        qInfo() << "[Semantic] uncovered request=" << requestId << "ordinal=" << i
+                << "type=" << (ActionPolicy::purposeForClaimType(type, &purpose) ? type : QStringLiteral("unknown"));
+    }
     for (qsizetype index = 0; index < claims.size(); ++index) {
         const auto claim = claims.at(index).toObject();
         QString itemResult = "unreported";
@@ -4247,6 +4276,11 @@ void LLMService::finalizePrivateReview(qlonglong id, int version, const QJsonObj
         return;
     }
     if (timing != QStringLiteral("now")) {
+        const auto reason = contact.value("reason");
+        const auto shape = reason.isUndefined() ? "missing" : reason.isNull() ? "null_value"
+            : !reason.isString() ? "invalid_type" : reason.toString().trimmed().isEmpty() ? "blank" : "present";
+        qInfo() << "[Contact] intent id=" << id << "version=" << version
+                << "timing=" << timing << "reason_shape=" << shape;
         const auto error = contactIntentShapeError(contact, MemoryReadPolicy{},
                                                    reviewChannel(thread), reviewSession(thread));
         if (!error.isEmpty()) {

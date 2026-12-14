@@ -37,6 +37,9 @@ private slots:
         qWarning().noquote() << "SECRET_CONFIG Authorization: Bearer SECRET_TOKEN access_token=SECRET_QQ";
         qInfo().noquote() << "[Outbox] settled key=wake:128:2:contact outcome=handed_off";
         qInfo().noquote() << "[Semantic] declared claim request=private_abc refs=QJsonArray([\"chat/73\",\"PRIVATE_REF\"])";
+        qWarning() << "[Review] db_failure kind=reflection turn=" << 1042 << "operation=" << "reflection_update" << "sqlite_code=" << 5;
+        qWarning() << "[Concern] update_failed by=" << 52 << "ref=" << "reflection/952";
+        qInfo() << "[Semantic] uncovered request=" << "PRIVATE_REQUEST" << "ordinal=" << 2 << "type=" << "current_inference";
         qInfo() << "[Reflection] committed" << 128 << 2 << QString("keep") << QString("next_chat");
         qInfo().noquote() << R"([Attention] backlog={"pending":{"message":2,"PRIVATE_KEY":1},"oldest_age_seconds":12})";
         qInfo().noquote() << "[Activity] activity_created wake=128 activity=activity/5";
@@ -54,6 +57,9 @@ private slots:
         QVERIFY(safe.contains("key=wake:128:2:contact") && safe.contains("outcome=handed_off"));
         QVERIFY(safe.contains("evidence_ref=chat/73"));
         QVERIFY(safe.contains("id=128 version=2 decision=keep timing=next_chat"));
+        QVERIFY(safe.contains("event=db_failure kind=reflection turn=1042 operation=reflection_update sqlite_code=5"));
+        QVERIFY(safe.contains("event=update_failed by=52 ref=reflection/952"));
+        QVERIFY(safe.contains("event=uncovered") && safe.contains("ordinal=2 type=current_inference"));
         QVERIFY(safe.contains("pending.message=2") && safe.contains("oldest_age_seconds=12"));
         QVERIFY(safe.contains("activity=activity/5"));
         const auto peer=QRegularExpression("session=anon_[0-9a-f]+").match(QString::fromUtf8(safe)).captured();

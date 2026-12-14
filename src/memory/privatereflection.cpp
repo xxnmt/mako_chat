@@ -1322,16 +1322,24 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
     const auto fail = [](const char *code) {
         return ReflectionCommitResult{QString::fromLatin1(code), {}};
     };
+    const auto databaseFailure = [&](const char *operation, const QSqlError &error) {
+        bool numeric = false;
+        const int code = error.nativeErrorCode().toInt(&numeric);
+        qWarning().noquote() << "[Review] db_failure kind=reflection turn=" << turn
+            << "version=" << version << "operation=" << operation
+            << "sql_type=" << int(error.type()) << "sqlite_code=" << (numeric ? code : 0);
+        return fail("db_error");
+    };
     QString contactRejection;
     if (choice != "rest" && choice != "consider") return fail("invalid_internal_structure");
     if (choice == "consider" && (note.trimmed().isEmpty() || note.size()>240)) return fail("invalid_internal_structure");
-    if (!m_db.transaction()) return fail("db_error");
+    if (!m_db.transaction()) return databaseFailure("begin", m_db.lastError());
     auto rollback = qScopeGuard([this]{ m_db.rollback(); });
     QSqlQuery q(m_db);
     q.prepare("SELECT h.channel,h.session_id,s.input,r.version,r.state" + sourceRows +
               "JOIN private_reflection r ON r.turn_id=h.id WHERE " + eligible + " AND h.id=?");
     q.addBindValue(turn);
-    if (!q.exec()) return fail("db_error");
+    if (!q.exec()) return databaseFailure("source_read", q.lastError());
     if (!q.next()) return fail("source_unavailable");
     if (q.value(3).toInt()!=version || q.value(4).toString()!="pending")
         return fail("version_conflict");
@@ -1360,24 +1368,24 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
         q.prepare("INSERT OR IGNORE INTO reflection_basis(turn,source) SELECT ?,source FROM reflection_basis WHERE turn=?");
         q.addBindValue(turn);
         q.addBindValue(previous);
-        if (!q.exec()) return fail("db_error");
+        if (!q.exec()) return databaseFailure("basis_copy", q.lastError());
         q.prepare("INSERT OR IGNORE INTO reflection_basis(turn,source) VALUES(?,?)");
         q.addBindValue(turn);
         q.addBindValue(previous);
-        if (!q.exec()) return fail("db_error");
+        if (!q.exec()) return databaseFailure("basis_prior", q.lastError());
         if (!priorAction.isEmpty()) {
             q.prepare("INSERT INTO reflection_change(turn,prior_turn,action) VALUES(?,?,?)");
             q.addBindValue(turn);
             q.addBindValue(previous);
             q.addBindValue(priorAction);
-            if (!q.exec()) return fail("db_error");
+            if (!q.exec()) return databaseFailure("prior_change", q.lastError());
         }
     }
     for (const auto &value : consulted) {
         const auto row=value.toObject();
         q.prepare("SELECT user_input,channel,session_id FROM chat_history WHERE id=? AND subject='user' AND sensitive=0");
         q.addBindValue(row["turn"].toInteger());
-        if (!q.exec()) return fail("db_error");
+        if (!q.exec()) return databaseFailure("consult_read", q.lastError());
         if (!q.next()) return fail("evidence_unavailable");
         const auto text=q.value(0).toString();
         if (row["turn"].toInteger()==turn || !visibleSession(q.value(1).toString(),q.value(2).toString(),channel,session) ||
@@ -1386,7 +1394,7 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
         q.finish();
         q.prepare("INSERT OR IGNORE INTO reflection_basis(turn,source) VALUES(?,?)");
         q.addBindValue(turn); q.addBindValue(row["turn"].toInteger());
-        if (!q.exec()) return fail("db_error");
+        if (!q.exec()) return databaseFailure("basis_consult", q.lastError());
     }
     if (choice=="consider") {
         // 回顾模型可以顺带给出关注的结构化描述（topic/watch/matter/下一次检查时间）。
@@ -1434,7 +1442,7 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
         q.addBindValue(turn);
         q.addBindValue(version);
     }
-    if (!q.exec()) return fail("db_error");
+    if (!q.exec()) return databaseFailure("reflection_update", q.lastError());
     if (q.numRowsAffected()!=1) return fail("cas_conflict");
     QString persistedContactOutcome;
     if (choice=="consider" && !contact.isEmpty() && contact.value("timing").toString() != "none"
@@ -1504,10 +1512,10 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
                 q.addBindValue(basisType.isEmpty() ? QVariant() : QVariant(basisType));
                 q.addBindValue(basisRefs.isEmpty() ? QVariant() : QVariant(basisRefs));
             }
-            if (!q.exec()) return fail("db_error");
+            if (!q.exec()) return databaseFailure("contact_insert", q.lastError());
         }
     }
-    if (!m_db.commit()) return fail("db_error");
+    if (!m_db.commit()) return databaseFailure("commit", m_db.lastError());
     rollback.dismiss();
     if (!persistedContactOutcome.isEmpty())
         qInfo() << "[Contact] saved kind=reflection turn=" << turn << "version=" << version

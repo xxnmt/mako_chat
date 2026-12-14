@@ -893,6 +893,8 @@ private slots:
         QSqlQuery fault(QSqlDatabase::database(QStringLiteral("memory_db_connection")));
         QVERIFY(fault.exec("CREATE TRIGGER reject_test_contact BEFORE INSERT ON reflection_contact "
                            "BEGIN SELECT RAISE(ABORT,'fixture failure'); END"));
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(
+            R"(^\[Review\] db_failure kind=reflection turn=\s*\d+ .*operation=\s*contact_insert .*sqlite_code=\s*\d+$)"));
         const auto failed = db.finishPrivateReflection(turn, version, "consider",
             QStringLiteral("Remember the coast."),
             QJsonObject{{"timing", "private"}, {"reason", "fixture"}});
@@ -7046,6 +7048,8 @@ private slots:
             QVERIFY(raw.exec(QStringLiteral("DROP TABLE review_failure")));
         }
         QString error;
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(
+            R"(^\[Review\] db_failure stage=backoff ref=\s*thought/\d+ .*operation=\s*existing_exec .*sqlite_code=\s*\d+$)"));
         QVERIFY(!db.recordReviewFailure(QStringLiteral("activity"),
                                         QStringLiteral("thought/%1").arg(activityId),
                                         QStringLiteral("generate"), QStringLiteral("db_error"),

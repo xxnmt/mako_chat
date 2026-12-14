@@ -111,7 +111,7 @@ QString diagnostic(const Sink &s, const QString &message, const QMessageLogConte
     const auto tail = message.mid(match.capturedEnd());
     static const QSet<QString> events = [] { const auto list = QStringLiteral(
         "attempt result start finish finished response request committed deferred cancelled interrupted claimed "
-        "activity_created claim_rejected tick_drain interval contact_rejected contact_committed contact_commit_pending recovered reviewing "
+        "unresolved db_failure update_failed uncovered protocol_rejection intent saved activity_created claim_rejected tick_drain interval contact_rejected contact_committed contact_commit_pending recovered reviewing "
         "idle skip tick scheduled suspended backoff verification declared claim dispatch receipt withheld proposal contact action retrieval propose "
         "consult_history settled submit_failed cancelled_before_send deferred_before_send skip_terminal "
         "cancelled_at_channel_boundary stale_callback share_intent share_intent_stored share_expression_requested "
@@ -154,10 +154,16 @@ QString diagnostic(const Sink &s, const QString &message, const QMessageLogConte
     static const QRegularExpression refs(R"(^(?:chat|reply|raw|source|activity|reflection|wake|thought|concern|reminder|revision)/[0-9]+(?:[:@/][0-9]+)*$)");
     static const QRegularExpression actionKey(R"(^(?:wake|reflection|concern|thought|activity):[0-9]+(?::[0-9]+)*:(?:contact|share)$)");
     static const QRegularExpression date(R"(^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.+-]+Z?$)");
-    static const QRegularExpression metrics(R"(^(?:(?:input|baseline|saved|elapsed|latency|duration|retry|prepare|total|prompt|completion|reasoning|model|budget|remaining|note|payload|term|artifact|share|origin|missing|steps|next|full|dedup|context|action_context|output|message|response|request|history|event|candidate|contact|interval|cooldown|timeout|tool|queue|retrieval|evidence|generation)_(?:count|ms|chars|bytes|tokens|seconds|rows|limit|version|epoch|len)|queried|eligible|serialized|omitted|bytes_before|bytes_after|committed|withheld|failed|A|B|C|D|http|network|native_tools|messages|next_due_epoch|pid|round|attempt|version|epoch|steps|items|events|evidence|sources|claims|candidates|history|reflection|private_context|sentences|len|chars|bytes|turn|activity|wake|ordinal|errors|invalid|omits|missing|failures|requested|effective|min|max|artifact|recovered|history_projected|privacy_leaks|privacy_filtered|dup_evidence|retcode)$)");
-    static const QRegularExpression codes(R"(^(?:configured_protocol|fallback|selected|motivation_type|withheld_reason|reason_code|kind|state|decision|stage|reason|status|entry|error|code|action|origin_kind|channel|target_channel|scope|protocol|call|mode|type|coverage|finish_reason|outcome|requested_timing|final_timing|diagnostic|degraded_reason|payload_result|item_result|item_reason|purpose|automatic_retrieval|worktree|build|history|backend|result|timing|contact|semantic_status)$)");
+    static const QRegularExpression metrics(R"(^(?:(?:input|baseline|saved|elapsed|latency|duration|retry|prepare|total|prompt|completion|reasoning|model|budget|remaining|note|payload|term|artifact|share|origin|missing|steps|next|full|dedup|context|action_context|output|message|response|request|history|event|candidate|contact|interval|cooldown|timeout|tool|queue|retrieval|evidence|generation)_(?:count|ms|chars|bytes|tokens|seconds|rows|limit|version|epoch|len)|sql_type|sqlite_code|by|queried|eligible|serialized|omitted|bytes_before|bytes_after|committed|withheld|failed|A|B|C|D|http|network|native_tools|messages|next_due_epoch|pid|round|attempt|version|epoch|steps|items|events|evidence|sources|claims|candidates|history|reflection|private_context|sentences|len|chars|bytes|turn|activity|wake|ordinal|errors|invalid|omits|missing|failures|requested|effective|min|max|artifact|recovered|history_projected|privacy_leaks|privacy_filtered|dup_evidence|retcode)$)");
+    static const QRegularExpression codes(R"(^(?:configured_protocol|fallback|selected|motivation_type|withheld_reason|reason_shape|operation|reason_code|kind|state|decision|stage|reason|status|entry|error|code|action|origin_kind|channel|target_channel|scope|protocol|call|mode|type|coverage|finish_reason|outcome|requested_timing|final_timing|diagnostic|degraded_reason|payload_result|item_result|item_reason|purpose|automatic_retrieval|worktree|build|history|backend|result|timing|contact|semantic_status)$)");
     static const QSet<QString> labels = [] {
         const auto list=QStringLiteral(
+            "consider consult contact_intent retained proposed express expressed reply unreported inference user_commitment "
+            "artifact_result execution_result new_evidence reported_fact current_inference entailed_coverage verifier_insufficient verifier_insufficient_noncore verifier_contradicted verifier_truncated "
+            "expression_ref_purpose_mismatch expression_ref_not_action_evidence missing_refs contact_reason_invalid "
+            "contact_reason_filtered contact_reason_too_long invalid_action_claims claim_insufficient verify_failed "
+            "blank null_value invalid_type present reasoning_field begin closed snapshot_read source_read basis_copy basis_prior prior_change "
+            "consult_read basis_consult reflection_update contact_insert del_exec existing_exec upsert_exec source_exec scheduling_exec "
             "native_http_rejected no_candidate no_idle busy not_due cooldown budget suspended disabled started open_wake reflection activity concern rest reflect start_activity activity_action contact next_chat private now "
             "keep revise resolve drop yield yielded cancelled interrupted rejected pending permitted deferred committed "
             "proposed verified withheld expired completed paused active resume abandon share delivered handed_off "
@@ -201,6 +207,7 @@ QString diagnostic(const Sink &s, const QString &message, const QMessageLogConte
         const auto part=it.next();
         const auto key=part.captured(1);
         auto value=part.captured(2);
+        if (key=="by" && module!="Concern") continue;
         if ((key=="current_activity" || key=="activity") && refs.match(value).hasMatch()) {
             // Typed activity reference.
         } else if (ids.contains(key)) {

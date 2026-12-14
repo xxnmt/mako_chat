@@ -5950,7 +5950,7 @@ struct ReviewSourceSnapshot
 //   open_wake = note/intent。
 ReviewSourceSnapshot reviewSourceSnapshot(const QSqlDatabase &db, const QString &kind,
                                           const QString &ref, qlonglong id, int refVersion,
-                                          QString *error)
+                                          QString *error, QSqlError &queryError)
 {
     ReviewSourceSnapshot snapshot;
     if (error) error->clear();
@@ -5961,6 +5961,7 @@ ReviewSourceSnapshot reviewSourceSnapshot(const QSqlDatabase &db, const QString 
             "FROM private_reflection WHERE turn_id=?"));
         q.addBindValue(id);
         if (!q.exec()) {
+            queryError = q.lastError();
             if (error) *error = QStringLiteral("db_error");
             return snapshot;
         }
@@ -5983,6 +5984,7 @@ ReviewSourceSnapshot reviewSourceSnapshot(const QSqlDatabase &db, const QString 
                 "FROM internal_activity WHERE id=?"));
             q.addBindValue(id);
             if (!q.exec()) {
+                queryError = q.lastError();
                 if (error) *error = QStringLiteral("db_error");
                 return snapshot;
             }
@@ -6007,6 +6009,7 @@ ReviewSourceSnapshot reviewSourceSnapshot(const QSqlDatabase &db, const QString 
             "WHERE id=? AND thought IS NOT NULL AND thought<>'' AND sensitive=0"));
         q.addBindValue(id);
         if (!q.exec()) {
+            queryError = q.lastError();
             if (error) *error = QStringLiteral("db_error");
             return snapshot;
         }
@@ -6029,6 +6032,7 @@ ReviewSourceSnapshot reviewSourceSnapshot(const QSqlDatabase &db, const QString 
         "FROM open_wake WHERE id=?"));
     q.addBindValue(id);
     if (!q.exec()) {
+        queryError = q.lastError();
         if (error) *error = QStringLiteral("db_error");
         return snapshot;
     }
@@ -6203,7 +6207,15 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
             WakeObservation::failed(sourceId,expectedVersion>0 ? expectedVersion : refVersion,code);
         return false;
     };
-    if (!m_db.isOpen()) return fail(QStringLiteral("db_error"));
+    const auto databaseFailure = [&](const char *operation, const QSqlError &sqlError) {
+        bool numeric = false;
+        const int code = sqlError.nativeErrorCode().toInt(&numeric);
+        qWarning().noquote() << "[Review] db_failure stage=backoff ref=" << (sourceId > 0 ? sourceRef : QStringLiteral("-"))
+            << "version=" << expectedVersion << "operation=" << operation
+            << "sql_type=" << int(sqlError.type()) << "sqlite_code=" << (numeric ? code : 0);
+        return fail(QStringLiteral("db_error"));
+    };
+    if (!m_db.isOpen()) return databaseFailure("closed", m_db.lastError());
     const QString kind = sourceKind.trimmed();
     const QString ref = sourceRef.trimmed();
     if (!reviewKindValid(kind) || ref.isEmpty()) return fail(QStringLiteral("invalid_source"));
@@ -6215,12 +6227,13 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
         if (!ActivityRef::parse(ref, &activityRef, nullptr))
             return fail(QStringLiteral("invalid_source"));
     }
-    if (!m_db.transaction()) return fail(QStringLiteral("db_error"));
+    if (!m_db.transaction()) return databaseFailure("begin", m_db.lastError());
     auto rollback = qScopeGuard([this] { m_db.rollback(); });
+    QSqlError queryError;
     QString snapshotError;
     const ReviewSourceSnapshot snapshot = reviewSourceSnapshot(m_db, kind, ref, sourceId,
-                                                               refVersion, &snapshotError);
-    if (!snapshotError.isEmpty()) return fail(QStringLiteral("db_error"));
+                                                               refVersion, &snapshotError, queryError);
+    if (!snapshotError.isEmpty()) return databaseFailure("snapshot_read", queryError);
     // R12-2c-3：迟到失败隔离。每次真实回顾尝试都有独立 run_id/版本；若源当前版本已前进，
     // 说明这份失败来自旧尝试，不得推进新版本来源的失败计数/退避状态。只审计、不写库。
     if (expectedVersion > 0 && kind != kReviewKindOpenWake
@@ -6246,8 +6259,8 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
             "DELETE FROM review_failure WHERE source_kind=? AND source_ref=?"));
         del.addBindValue(kind);
         del.addBindValue(ref);
-        if (!del.exec()) return fail(QStringLiteral("db_error"));
-        if (!m_db.commit()) return fail(QStringLiteral("db_error"));
+        if (!del.exec()) return databaseFailure("del_exec", del.lastError());
+        if (!m_db.commit()) return databaseFailure("commit", m_db.lastError());
         rollback.dismiss();
         const QString code = snapshot.present ? nonWritable : QStringLiteral("source_missing");
         qWarning() << "[Review] failure_dropped kind=" << kind << "ref=" << ref
@@ -6260,7 +6273,7 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
         "FROM review_failure WHERE source_kind=? AND source_ref=?"));
     existing.addBindValue(kind);
     existing.addBindValue(ref);
-    if (!existing.exec()) return fail(QStringLiteral("db_error"));
+    if (!existing.exec()) return databaseFailure("existing_exec", existing.lastError());
     int existingFailures = 0;
     qlonglong existingNext = 0;
     qlonglong existingSuspended = 0;
@@ -6326,7 +6339,7 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
         if (retryBeyondDeadline) {
             if (!terminatePendingConcernRetry(m_db, sourceId, snapshot.version, ref, now))
                 return fail(QStringLiteral("db_error"));
-            if (!m_db.commit()) return fail(QStringLiteral("db_error"));
+            if (!m_db.commit()) return databaseFailure("commit", m_db.lastError());
             rollback.dismiss();
             qInfo().noquote()
                 << QStringLiteral("[Review] retry_expired kind=concern ref=%1 reported=%2"
@@ -6357,7 +6370,7 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
     upsert.addBindValue(contentHash.isEmpty() ? QVariant() : QVariant(contentHash));
     upsert.addBindValue(now);
     upsert.addBindValue(now);
-    if (!upsert.exec()) return fail(QStringLiteral("db_error"));
+    if (!upsert.exec()) return databaseFailure("upsert_exec", upsert.lastError());
     if (countsAsFailure) {
         // 失败行与源状态机同事务写回；每步影响行数必须为 1，否则整体失败回滚，
         // 绝不出现"失败计数更新了、源却没被延后"的半写状态。
@@ -6371,7 +6384,7 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
             source.addBindValue(now);
             source.addBindValue(sourceId);
             source.addBindValue(snapshot.version);
-            if (!source.exec()) return fail(QStringLiteral("db_error"));
+            if (!source.exec()) return databaseFailure("source_exec", source.lastError());
             affected = source.numRowsAffected();
         } else if (kind == kReviewKindConcern) {
             source.prepare(QStringLiteral(
@@ -6383,7 +6396,7 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
             source.addBindValue(now);
             source.addBindValue(sourceId);
             source.addBindValue(snapshot.version);
-            if (!source.exec()) return fail(QStringLiteral("db_error"));
+            if (!source.exec()) return databaseFailure("source_exec", source.lastError());
             affected = source.numRowsAffected();
         } else if (kind == kReviewKindActivity) {
             if (snapshot.internalActivity) {
@@ -6411,7 +6424,7 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
                 source.addBindValue(sourceId);
                 source.addBindValue(snapshot.version);
             }
-            if (!source.exec()) return fail(QStringLiteral("db_error"));
+            if (!source.exec()) return databaseFailure("source_exec", source.lastError());
             affected = source.numRowsAffected();
         } else {
             source.prepare(QStringLiteral(
@@ -6422,7 +6435,7 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
             source.addBindValue(reason.trimmed().left(120));
             source.addBindValue(sourceId);
             source.addBindValue(snapshot.version);
-            if (!source.exec()) return fail(QStringLiteral("db_error"));
+            if (!source.exec()) return databaseFailure("source_exec", source.lastError());
             affected = source.numRowsAffected();
             if (affected == 1) {
                 // 调度状态一并推到 next_retry，避免 deferred 行立刻又被领取。
@@ -6435,14 +6448,14 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
                 scheduling.addBindValue(failures);
                 scheduling.addBindValue(now);
                 scheduling.addBindValue(snapshot.scopeKey);
-                if (!scheduling.exec()) return fail(QStringLiteral("db_error"));
+                if (!scheduling.exec()) return databaseFailure("scheduling_exec", scheduling.lastError());
                 if (scheduling.numRowsAffected() != 1)
                     return fail(QStringLiteral("cas_conflict"));
             }
         }
         if (affected != 1) return fail(QStringLiteral("cas_conflict"));
     }
-    if (!m_db.commit()) return fail(QStringLiteral("db_error"));
+    if (!m_db.commit()) return databaseFailure("commit", m_db.lastError());
     rollback.dismiss();
     if (WakeObservation::enabled() && countsAsFailure && kind == kReviewKindOpenWake)
         WakeObservation::terminal(sourceId, snapshot.version, "deferred");
