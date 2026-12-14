@@ -1,3 +1,5 @@
+#include <thread>
+#include <future>
 #include <QtTest>
 #include <QTemporaryDir>
 #include <QDateTime>
@@ -905,6 +907,72 @@ private slots:
         }
         QVERIFY(db.reviewFailure(kind,ref).isEmpty());
         QVERIFY(!db.hasProposedContact(turn,next.at(1).toInt()));
+    }
+
+    void reflectionWriterContention_data()
+    {
+        QTest::addColumn<bool>("backoff");
+        QTest::newRow("commit")<<false;
+        QTest::newRow("backoff")<<true;
+        QTest::newRow("long-busy")<<false;
+    }
+    void reflectionWriterContention()
+    {
+        QFETCH(bool,backoff);
+        ProactiveIdentityGuard config;
+        QVERIFY(config.enableContact());
+        QTemporaryDir dir;
+        const auto path=dir.filePath("busy.db");
+        MemoryManager db(path);
+        const auto first=seedReflectionSource(db,"prior");
+        QCOMPARE(db.claimPrivateReflection(12,0)["id"].toInteger(),first);
+        QVERIFY(db.finishPrivateReflection(first,1,"consider","old fixture"));
+        RawDb clock(path,"writer_timer");
+        QVERIFY(clock.open());
+        QVERIFY(clock.exec("UPDATE thought_review_log SET started_at=started_at-120"));
+        const auto turn=seedReflectionSource(db,"busy");
+        QVERIFY(turn>0);
+        const auto job=db.claimPrivateReflection(12,0);
+        QCOMPARE(job["id"].toInteger(),turn);
+        const int version=job["version"].toInt();
+        const auto data=db.reflectionHistory(turn,version,{first});
+        const auto prior=data["prior"].toObject();
+        QCOMPARE(prior["source_turn"].toInteger(),first);
+        const auto commit=[&]{
+            return db.finishPrivateReflection(turn,version,"consider","fixture",{},
+                data["history"].toArray(),prior,"revise");
+        };
+        const bool longBusy=QByteArray(QTest::currentDataTag())=="long-busy";
+        QSqlQuery timeout(QSqlDatabase::database("memory_db_connection"));
+        QVERIFY(timeout.exec("PRAGMA busy_timeout=567"));
+        timeout.finish();
+        std::promise<bool> ready;
+        auto acquired=ready.get_future();
+        std::thread writer([&]{
+            RawDb other(path,"contending_writer");
+            const bool ok=other.open() && other.exec("BEGIN IMMEDIATE");
+            ready.set_value(ok);
+            std::this_thread::sleep_for(std::chrono::milliseconds(longBusy?450:65));
+            if (ok) other.exec("ROLLBACK");
+        });
+        auto join=qScopeGuard([&]{writer.join();});
+        QVERIFY(acquired.get());
+        const auto ref=QString("reflection/%1").arg(turn);
+        if (longBusy) {
+            QCOMPARE(commit().failure,QString("db_error"));
+            writer.join();
+            join.dismiss();
+            QVERIFY(commit());
+        } else if (backoff) {
+            QString error;
+            QVERIFY2(db.recordReviewFailure("reflection",ref,"commit","db_error",true,&error,version),qPrintable(error));
+            QVERIFY(deferredSeconds(path,turn,"verify_busy")>0);
+        } else {
+            QVERIFY(commit());
+            QVERIFY(!db.finishPrivateReflection(turn,version,"consider","late"));
+        }
+        QVERIFY(timeout.exec("PRAGMA busy_timeout") && timeout.next());
+        QCOMPARE(timeout.value(0).toInt(),567);
     }
 
     void reflectionCommitReportsFailureAndIsolatesContact()

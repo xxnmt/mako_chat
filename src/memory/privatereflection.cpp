@@ -1,4 +1,5 @@
 #include "memorymanager.h"
+#include "reviewtransaction.h"
 #include "memoryreadpolicy.h"
 #include "recentcontext.h"
 #include "actionpolicy.h"
@@ -1333,7 +1334,8 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishPrivateReflection(qlo
     QString contactRejection;
     if (choice != "rest" && choice != "consider") return fail("invalid_internal_structure");
     if (choice == "consider" && (note.trimmed().isEmpty() || note.size()>240)) return fail("invalid_internal_structure");
-    if (!m_db.transaction()) return databaseFailure("begin", m_db.lastError());
+    QSqlError beginError;
+    if (!beginReviewWrite(m_db,beginError)) return databaseFailure("begin",beginError);
     auto rollback = qScopeGuard([this]{ m_db.rollback(); });
     QSqlQuery q(m_db);
     q.prepare("SELECT h.channel,h.session_id,s.input,r.version,r.state" + sourceRows +

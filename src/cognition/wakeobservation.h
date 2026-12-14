@@ -283,8 +283,18 @@ inline bool validRef(const QString &ref)
     if (match.capturedStart(4)>=0 && match.captured(4).toInt()<=0) return false;
     if (suffix.isEmpty()) return true;
     if (match.captured(1)=="chat/") return suffix=="user" || suffix=="assistant";
-    return match.captured(1)=="wake/" && suffix.toInt()>0
+    return (match.captured(1)=="wake/" || match.captured(1)=="concern/"
+            || match.captured(1)=="reflection/") && suffix.toInt()>0
         && (match.capturedStart(4)<0 || suffix==match.captured(4));
+}
+
+// Only immutable event handles have no version. Schedule and mutable records
+// cannot be resolved from an unversioned handle alone.
+inline bool unversionedRef(const QString &ref)
+{
+    static const QRegularExpression immutable(QStringLiteral(
+        R"(\A(?:chat/[1-9][0-9]*(?::user|:assistant)?|source/[1-9][0-9]*)\z)"));
+    return immutable.match(ref).hasMatch();
 }
 
 struct Exposure {
@@ -339,13 +349,18 @@ inline QString request(qint64 id, int version, const QByteArray &body, const QJs
             validate("facet",facets);
             validate("visibility",visibility);
             for (const auto field : {"order","version"}) {
-                if (row.value(field).toInt(-1)<0) { ++discarded; row[field]=0; }
+                if (row.value(field).toInt(-1)<0) {
+                    ++discarded;
+                    row[field]=0;
+                    row["visibility"]="unknown";
+                }
             }
             for (const auto field : {"duplicated","truncated"}) {
                 if (row.value(field)!="unknown") ++discarded;
                 row[field]="unknown";
             }
-            if (row["version"].toInt()==0 || row["kind"]=="unknown" || row["facet"]=="unknown")
+            if ((row["version"].toInt()==0 && !unversionedRef(ref))
+                || row["kind"]=="unknown" || row["facet"]=="unknown")
                 row["visibility"]="unknown";
             if (row["visibility"]=="unknown") record["exposure_coverage"]="partial";
             if (row["order"].toInt()>0) refs.append(ref);

@@ -27,6 +27,7 @@
 #include "memoryexecutor.h"
 #include "memorymanager.h"
 #include "wakeobservation.h"
+WakeObservation::Exposure observeWakeExposure(const QJsonArray &,const CognitiveContext &,const CognitiveProjection &);
 #include <QScopeGuard>
 #include "memoryrecalltool.h"
 #include "memoryrecalltypes.h"
@@ -5066,6 +5067,144 @@ private slots:
 
     // 1) 没有用户消息也能完成一次内部 rest：领取一次 OpenWake → 模型返回 rest →
     //    open_wake.state='committed'，不写 chat_history/proactive/outbox，下一次 due 前移。
+    void wakeExposureIdentity()
+    {
+        using namespace WakeObservation;
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path=dir.filePath("identity.jsonl");
+        const auto old=qgetenv("MAKO_WAKE_OBSERVE"), dest=qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        qputenv("MAKO_WAKE_OBSERVE_PATH",path.toUtf8());
+        qputenv("MAKO_WAKE_OBSERVE","1");
+        auto reset=qScopeGuard([&]{
+            WakeObservation::detail::recorder().stop();
+            qputenv("MAKO_WAKE_OBSERVE",old);
+            qputenv("MAKO_WAKE_OBSERVE_PATH",dest);
+        });
+        CognitiveContext ctx;
+        const auto add=[&](QString ref,int version,QString facet) {
+            CognitiveEvidence e;
+            e.identity=evidenceIdentityForRef(ref,{},version,facet);
+            e.kind=facet=="assistant_expression"?EvidenceKind::AssistantExpression:EvidenceKind::UserStatement;
+            e.text="PRIVATE_BODY";
+            ctx.evidence.append(e);
+        };
+        add("chat/1",0,"user_statement");
+        add("source/2",0,"user_statement");
+        add("chat/3",0,"user_statement");
+        add("chat/3",0,"assistant_expression");
+        add("concern/4",2,"motivation");
+        add("reflection/5",3,"motivation");
+        add("reflection/6",0,"motivation");
+        add("wake_schedule/owner",0,"");
+        QJsonArray rows;
+        for (auto ref : {"chat/1","source/2","chat/3","chat/3:user","concern/4:2",
+                         "reflection/5@3","reflection/5@2","reflection/6","wake_schedule/owner"})
+            rows.append(QJsonObject{{"ref",ref},{"text","PRIVATE_BODY"}});
+        rows.append(QJsonObject{{"ref","source/2"},{"text","cut"}});
+        rows.append(QJsonObject{{"ref","source/2"},{"dedup",true}});
+        const QJsonArray messages{QJsonObject{{"role","user"},{"content",QString::fromUtf8(
+            QJsonDocument(QJsonObject{{"items",rows}}).toJson(QJsonDocument::Compact))}}};
+        const auto e=observeWakeExposure(messages,ctx,{});
+        request(789,1,"{}",messages,&e);
+        terminal(789,1,"cancelled");
+        WakeObservation::detail::recorder().stop();
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto line=file.readLine();
+        QVERIFY(!line.contains("PRIVATE_BODY"));
+        const auto result=QJsonDocument::fromJson(line).object();
+        const auto actual=result["exposure"].toArray();
+        QCOMPARE(actual.size(),rows.size());
+        for (int i=0;i<actual.size();++i) {
+            const QString expected=i==10?"reference_only":(i==0 || i==1 || (i>=3 && i<=5))?"body_visible":"unknown";
+            QCOMPARE(actual.at(i).toObject()["visibility"].toString(),expected);
+        }
+        QCOMPARE(result["exposure_coverage"].toString(),QString("partial"));
+        QCOMPARE(actual.at(0).toObject()["version"].toInt(-1),0);
+        QCOMPARE(actual.at(4).toObject()["version"].toInt(),2);
+    }
+
+    void contactProtocolFixture()
+    {
+        OpenWakeConfigGuard config;
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        QString answer;
+        serveCompletions(server,bodies,[&](int){return answer;});
+        const QStringList scenarios{
+            "我今天发现了一个有趣的现象，雨停后窗户上的水珠像星图。",
+            "我准备先安静地专心画一会儿，画完再来找你。",
+            "下午打算试试新买的拼图，还没决定要不要开始。",
+            "刚才说的事情已经解决了，谢谢你听我说。"};
+        for (const auto &kind:QStringList{"reflection","concern","open_wake","disabled"}) {
+            auto wake=openWakeTestJson(true,12);
+            wake["allow_contact"]=kind!="disabled";
+            QVERIFY(config.write(wake,{{"enabled",true},{"private_writing",true},
+                {"quiet_hours",QJsonObject{{"start","00:00"},{"end","00:00"}}},
+                {"targets",QJsonArray{QJsonObject{{"channel","pet"},{"session_id","default"}}}}},40));
+            for (int i=0;i<scenarios.size();++i) {
+                QTemporaryDir dir;
+                QVERIFY(dir.isValid());
+                const auto path=dir.filePath("ab.db");
+                MemoryManager db(path);
+                RequestMeta meta;
+                meta.eventId=meta.runId="ab-fixture";
+                meta.subject="user";
+                const auto turn=db.recordInput(scenarios[i],meta,true);
+                QVERIFY(turn>0 && db.recordQuiet(turn,"close"));
+                QJsonObject context;
+                if (kind=="reflection" || kind=="concern") {
+                    context=db.claimPrivateReflection(12,60);
+                    answer=R"({"choice":"rest"})";
+                    if (kind=="concern") {
+                        QVERIFY(db.finishPrivateReflection(turn,1,"consider","想知道后来如何了"));
+                        RawSqlConnection raw(path,"ab");
+                        QVERIFY(raw.open());
+                        QVERIFY(raw.exec("UPDATE private_reflection SET next_check_at=unixepoch()-1"));
+                        QVERIFY(raw.exec("UPDATE thought_review_log SET started_at=started_at-120"));
+                        context=db.claimDueConcern(12,60);
+                        answer=R"({"concern_action":"keep","forget":{"next_check_after_minutes":0}})";
+                    }
+                } else {
+                    QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+                    context=db.claimOpenWake(12,60,12,50,3);
+                    context["kind"]="open_wake";
+                    answer=R"({"schema_version":1,"decision":"rest","note":"","next_wake":{"mode":"after","after_minutes":30}})";
+                }
+                QVERIFY(!context.isEmpty());
+                LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+                model.setMemoryManager(&db);
+                model.setCognitiveContextActualEnabled(true);
+                QSignalSpy done(&model,&LLMService::privateReviewFinished);
+                const int before=bodies.size();
+                model.requestPrivateReview(context["id"].toInteger(),context["version"].toInt(),context);
+                QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,5000);
+                QCOMPARE(bodies.size(),before+1);
+                QVERIFY(done.first()[3].toString().isEmpty());
+                const auto body=bodies.last();
+                const auto messages=QJsonDocument::fromJson(body).object()["messages"].toArray();
+                const auto task=messages.at(messages.size()-2).toObject()["content"].toString();
+                const auto schema=messages.at(messages.size()-3).toObject()["content"].toString();
+                if (kind=="open_wake" || kind=="disabled") {
+                    QVERIFY(!task.contains("rest|reflect|"));
+                    QCOMPARE(schema.contains("activity_action|contact"),kind=="open_wake");
+                    QCOMPARE(task.contains("allow_contact=true"),kind=="open_wake");
+                } else {
+                    QVERIFY(task.contains("适合打扰时可选 now"));
+                    QVERIFY(!task.contains("没有符合依据时用"));
+                }
+                const auto dest=qEnvironmentVariable("MAKO_AB_DIR");
+                if (!dest.isEmpty()) {
+                    QFile f(QDir(dest).filePath(kind+QString::number(i)+".json"));
+                    QVERIFY(f.open(QIODevice::WriteOnly));
+                    QCOMPARE(f.write(body),body.size());
+                }
+            }
+        }
+    }
+
     void stageZeroObservation()
     {
         using namespace WakeObservation;

@@ -1,6 +1,7 @@
 #include "evidencetime.h"
 #include "mattersemantics.h"
 #include "memorymanager.h"
+#include "reviewtransaction.h"
 #include "personasnapshot.h"
 #include "actionorigin.h"
 #include "actionpolicy.h"
@@ -6236,7 +6237,8 @@ bool MemoryManager::recordReviewFailure(const QString &sourceKind, const QString
         if (!ActivityRef::parse(ref, &activityRef, nullptr))
             return fail(QStringLiteral("invalid_source"));
     }
-    if (!m_db.transaction()) return databaseFailure("begin", m_db.lastError());
+    QSqlError beginError;
+    if (!beginReviewWrite(m_db,beginError)) return databaseFailure("begin",beginError);
     auto rollback = qScopeGuard([this] { m_db.rollback(); });
     QSqlError queryError;
     QString snapshotError;
