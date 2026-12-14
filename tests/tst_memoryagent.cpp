@@ -26,8 +26,9 @@
 #include "memoryagent.h"
 #include "memoryexecutor.h"
 #include "memorymanager.h"
-#include "wakeobservation.h"
-WakeObservation::Exposure observeWakeExposure(const QJsonArray &,const CognitiveContext &,const CognitiveProjection &);
+#include "wakeexposure.h"
+#include "runtimelog.h"
+
 #include <QScopeGuard>
 #include "memoryrecalltool.h"
 #include "memoryrecalltypes.h"
@@ -5205,6 +5206,128 @@ private slots:
         }
     }
 
+    void pairedModelTrace()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto oldObserve=qgetenv("MAKO_WAKE_OBSERVE");
+        const auto oldPath=qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        const bool oldConfigured=WakeObservation::configured.load();
+        qunsetenv("MAKO_WAKE_OBSERVE");
+        qunsetenv("MAKO_WAKE_OBSERVE_PATH");
+        auto restore=qScopeGuard([&]{
+            RuntimeLog::stop();
+            WakeObservation::detail::recorder().stop();
+            WakeObservation::configured.store(oldConfigured);
+            if (oldObserve.isEmpty()) qunsetenv("MAKO_WAKE_OBSERVE");
+            else qputenv("MAKO_WAKE_OBSERVE",oldObserve);
+            if (oldPath.isEmpty()) qunsetenv("MAKO_WAKE_OBSERVE_PATH");
+            else qputenv("MAKO_WAKE_OBSERVE_PATH",oldPath);
+        });
+        OpenWakeConfigGuard config;
+        QVERIFY(config.write(openWakeTestJson(true,12),{{"enabled",true},{"private_writing",true},
+            {"quiet_hours",QJsonObject{{"start","00:00"},{"end","00:00"}}},
+            {"targets",QJsonArray{QJsonObject{{"channel","pet"},{"session_id","default"}}}}},40));
+        RuntimeLog::start(dir.path());
+        const auto logs=dir.filePath("logs");
+        QVERIFY(RuntimeLog::applySettings(logs,{{"logging",QJsonObject{{"wake_observation",true},{"private_trace",true}}},
+                                                {"api",QJsonObject{{"deepseek_api_key","TRACE-SECRET-KEY"}}}}));
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        const QString answer=QStringLiteral(R"({"choice":"rest"})");
+        serveCompletions(server,bodies,[&](int){return answer;});
+        const QString scenario=QStringLiteral("雨停后窗户上的水珠像星图，这条只用合成数据验证配对追踪。");
+        QTemporaryDir dbDir;
+        MemoryManager db(dbDir.filePath("trace.db"));
+        RequestMeta meta;
+        meta.eventId=meta.runId="trace-fixture";
+        meta.subject="user";
+        const auto turn=db.recordInput(scenario,meta,true);
+        QVERIFY(turn>0 && db.recordQuiet(turn,"close"));
+        const auto context=db.claimPrivateReflection(12,60);
+        QVERIFY(!context.isEmpty());
+        LLMService model("TRACE-SECRET-KEY",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        model.setCognitiveContextActualEnabled(true);
+        QSignalSpy done(&model,&LLMService::privateReviewFinished);
+        model.requestPrivateReview(context["id"].toInteger(),context["version"].toInt(),context);
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,5000);
+        QVERIFY(done.first()[3].toString().isEmpty());
+        QCOMPARE(bodies.size(),1);
+        RuntimeLog::stop();
+        QDir diagDir(logs+"/diagnostic"), privateDir(logs+"/private");
+        const auto names=diagDir.entryList({"trace_*.jsonl"});
+        QCOMPARE(names.size(),1);
+        QVERIFY(privateDir.entryList({"trace_*.jsonl"}).contains(names.first()));
+        QFile diagFile(diagDir.filePath(names.first())), privateFile(privateDir.filePath(names.first()));
+        QVERIFY(diagFile.open(QIODevice::ReadOnly) && privateFile.open(QIODevice::ReadOnly));
+        const auto diagBytes=diagFile.readAll(), privateBytes=privateFile.readAll();
+        QVERIFY(!diagBytes.contains(scenario.toUtf8()) && !diagBytes.contains("TRACE-SECRET-KEY")
+                && !diagBytes.contains("private_data"));
+        QVERIFY(!privateBytes.contains("TRACE-SECRET-KEY"));
+        QHash<qint64,QJsonObject> diagRows, privateRows;
+        QHash<qint64,QMap<int,QByteArray>> privateParts;
+        QHash<qint64,QJsonObject> partHeads;
+        for (const auto &line:diagBytes.split('\n')) {
+            if (line.isEmpty()) continue;
+            const auto row=QJsonDocument::fromJson(line).object();
+            diagRows.insert(row["trace_seq"].toInteger(),row);
+        }
+        for (const auto &line:privateBytes.split('\n')) {
+            if (line.isEmpty()) continue;
+            const auto row=QJsonDocument::fromJson(line).object();
+            const auto seq=row["trace_seq"].toInteger();
+            if (row.contains("part")) {
+                privateParts[seq].insert(row["part"].toInt(),
+                                         QByteArray::fromBase64(row["private_json_b64"].toString().toLatin1()));
+                partHeads.insert(seq,row);
+            } else {
+                privateRows.insert(seq,row);
+            }
+        }
+        for (auto it=privateParts.constBegin();it!=privateParts.constEnd();++it) {
+            const auto head=partHeads.value(it.key());
+            QCOMPARE(it.value().size(),head["parts"].toInt());
+            QByteArray joined;
+            int expected=1;
+            for (auto part=it.value().constBegin();part!=it.value().constEnd();++part) {
+                QCOMPARE(part.key(),expected++);
+                joined+=part.value();
+            }
+            QVERIFY(head["complete"].toBool());
+            QVERIFY(!privateRows.contains(it.key()));
+            privateRows.insert(it.key(),QJsonObject{{"run_log",head["run_log"]},{"phase",head["phase"]},
+                                                     {"trace_seq",head["trace_seq"]},
+                                                     {"private_data",QJsonDocument::fromJson(joined).object()}});
+        }
+        QCOMPARE(privateRows.size(),diagRows.size());
+        QVERIFY(!diagRows.isEmpty());
+        bool pairedRequest=false, pairedResponse=false, assembled=false;
+        for (auto it=diagRows.constBegin();it!=diagRows.constEnd();++it) {
+            const auto row=it.value();
+            const auto twin=privateRows.value(it.key());
+            QVERIFY(!twin.isEmpty());
+            QCOMPARE(twin.value("run_log"),row.value("run_log"));
+            QCOMPARE(twin.value("phase"),row.value("phase"));
+            if (privateParts.contains(it.key())) assembled=true;
+            if (row["phase"]=="model_request" && row["entry"]=="review") {
+                pairedRequest=twin.contains("private_data");
+                if (pairedRequest) {
+                    const auto messages=twin["private_data"].toObject()["messages"].toArray();
+                    QCOMPARE(messages.size(),row["message_count"].toInt());
+                    QVERIFY(QJsonDocument(messages).toJson(QJsonDocument::Compact).contains(scenario.toUtf8()));
+                    QVERIFY(!row.contains("private_data"));
+                }
+            }
+            if (row["phase"]=="model_response" && row.contains("call_id")) {
+                pairedResponse=true;
+                QCOMPARE(twin["private_data"].toObject()["content"].toString(),answer);
+            }
+        }
+        QVERIFY(pairedRequest && pairedResponse && assembled);
+    }
+
     void stageZeroObservation()
     {
         using namespace WakeObservation;
@@ -5449,6 +5572,49 @@ private slots:
         for (const auto mode : {"json_parse","network_error","superseded"})
             QCOMPARE(bytes.count(mode),1);
         QCOMPARE(bytes.count("\"state\":\"deferred\""),3);
+    }
+
+    void thoughtSettingsLifecycle()
+    {
+        const auto old=qgetenv("MAKO_THOUGHT_SESSIONS");
+        auto reset=qScopeGuard([&]{qputenv("MAKO_THOUGHT_SESSIONS",old);});
+        qunsetenv("MAKO_THOUGHT_SESSIONS");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        OpenWakeConfigGuard guard;
+        QVERIFY(guard.write(openWakeTestJson(true,12),{},40));
+        auto &cfg=ConfigManager::instance();
+        const auto set=[&](bool on){
+            QJsonObject cognition{{"open_wake",openWakeTestJson(true,12)},
+                {"thought_sessions",QJsonObject{{"enabled",on}}}};
+            return cfg.writeConfigDocument("identity.json",QJsonDocument(QJsonObject{{"cognition",cognition},
+                {"proactive",QJsonObject{{"daily_limit",40}}}}).toJson(),nullptr);
+        };
+        QVERIFY(set(true));
+        const auto path=dir.filePath("synthetic.db");
+        {
+            MemoryManager db(path);
+            QCOMPARE(db.runtimeCounters()["schema"].toInt(),33);
+            QVERIFY(!db.thoughtSessionsEnabled());
+        }
+        qputenv("MAKO_THOUGHT_SESSIONS","1");
+        {
+            MemoryManager db(path);
+            QCOMPARE(db.runtimeCounters()["schema"].toInt(),34);
+            qunsetenv("MAKO_THOUGHT_SESSIONS");
+            QVERIFY(db.thoughtSessionsEnabled());
+            QVERIFY(set(false));
+            QVERIFY(!db.thoughtSessionsEnabled());
+            qputenv("MAKO_THOUGHT_SESSIONS","1");
+            QVERIFY(db.thoughtSessionsEnabled());
+            qputenv("MAKO_THOUGHT_SESSIONS","0");
+            QVERIFY(set(true));
+            QVERIFY(!db.thoughtSessionsEnabled());
+        }
+        qunsetenv("MAKO_THOUGHT_SESSIONS");
+        MemoryManager reopened(path);
+        QVERIFY(reopened.thoughtSessionsEnabled());
+        QCOMPARE(reopened.runtimeCounters()["reviews"].toInt(-1),0);
     }
 
     void stageZeroSettingsToggle()

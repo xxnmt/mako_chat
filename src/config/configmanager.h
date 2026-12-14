@@ -49,16 +49,15 @@ struct ProactiveConfig {
 };
 
 // 语义核验（报告切片 C）。identity.json：
-//   cognition.semantic_verifier.enabled / max_verifier_calls / max_repairs
-// 缺省值即安全默认：核验开启、每 action 最多 1 次核验 + 1 次修复。
+//   cognition.semantic_verifier.enabled / max_verifier_calls
+// 缺省值即安全默认：核验开启、当前生产调用每行动最多一次核验，不自动重写。
 struct SemanticVerifierConfig {
     bool enabled = true;                       // 是否允许调用一次性语义验证器
-    int maxVerifierCalls = 1;                  // 每个 action 最多几次 verifier 调用
-    int maxRepairs = 1;                        // 每个 action 最多几次 constrained repair
+    int maxVerifierCalls = 1;                  // 0 禁用；正数不增加实际调用次数
 };
 
 // R12-1a 内部唤醒（OpenWake）配置。identity.json 的 cognition.open_wake 段。
-// 本片只做内部 rest/reflect：allowContact 会被解析保存，但运行时绝不产生 contact；
+// allowContact 控制是否允许提出主动联系，提交仍需独立授权和核验。
 // enabled=false 时不创建唤醒，daily_limit=0 时连 OpenWake 一起停掉（由协调器门控）。
 // 所有整数字段在 ConfigManager 里夹紧，运行期不再二次判断。
 struct OpenWakeConfig {
@@ -68,7 +67,7 @@ struct OpenWakeConfig {
     static constexpr int maxDailyLimit = 96;
 
     bool enabled = false;             // cognition.open_wake.enabled
-    bool allowContact = false;        // 本片仅解析，运行时不产生 contact
+    bool allowContact = false;        // 允许提出主动联系
     int initialDelaySeconds = 900;    // 首次调度延迟（60..86400）
     int minIntervalSeconds = 300;     // 模型可提议的最小间隔（300..86400，内部秒）
     int defaultIntervalSeconds = 1800;// 模型没给 next_wake 时的默认间隔（300..86400）
@@ -130,10 +129,6 @@ public:
     QString getPythonPath() const;
     void setPythonPath(const QString &path);
     void setGPTSovitsRootPath(const QString &path);
-    QString getGPTModelDir() const;
-    void setGPTModelDir(const QString &path);
-    QString getSoVITSModelDir() const;
-    void setSoVITSModelDir(const QString &path);
 
     int getShortMemoryLength();
     void setShortMemoryLength(const int length);
@@ -175,12 +170,16 @@ public:
     SemanticVerifierConfig getSemanticVerifierConfig();
     // R12-1a：OpenWake 调度配置（identity.json 的 cognition.open_wake 段），已夹紧。
     OpenWakeConfig getOpenWakeConfig() const;
+    bool thoughtSessionsConfigured() const { ensureIdentityLoaded(); return m_thoughtSessions; }
+    bool thoughtSessionsRequested() const {
+        const auto flag=qgetenv("MAKO_THOUGHT_SESSIONS");
+        return flag=="1" || (flag!="0" && thoughtSessionsConfigured());
+    }
     // R12-2a：OpenWake 主动联系授权（cognition.open_wake.allow_contact，默认 false）。
     // 与 enabled 独立：允许联系不代表允许创建唤醒；未显式开启时永远返回 false。
     // 这是纯读取确认接口，不改变任何 UI/写配置行为。
     bool openWakeAllowContact() const;
     // R12-1a：认知快照提示词字节预算（cognition.snapshot_budget_bytes，默认 4096，夹 2048..8192）。
-    // 本片只解析/保存，快照 builder 的接线由下一 agent 完成。
     int getSnapshotBudgetBytes() const;
     // R12-C4：统一认知上下文实际投影开关（cognition.context_actual_enabled）。
     // 仅配置值；进程环境变量 MAKO_COGNITIVE_CONTEXT_ACTUAL 可临时覆盖（见 LLMService）。
@@ -243,11 +242,11 @@ private:
     QString m_logDirectory;
     int m_inputPauseMs = 1600;
     bool m_separateLogRuns = true;
-    bool m_observeWake = false;
+    bool m_privateTrace = true;
+    mutable bool m_thoughtSessions = false;
+    bool m_observeWake = true;
     QString m_configDirPath;
     QString m_configFilePath;
-    QString m_gptModelDir;
-    QString m_sovitsModelDir;
 
 
 };

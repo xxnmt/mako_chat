@@ -216,7 +216,6 @@ app_data/config/identity.json
 | `group_memory_allow` | `[]` | 群号数组 | 允许进入群记忆的群 |
 | `group_memory_mode` | `{}` | map | 群号 → `strict_whitelist` / `group_authorized`；缺省 strict |
 | `group_sender_allowlist` | `{}` | map | 群号 → 允许“记录+回复”的成员 QQ 列表 |
-| `group_retention_days` | `30` | 1–3650 | 群记忆保留期；清理逻辑尚未接入，见 [当前状态](STATUS.md) |
 | `membership_refresh_minutes` | `30` | 0–1440 | 成员快照刷新间隔；`0` 关闭定时刷新 |
 | `membership_max_age_minutes` | `1440` | 1–10080 | 快照超过该时长视为过期；跨群检索 fail closed |
 
@@ -237,7 +236,6 @@ app_data/config/identity.json
 "group_sender_allowlist": {
     "123456789": [20001]
 },
-"group_retention_days": 30,
 "membership_refresh_minutes": 30,
 "membership_max_age_minutes": 1440
 ```
@@ -251,8 +249,6 @@ app_data/config/identity.json
 | `python_path` | 空 | 启动 API 服务使用的 python |
 | `gpt_weights_path` | 空 | GPT 模型 `.ckpt` |
 | `sovits_weights_path` | 空 | SoVITS 模型 `.pth` |
-| `gpt_model_dir` | 空 | GPT 模型目录 |
-| `sovits_model_dir` | 空 | SoVITS 模型目录 |
 | `reference_audio_dir` | 空（使用 `app_data/reference_audio`） | 参考音频文件夹。通过设置页选择或恢复默认，保存后在下次合成时生效 |
 
 运行行为（2026-11-19）：mock 使用模拟提供者，不启动 GPT-SoVITS，也不请求语音接口。api 尝试启动配置的 Python/API；启动失败或合成失败仍交付文字。保存设置会检查模式、Python 路径和根目录是否变化，变化时切换提供者，作废旧合成回调；普通设置保存不会重启服务。程序只停止自己创建的进程，9880 端口被外部服务占用时报告启动失败并保留外部服务。本轮未增加“接管已有外部 API”模式。
@@ -288,9 +284,6 @@ app_data/config/identity.json
     "quiet_hours": { "start": "23:00", "end": "08:00" },
     "targets": [
       { "channel": "pet", "session_id": "default" }
-    ],
-    "schedule": [
-      { "at": "07:30", "type": "fixed" }
     ]
   }
 }
@@ -303,7 +296,7 @@ app_data/config/identity.json
 | `memory.blind_zones` | `[]` | 不入长期记忆的渠道/会话；元素为 `{channel, session_id}` |
 | `memory.retrieval.index_enabled` | `true` | 启用 raw/chat 检索块。结构化来源直接读取原表 |
 | `memory.retrieval.auto_backfill` | `false` | 控制启动或应用配置时是否从原始记录回填空的片段索引。已有片段的自动向量化由 `index_enabled` 和 `embedding_enabled` 控制。 |
-| `memory.retrieval.legacy_fallback` | 已撤销 | 旧字段会被忽略，下次保存时移除 |
+| `memory.retrieval.legacy_fallback` | 已撤销 | 不消费，旧键按原文件保留 |
 | `memory.retrieval.candidate_limit` | `40` | 每路候选上限 |
 | `memory.retrieval.rerank_limit` | `10` | 重排后上限，最终还受请求条数限制 |
 | `memory.retrieval.embedding_enabled` | `false` | 与 `index_enabled` 同时开启时，应用启动会补当前模型缺失的向量，日常新增 raw/chat 正文也会触发后台补算。使用 DashScope 时，符合读取规则的正文会发给所配置的服务。 |
@@ -326,11 +319,10 @@ app_data/config/identity.json
 | `proactive.idle_seconds` | `1800` | 开始回顾/写作所需的前台输入空闲时长 |
 | `proactive.quiet_hours` | `23:00`–`08:00` | 暂停主动联系与分享的时段；不阻止私下写作 |
 | `proactive.targets` | `[]` | 明确配置的草稿分享目标；仅 Pet/default 或主人 QQ 私聊，最多选择一个可用目标 |
-| `proactive.schedule` | `[]` | 定时项：`at` + `type=fixed/random`（预留） |
 
 后台合并约 250 毫秒内的新增片段，每批最多发送 10 条不同正文。可检索的片段先进入词面索引，向量写回后加入语义召回。失败时从 1 秒开始退避，最长间隔 60 秒。重启会继续检查当前模型的缺口。日志中的 `[MemoryIndex] embedding scan` 给出本次检查与准许向量化的片段数。盲区及命中屏蔽、脱敏规则的片段会跳过，因此活跃片段数可以大于向量数。
 
-> 私下写作与主动联系分开：`private_writing` 控制回顾/写作，`enabled` 控制主动联系/分享。`targets` 缺省为空时不会主动投递草稿；`schedule` 仍只解析。
+> 私下写作与主动联系分开：`private_writing` 控制回顾/写作，`enabled` 控制主动联系/分享。`targets` 缺省为空时不会主动投递草稿；`schedule` 不参与调度，旧键保留。
 
 ---
 
@@ -398,9 +390,15 @@ QQ 群与私聊账号分别使用权限表。群的「允许记录」指长期�
 
 ### 实时日志
 
-「设置 → 高级与诊断 → 日志与诊断」可选日志根目录。`logging.directory` 留空使用程序旁的 `app_data/logs`，相对路径从 `app_data` 解析。保存后切换，不搬移旧文件。旧版直接保存在根目录的日志可能含私人内容。
+「设置 → 日志与诊断」可选日志根目录。`logging.directory` 留空使用程序旁的 `app_data/logs`，相对路径从 `app_data` 解析。保存后切换，不搬移旧文件。旧版直接保存在根目录的日志可能含私人内容。
 
 - `diagnostic/` 默认写入。仅输出允许的模块、事件、枚举、数量、时长、引用与匿名关联号。未识别的自由文本保留级别、序号、长度或调用位置，部分未知原因以匿名码表示。Qt 控制台使用同一脱敏消息。匿名代号依赖本地 `app_data/.diagnostic-salt`，不要分享该文件。时间与活动轨迹仍可能涉及隐私，外发前请检查。
-- `private/` 由原 `memory.debug_full_logs` 控制，默认关闭。开启后另存 Qt 原始事件并打开正文调试输出。过滤配置中的凭据和常见认证格式，文件仍属敏感资料。关闭不会删除已有文件。仅记录程序实际输出的内容，不录制全部网络流量。
+- `private/` 中的文本由 `memory.debug_full_logs` 控制，默认关闭。开启后另存 Qt 原始事件并打开正文调试输出。过滤配置中的凭据和常见认证格式，文件仍属敏感资料。关闭不会删除已有文件。仅记录程序实际输出的内容，不录制全部网络流量。
 - `logging.separate_runs` 默认开启，每次运行新建带毫秒和随机后缀的文件。关闭则按本地日追加。两份文件同名，用 `run_log` 和 `seq` 配对，时间戳一致。原始事件可能跨多行。每条写入后立即 flush，不承诺断电持久性。
-- `logging.wake_observation` 默认关闭，保存后热更新，不改变唤醒计划、预算或联系权限。建议没有进行中的回顾时切换。进程环境变量 `MAKO_WAKE_OBSERVE=0/1` 优先。运行追踪写入日志目录下的 `trace/trace_<启动时间>_<运行编号>.jsonl`，每次启动独立建档，可用 `MAKO_WAKE_OBSERVE_PATH` 指定文件。旧 `app_data/observability/wake_observation.jsonl` 不搬迁、不续写。通过 run_log 和 seq 关联诊断日志，通过 trace_id 关联带明确来源与版本的事件。详见 [运行追踪说明](RUNTIME_TRACE.md)。关闭后已排队事件仍可能完成写入，进程中的写盘线程可保持待命。
+- `logging.wake_observation` 默认开启，保存后热更新，不改变唤醒计划、预算或联系权限。建议没有进行中的回顾时切换。进程环境变量 `MAKO_WAKE_OBSERVE=0/1` 优先。运行追踪写入日志目录下的 `diagnostic/trace_<启动时间>_<运行编号>.jsonl`，每次启动独立建档，可用 `MAKO_WAKE_OBSERVE_PATH` 指定文件。旧 `app_data/observability/wake_observation.jsonl` 不搬迁、不续写。通过 run_log 和 seq 关联诊断日志，通过 trace_id 关联带明确来源与版本的事件。详见 [运行追踪说明](RUNTIME_TRACE.md)。关闭后已排队事件仍可能完成写入，进程中的写盘线程可保持待命。
+
+## R13-A 设置补充
+
+- identity.json 的 cognition.thought_sessions.enabled 在自主认知页，默认关闭。MAKO_THOUGHT_SESSIONS 取 0 或 1 时覆盖配置。旧的显式环境启用仍可触发 v33 到 v34 初始化，普通界面开关不会升级数据库。关闭后不再授权读取、绑定或追加，已经发送的请求无法撤回。
+- setting.json 的 logging.private_trace 默认开启。只在运行追踪有效且未指定单文件路径时，另存私人结构化追踪。私人 TXT 与私人 JSONL 独立授权。两者都可能含敏感信息。
+- qq.group_retention_days、tts.gpt_model_dir、tts.sovits_model_dir、cognition.semantic_verifier.max_repairs 退役。旧键保留，不清理历史。具体见 [清单](R13_A_CONFIGURATION_INVENTORY.md) 和 [退役依据](R13_A_RETIREMENT_REPORT.md)。

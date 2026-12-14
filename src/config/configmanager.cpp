@@ -55,7 +55,8 @@ bool ConfigManager::loadSetting()
     QJsonObject rootObj = doc.object();
     m_inputPauseMs = qBound(0,rootObj["conversation"].toObject()["input_pause_ms"].toInt(1600),6000);
     const auto logging = rootObj["logging"].toObject();
-    m_observeWake = logging["wake_observation"].toBool(false);
+    m_privateTrace = (!logging.contains("private_trace") || logging.value("private_trace").toBool());
+    m_observeWake = (!logging.contains("wake_observation") || logging.value("wake_observation").toBool());
     WakeObservation::configured.store(m_observeWake, std::memory_order_relaxed);
     m_logDirectory = logging["directory"].toString().trimmed();
     m_separateLogRuns = logging["separate_runs"].toBool(true);
@@ -283,8 +284,6 @@ bool ConfigManager::loadSetting()
         m_qqGroupMemory.enabled = qqObj.value("group_memory_enabled").toBool(false);
         m_qqGroupMemory.groupAllow =
             readIdArray(qqObj.value("group_memory_allow").toArray());
-        m_qqGroupMemory.retentionDays =
-            qBound(1, qqObj.value("group_retention_days").toInt(30), 3650);
         m_qqGroupMemory.membershipRefreshMinutes =
             qBound(0, qqObj.value("membership_refresh_minutes").toInt(30), 1440);
         m_qqGroupMemory.membershipMaxAgeMinutes =
@@ -322,8 +321,6 @@ bool ConfigManager::loadSetting()
         m_gptWeightsPath = ttsObj.value("gpt_weights_path").toString("");
         m_sovitsWeightsPath = ttsObj.value("sovits_weights_path").toString("");
         m_gptSovitsRootPath = ttsObj.value("gpt_sovits_root_path").toString("");
-        m_gptModelDir = ttsObj.value("gpt_model_dir").toString("");
-        m_sovitsModelDir = ttsObj.value("sovits_model_dir").toString("");
         m_pythonPath = ttsObj.value("python_path").toString("");
     }
 
@@ -447,7 +444,6 @@ QJsonObject ConfigManager::effectiveSettings() const
         groupMemoryAllow.append(static_cast<double>(id));
     }
     qqObj.insert("group_memory_allow", groupMemoryAllow);
-    qqObj.insert("group_retention_days", m_qqGroupMemory.retentionDays);
     qqObj.insert("membership_refresh_minutes",
                  m_qqGroupMemory.membershipRefreshMinutes);
     qqObj.insert("membership_max_age_minutes",
@@ -472,7 +468,7 @@ QJsonObject ConfigManager::effectiveSettings() const
     qqObj.insert("group_sender_allowlist", senderAllowMap);
 
     QJsonObject rootObj;
-    rootObj.insert("logging", QJsonObject{{"directory",m_logDirectory},{"separate_runs",m_separateLogRuns},{"wake_observation",m_observeWake}});
+    rootObj.insert("logging", QJsonObject{{"directory",m_logDirectory},{"separate_runs",m_separateLogRuns},{"wake_observation",m_observeWake},{"private_trace",m_privateTrace}});
     rootObj.insert("conversation", QJsonObject{{"input_pause_ms",m_inputPauseMs}});
     rootObj.insert("api", apiObj);
     rootObj.insert("memory", memoryObj);
@@ -485,8 +481,6 @@ QJsonObject ConfigManager::effectiveSettings() const
     ttsObj.insert("gpt_weights_path", m_gptWeightsPath);
     ttsObj.insert("sovits_weights_path", m_sovitsWeightsPath);
     ttsObj.insert("gpt_sovits_root_path", m_gptSovitsRootPath);
-    ttsObj.insert("gpt_model_dir", m_gptModelDir);
-    ttsObj.insert("sovits_model_dir", m_sovitsModelDir);
     ttsObj.insert("python_path", m_pythonPath);
     rootObj.insert("tts", ttsObj);
     return rootObj;
@@ -563,6 +557,7 @@ bool ConfigManager::writeConfigDocument(const QString &name, const QByteArray &c
             if ((root.contains("logging") && !root["logging"].isObject())
                 || !checkType("logging","directory",QJsonValue::String)
                 || !checkType("logging","separate_runs",QJsonValue::Bool)
+                || !checkType("logging","private_trace",QJsonValue::Bool)
                 || !checkType("logging","wake_observation",QJsonValue::Bool)
                 || !checkType("memory","debug_full_logs",QJsonValue::Bool))
                 return fail(QStringLiteral("日志设置格式无效"));
@@ -585,6 +580,11 @@ bool ConfigManager::writeConfigDocument(const QString &name, const QByteArray &c
                    || !checkType("identity", "master", QJsonValue::Object)
                    || !checkType("memory", "blind_zones", QJsonValue::Array)
                    || !checkType("proactive", "targets", QJsonValue::Array)
+                   || !checkType("cognition", "thought_sessions", QJsonValue::Object)
+                   || ([&] {
+                        const auto value=root["cognition"].toObject()["thought_sessions"].toObject().value("enabled");
+                        return !value.isUndefined() && !value.isBool();
+                   })()
                    || !checkType("cognition", "semantic_verifier", QJsonValue::Object)) {
             return fail(QStringLiteral("请检查身份、盲区和主动活动字段的对象或数组类型"));
         }
@@ -610,26 +610,6 @@ void ConfigManager::initAppDataPath()
     else{
         qDebug()<<"[ConfigManager]目录已存在，无需重复创建:"<<m_configDirPath;
     }
-}
-
-QString ConfigManager::getGPTModelDir() const
-{
-    return m_gptModelDir;
-}
-
-void ConfigManager::setGPTModelDir(const QString &path)
-{
-    m_gptModelDir=path;
-}
-
-QString ConfigManager::getSoVITSModelDir() const
-{
-    return m_sovitsModelDir;
-}
-
-void ConfigManager::setSoVITSModelDir(const QString &path)
-{
-    m_sovitsModelDir=path;
 }
 
 QString ConfigManager::getApiKey() const
@@ -924,12 +904,11 @@ void ConfigManager::ensureIdentityLoaded() const
     // 语义核验（切片 C）：缺省开启核验；预算在这里夹紧，运行期不再二次判断。
     {
         const QJsonObject cognitionObj = rootObj.value("cognition").toObject();
+        m_thoughtSessions = cognitionObj["thought_sessions"].toObject()["enabled"].toBool(false);
         const QJsonObject verifierObj = cognitionObj.value("semantic_verifier").toObject();
         m_semanticVerifier.enabled = verifierObj.value("enabled").toBool(true);
         m_semanticVerifier.maxVerifierCalls =
             qBound(0, verifierObj.value("max_verifier_calls").toInt(1), 4);
-        m_semanticVerifier.maxRepairs =
-            qBound(0, verifierObj.value("max_repairs").toInt(1), 2);
         // R12-0 回顾失败退避：数组元素 30..86400 秒、最多 5 个；max_review_failures 1..10。
         // 非法/缺失时沿用默认 [120,300,900] 与 4（三次退避后第 4 次 suspended），不改 schema、不做配置迁移。
         m_proactive.reviewBackoffSeconds = {120, 300, 900};
@@ -1102,6 +1081,7 @@ void ConfigManager::reloadIdentity()
     m_followExternalMood = true;
     m_proactive = ProactiveConfig();
     m_semanticVerifier = SemanticVerifierConfig();
+    m_thoughtSessions = false;
     m_openWake = OpenWakeConfig();
     m_snapshotBudgetBytes = 4096;
     ensureIdentityLoaded();

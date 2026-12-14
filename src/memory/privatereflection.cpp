@@ -1024,7 +1024,11 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishConcernReview(qlonglo
         ConfigManager::instance().getProactiveConfig().concernDefaultCheckMinutes;
     const int minutes=qBound(0,proposal["forget"].toObject()["next_check_after_minutes"]
                                     .toInt(concernDefaultMinutes),10080);
-    if (!m_db.transaction()) return fail("db_error");
+    QSqlError beginError;
+    if (!beginReviewWrite(m_db,beginError)) {
+        qWarning().noquote()<<"[Concern] db_failure stage=begin code="<<beginError.nativeErrorCode();
+        return fail("db_error");
+    }
     auto rollback=qScopeGuard([this]{m_db.rollback();});
     QSqlQuery q(m_db);
     // 与领取时一致的来源校验：只有仍处于 pending 且 version 匹配的领取才能落库。

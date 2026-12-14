@@ -5,7 +5,7 @@
 #include "llmservice.h"
 #include "evidencetime.h"
 #include "actionpolicy.h"
-#include "wakeobservation.h"
+#include "wakeexposure.h"
 #include <optional>
 #include <algorithm>
 #include "configmanager.h"
@@ -41,6 +41,44 @@
 #include "debuglog.h"
 
 namespace {
+// Only public response fields and the already assembled messages. No headers,
+// transport errors, hidden reasoning or additional memory reads.
+void traceModelRequest(QNetworkReply *reply,const char *entry,const QJsonObject &body,
+                       const QString &wakeResponse={},const QString &run={},const QString &source={},qint64 id=0,int version=0)
+{
+    if (!WakeObservation::enabled() || !WakeObservation::detail::runtimeSession.load()) return;
+    const auto token=QUuid::createUuid().toString(QUuid::Id128);
+    reply->setProperty("makoTrace",token);
+    QJsonObject row{{"phase","model_request"},{"call_id",token},{"entry",QLatin1String(entry)},
+                    {"message_count",body["messages"].toArray().size()}};
+    if (!wakeResponse.isEmpty()) row["response_id"]=wakeResponse;
+    if (!run.isEmpty()) row["run_id"]=WakeObservation::detail::recorder().alias(run);
+    if (id>0 && version>0 && QSet<QString>{"open_wake","activity","concern","reflection"}.contains(source))
+        row["trace_id"]=QString("%1:%2:%3").arg(source=="open_wake" ? "wake" : source).arg(id).arg(version);
+    QJsonObject data;
+    if (WakeObservation::detail::privateEnabled.load()) data["messages"]=body["messages"];
+    WakeObservation::detail::recorder().push(row,data);
+    QObject::connect(reply,&QNetworkReply::finished,reply,[reply,token]{
+        if (!WakeObservation::enabled() || !WakeObservation::detail::runtimeSession.load()) return;
+        WakeObservation::detail::recorder().push({{"phase","model_transport"},{"call_id",token},
+            {"network_code",int(reply->error())},{"http",reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt()}});
+    });
+}
+
+void traceModelResponse(QNetworkReply *reply,const QJsonObject &envelope)
+{
+    if (!WakeObservation::enabled() || !WakeObservation::detail::runtimeSession.load()) return;
+    const auto token=reply->property("makoTrace").toString();
+    if (token.isEmpty()) return;
+    const auto choices=envelope["choices"].toArray();
+    const auto message=choices.isEmpty() ? QJsonObject{} : choices.first().toObject()["message"].toObject();
+    QJsonObject data;
+    if (WakeObservation::detail::privateEnabled.load())
+        data={{"content",message["content"]},{"tool_calls",message["tool_calls"]}};
+    WakeObservation::detail::recorder().push({{"phase","model_response"},{"call_id",token},
+        {"content_chars",message["content"].toString().size()},{"tool_count",message["tool_calls"].toArray().size()}},data);
+}
+
 QJsonObject conversationReceipts(MemoryManager *memory, const RequestMeta &meta)
 {
     auto &config = ConfigManager::instance();
@@ -791,7 +829,7 @@ QJsonObject LLMService::capabilityManifest(const RequestMeta &meta) const
     QJsonObject manifest;
 
     // 记忆回忆：与 prepareReply 里的 toolMode 判定保持一致（渠道/turn 类型 +
-    // agent_mode=tool + 长期记忆开关），并且确实有记忆库可查时才列入。
+    // 主模型工具 + 长期记忆开关），并且确实有记忆库可查时才列入。
     // 未授予时不出现：这是正常的渠道差异，不必每轮都提醒她"不能查"。
     if (m_memoryManager
         && MemoryAgentTools::canExposeTools(meta, policy.agent)
@@ -1831,11 +1869,18 @@ void LLMService::sendChatRequest(const QJsonArray &messages,
     request.setTransferTimeout(120000);
     m_lastRequestMessages = requestMessages;
     if (debugFullLogsEnabled()) {
+        auto publicMessages=requestMessages;
+        for (int i=0;i<publicMessages.size();++i) {
+            auto row=publicMessages.at(i).toObject();
+            row.remove("reasoning_content");
+            publicMessages[i]=row;
+        }
         qDebug().noquote() << "[LLM][debug] messages:"
-                           << QString::fromUtf8(QJsonDocument(requestMessages).toJson(QJsonDocument::Indented));
+                           << QString::fromUtf8(QJsonDocument(publicMessages).toJson(QJsonDocument::Indented));
     }
     emit chatRequestPrepared(rootObj);
     auto *reply = m_networkManager->post(request, QJsonDocument(rootObj).toJson());
+    traceModelRequest(reply,"reply",rootObj,{},m_run.meta.runId);
     ++m_modelRequestCount;
     if (!m_run.consultedKeys.isEmpty()) m_consultationReply = reply;
     reply->setProperty("runId", m_run.meta.runId);
@@ -2326,6 +2371,7 @@ void LLMService::sendProactiveExpressionRequest()
     m_proactiveExpression->attemptTimer.start();
     auto *reply = m_extractManager->post(
         request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    traceModelRequest(reply,"expression",body,{},m_proactiveExpression->requestId);
     ++m_modelRequestCount;
     m_proactiveExpressionReply = reply;
     connect(reply, &QNetworkReply::finished, this,
@@ -2353,6 +2399,7 @@ void LLMService::handleProactiveExpressionReply(QNetworkReply *reply, quint64 ge
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const auto protocol = m_proactiveExpression->nativeProtocol ? "native" : "json_envelope";
     const auto envelope = QJsonDocument::fromJson(reply->readAll()).object();
+    traceModelResponse(reply,envelope);
     const auto choices = envelope.value(QStringLiteral("choices")).toArray();
     const auto choice = choices.isEmpty() ? QJsonObject{} : choices.first().toObject();
     const auto usage = envelope.value(QStringLiteral("usage")).toObject();
@@ -3586,6 +3633,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         }
     }
     auto *reply = m_extractManager->post(req,payload);
+    traceModelRequest(reply,"review",body,observationId,thread["origin"].toObject()["run_id"].toString(),kind,id,version);
     ++m_modelRequestCount;
     m_privateReviewReply = reply;
     connect(reply,&QNetworkReply::finished,this,
@@ -3622,6 +3670,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             } else {
                 const QJsonObject reviewResponse =
                     QJsonDocument::fromJson(reply->readAll()).object();
+                    traceModelResponse(reply,reviewResponse);
                 patchLastActualPromptTokens(reviewResponse.value(QStringLiteral("usage")).toObject());
                 const auto choices = reviewResponse["choices"].toArray();
                 const auto choice = choices.isEmpty() ? QJsonObject{} : choices.first().toObject();
@@ -3907,6 +3956,7 @@ VerifierCompletion readVerifierCompletion(QNetworkReply *reply, QJsonObject *res
     }
     QJsonParseError envelopeError;
     const auto envelope = QJsonDocument::fromJson(reply->readAll(), &envelopeError).object();
+    traceModelResponse(reply,envelope);
     if (envelopeError.error != QJsonParseError::NoError || envelope.isEmpty()) {
         completion.diagnostic = QStringLiteral("json_parse");
         return completion;
@@ -4537,9 +4587,9 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
     request.setTransferTimeout(30000);
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     request.setRawHeader("Authorization", ("Bearer " + m_apiKey).toUtf8());
-    auto *reply = m_extractManager->post(
-        request,
-        QJsonDocument(verifierRequestBody(inputText)).toJson(QJsonDocument::Compact));
+    const auto traceBody=verifierRequestBody(inputText);
+    auto *reply = m_extractManager->post(request,QJsonDocument(traceBody).toJson(QJsonDocument::Compact));
+    traceModelRequest(reply,"verifier",traceBody,{},requestId);
     ++m_modelRequestCount;
     InFlightVerifier inFlight;
     inFlight.reply = reply;
@@ -5019,9 +5069,9 @@ void LLMService::verifyActionProposalSemantics(const QJsonObject &request,
     networkRequest.setTransferTimeout(30000);
     networkRequest.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     networkRequest.setRawHeader("Authorization", ("Bearer " + m_apiKey).toUtf8());
-    auto *reply = m_extractManager->post(
-        networkRequest,
-        QJsonDocument(verifierRequestBody(inputText)).toJson(QJsonDocument::Compact));
+    const auto traceBody=verifierRequestBody(inputText);
+    auto *reply = m_extractManager->post(networkRequest,QJsonDocument(traceBody).toJson(QJsonDocument::Compact));
+    traceModelRequest(reply,"verifier",traceBody,{},requestId);
     ++m_modelRequestCount;
     InFlightVerifier inFlight;
     inFlight.reply = reply;
@@ -5307,6 +5357,7 @@ void LLMService::proposeObservation(const QJsonObject &job, const QJsonArray &hi
     timer.start();
     m_observationActive = true;
     auto *reply = m_extractManager->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    traceModelRequest(reply,"cognition",body);
     ++m_modelRequestCount;
     QPointer<MemoryManager> store(m_memoryManager);
     connect(reply, &QNetworkReply::finished, this, [this, reply, store, run, source, timer, channel, session, job, history, searchTerms, candidates, recovery] {
@@ -5314,6 +5365,7 @@ void LLMService::proposeObservation(const QJsonObject &job, const QJsonArray &hi
         m_observationActive = false;
         if (!store || store != m_memoryManager) return;
         const auto response = reply->isReadable() ? QJsonDocument::fromJson(reply->readAll()).object() : QJsonObject{};
+        traceModelResponse(reply,response);
         const auto choices = response["choices"].toArray();
         const auto finish = choices.isEmpty() ? QString() : choices.first().toObject()["finish_reason"].toString();
         const auto content = choices.isEmpty() ? QString() :
@@ -5664,6 +5716,7 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
     QString sourceIdsJson = QJsonDocument(sourceJsonArray).toJson(QJsonDocument::Compact);
 
     QNetworkReply *reply = m_extractManager->post(request, postData);
+    traceModelRequest(reply,"extract",rootObj);
     ++m_modelRequestCount;
 
     QPointer<LLMService> self(this);
@@ -5677,6 +5730,7 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
         if (reply->error() == QNetworkReply::NoError) {
             QByteArray responseData = reply->readAll();
             QJsonDocument jsonDoc = QJsonDocument::fromJson(responseData);
+        traceModelResponse(reply,jsonDoc.object());
             QString replyText = jsonDoc.object()["choices"].toArray()[0].toObject()["message"].toObject()["content"].toString();
 
             // 容错：清除 markdown 代码块标记
@@ -5825,6 +5879,7 @@ void LLMService::summarizeInteractionAsync(qlonglong interactionId,
 
     QNetworkReply *reply = m_interactionManager->post(
         request, QJsonDocument(rootObj).toJson());
+    traceModelRequest(reply,"interaction",rootObj);
     QPointer<LLMService> self(this);
     connect(reply, &QNetworkReply::finished, this,
             [this, self, reply, interactionId, labelToPerson, labelToDisplay,
@@ -5843,6 +5898,7 @@ void LLMService::summarizeInteractionAsync(qlonglong interactionId,
 
         const QByteArray data = reply->readAll();
         const QJsonDocument doc = QJsonDocument::fromJson(data);
+        traceModelResponse(reply,doc.object());
         const QJsonArray choices = doc.object()["choices"].toArray();
         if (choices.isEmpty()) {
             qDebug() << "[LLM]interaction summary choices 为空:" << interactionId;
@@ -6476,6 +6532,7 @@ void LLMService::onReplyFinished(QNetworkReply *reply)
         QByteArray responseData = reply->readAll();
 
         QJsonDocument jsonDoc = QJsonDocument::fromJson(responseData);
+        traceModelResponse(reply,jsonDoc.object());
         QJsonObject rootObj = jsonDoc.object();
         m_lastResponseUsage = rootObj.value(QStringLiteral("usage")).toObject();
         patchLastActualPromptTokens(m_lastResponseUsage);

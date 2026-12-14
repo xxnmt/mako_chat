@@ -16,7 +16,7 @@
 - 💬 **对话气泡**：打字机特效，位置跟随角色
 - 🖱️ **拖拽移动**：支持自由拖动角色窗口
 - 📍 **位置锚点**：气泡和聊天窗口自动跟随角色
-- ⚙️ **AI 资源管理**：配置文件持久化（JSON格式）、系统提示词外部化（prompt.txt）
+- **设置** 支持运行概览、思考记录开关、渠道权限预览、按页保存和搜索。[配置清单](docs/R13_A_CONFIGURATION_INVENTORY.md) · [双日志](docs/RUNTIME_TRACE.md)
 - 🧠 **AI 记忆系统**（五层记忆架构 + R3 关系/授权层，SQLite数据库，`user_version=14`）：
   - 输入即时留存，按需核对跨渠道事项。历史区分渠道交接、主动安静与处理中断。
   - 短期记忆（最近N轮对话上下文，默认15轮）
@@ -35,10 +35,10 @@
   - TimeFrame：模型表达 anchor/occurrence/span/period，服务端计算日期；公共节日数据驱动；tool 路径带时间必须提供 frame
   - Inline/Spill：档案与关系内联，历史记忆按需检索
   - `owner_cross_channel_private` 默认关闭；仅 Owner QQ 私聊可按开关读取自己的 pet/private 记忆
-  - `agent_mode=legacy` 保留旧关键词门控 + 独立 Planner，作为灰度回滚
+  - `agent_mode=legacy` 仅兼容读取，独立 Planner 已退役
   - prompt 昵称净化（去除控制字符/双向控制符，数据库保留原始昵称）
   - 对话历史管理（分页浏览、删除、清空）
-- ⚙️ **设置界面**：左侧目录 + 右侧滚动内容，点击目录跳转、滚动自动高亮双向同步；支持 API Key、短期记忆轮数、长期记忆摘轮数、夜晚时段与退火时长、TTS 模型切换、历史记录管理
+- **设置** 支持运行概览、思考记录开关、渠道权限预览、按页保存和搜索。[配置清单](docs/R13_A_CONFIGURATION_INVENTORY.md) · [双日志](docs/RUNTIME_TRACE.md)
 - 🔌 **多渠道架构（Phase 1 主体）**：统一 `Utterance` 输出协议 + `IChannelAdapter` 渠道抽象 + `SessionRouter` 输入路由；记忆按 `channel + session_id` 双键隔离。QQ 文本已接入（SnowLuma / OneBot v11 WS + 白名单/@ 门控 + 群记忆），语音/图片/表情包待扩展
 
 ### 开发中功能
@@ -233,11 +233,8 @@ cmake --build . --config Release
         "long_term_memory_enabled": true,
         "debug_full_logs": false,
         "agent_enabled": true,
-        "agent_mode": "tool",
         "agent_protocol": "native",
         "owner_cross_channel_private": false,
-        "agent_plan_v2": true,
-        "agent_trigger": "memory_question",
         "agent_timeout_ms": 6000
     },
     "time": {
@@ -268,12 +265,12 @@ cmake --build . --config Release
 | `memory` | `short_term_length` / `summary_length` / `short_context_enabled` / `long_term_memory_enabled` | 短期上下文与长期记忆分别控制；关闭长期记忆不等于关闭短期上下文 |
 | `memory` | `debug_full_logs` / `privacy_rules` | 默认关闭全文日志；隐私规则支持 exact / keyword / pattern |
 | `memory` | `recent_group_context` | 近期群聊检索预算；默认开启 |
-| `memory` | `agent_enabled` / `agent_mode` / `agent_protocol` | `tool`：主模型自主调用 `memory_recall`；`legacy`：旧关键词门控 + 独立 Planner；协议可选 `native` / `json_envelope` |
+| `memory` | `agent_enabled` / `agent_protocol` | `tool`：主模型自主调用 `memory_recall`；协议可选 `native` / `json_envelope` |
 | `memory` | `owner_cross_channel_private` | 默认 `false`；仅 Owner QQ 私聊可读取自己的 pet/private 记忆，群聊/非 Owner 始终禁止 |
 | `memory` | `agent_timeout_ms` / `agent_max_rounds` / `agent_max_results` | 工具超时、工具轮数与单次 need 结果上限 |
 | `time` | `night_start` / `night_end` / `*_lasting` | 昼夜切换与表情/脸红/距离退火时长 |
 | `qq` | `enabled` / `ws_url` / `access_token` / `reply` | OneBot v11 WS 连接与私聊/群聊回复策略 |
-| `qq` | `group_memory_*` / `group_sender_allowlist` / `group_retention_days` | 群记忆 opt-in、群模式、记录/回复白名单与保留期 |
+| `qq` | `group_memory_*` / `group_sender_allowlist` | 群记忆 opt-in、群模式、记录/回复白名单 |
 | `qq` | `membership_refresh_minutes` / `membership_max_age_minutes` | 成员快照刷新间隔（0=关闭）与过期时间；过期后跨群 fail closed |
 | `tts` | `mode` / 模型路径 / 参考音频 | `api`（真实合成）或 `mock`（模拟） |
 
@@ -445,7 +442,7 @@ SnowLuma 提供 OneBot v11 WebSocket 服务端；在 `setting.json` 的 `qq` 段
 4. **立绘切换无过渡动画**：换图时直接切换，没有淡入淡出效果
 5. **仅支持单角色**：当前仅支持「千岛茉子」一个角色
 6. **外部渠道**：QQ 文本、群记忆、成员关系已接入；QQ 语音/图片/表情包、群聊滑动窗口与主动转述待后续，具体范围见 [路线图](docs/ROADMAP.md)
-7. **旧 R3 尾巴**：claim 三主体激活与跨群 viewer 过滤已通过单测、待真实群验收；legacy MemoryAgent 与 Memory Recall Tool 已实现；留存 UI 尚未开始（建议并入生活引擎的管理员面板）
+7. 群聊检索仍依赖有效成员快照和授权。入站策略预览不保证可以检索或成功投递。
 
 ## 🔧 故障排除
 

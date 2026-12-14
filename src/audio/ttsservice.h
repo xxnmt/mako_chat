@@ -18,6 +18,8 @@ class TTSService : public QObject
 {
     Q_OBJECT
 public:
+    bool ready() const { return m_isApiReady; }
+    bool failed() const { return m_apiFailed; }
     explicit TTSService(QObject *parent = nullptr);
 
     // 接收 LLM 解析完毕的多句话

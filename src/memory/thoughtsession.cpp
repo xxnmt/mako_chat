@@ -151,7 +151,7 @@ bool MemoryManager::thoughtSessionsEnabled() const
 {
     auto &cfg=ConfigManager::instance();
     const auto wake=cfg.getOpenWakeConfig();
-    return m_thoughtSchema && qEnvironmentVariableIntValue("MAKO_THOUGHT_SESSIONS")==1
+    return m_thoughtSchema && cfg.thoughtSessionsRequested()
         && wake.enabled && wake.maxPerDay>0 && cfg.getProactiveConfig().dailyLimit>0
         && cfg.getMemoryPolicyConfig().longTermMemoryEnabled && MemoryReadPolicy{}.allowsSession("pet","default");
 }

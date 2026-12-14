@@ -1,4 +1,5 @@
 #include "imageperception.h"
+#include "wakeobservation.h"
 #include "configmanager.h"
 #include <QBuffer>
 #include <QFileInfo>
@@ -134,6 +135,13 @@ void ImagePerception::observe(const RequestMeta &meta,std::function<void(QJsonAr
         qInfo()<<"[Vision] run="<<meta.runId<<"submitted="<<observations.size()<<"observed="<<observed
                <<"network_error="<<int(reply->error())<<"finish="<<choice["finish_reason"].toString()
                <<"http="<<reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (WakeObservation::enabled() && WakeObservation::detail::runtimeSession.load()) {
+            QJsonArray descriptions;
+            if (WakeObservation::detail::privateEnabled.load())
+                for (const auto &row:observations) descriptions.append(row.toObject()["observation"].toString());
+            WakeObservation::detail::recorder().push({{"phase","vision"},{"run_id",WakeObservation::detail::recorder().alias(meta.runId)},{"submitted",observations.size()},
+                {"observed",observed}},{{"descriptions",descriptions}});
+        }
         done(observations);
     });
 }

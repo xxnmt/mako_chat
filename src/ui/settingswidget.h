@@ -2,6 +2,7 @@
 #define SETTINGWIDGET_H
 
 #include <QWidget>
+#include <functional>
 #include <QVector>
 #include <QList>
 #include <QEvent>
@@ -23,6 +24,7 @@ class SettingsWidget : public QWidget
     Q_OBJECT
 
 public:
+    std::function<QString()> runtimeOverview;
     explicit SettingsWidget(QWidget *parent = nullptr);
     ~SettingsWidget();
 

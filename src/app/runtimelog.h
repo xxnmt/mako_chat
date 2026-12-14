@@ -7,5 +7,6 @@ namespace RuntimeLog {
 void start(const QString &appData);
 bool configure(const QString &directory, bool separateRuns, QString *error = nullptr);
 bool applySettings(const QString &directory, const QJsonObject &settings, QString *error = nullptr);
+QString overview();
 void stop();
 }

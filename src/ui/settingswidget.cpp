@@ -76,7 +76,7 @@ void SettingsWidget::showEvent(QShowEvent *event)
     ui->section1_historyTurn->setParent(this);
     delete m_settingsPages;
     m_settingsPages = buildSettingsPages(
-        ui->section1_historyTurn, [this] { emit settingsSaved(); }, this);
+        ui->section1_historyTurn, [this] { emit settingsSaved(); }, this, runtimeOverview);
     ui->horizontalLayout->addWidget(m_settingsPages);
     refreshHistoryTurnList();
 

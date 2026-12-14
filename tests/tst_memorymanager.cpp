@@ -975,6 +975,55 @@ private slots:
         QCOMPARE(timeout.value(0).toInt(),567);
     }
 
+    void concernWriterContention_data()
+    {
+        QTest::addColumn<int>("hold");
+        QTest::newRow("short")<<65;
+        QTest::newRow("long")<<450;
+    }
+    void concernWriterContention()
+    {
+        QFETCH(int,hold);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path=dir.filePath("busy-concern.db");
+        MemoryManager db(path);
+        const auto id=seedOpenConcern(db,concernTurnMeta("fixture-lock"),"prepare breakfast",
+            "check breakfast",{{"topic","breakfast"},{"watch","when"},{"next_check_after_minutes",60}});
+        QVERIFY(id>0);
+        RawDb other(path,"concern-due");
+        QVERIFY(other.open());
+        QVERIFY(other.exec("UPDATE private_reflection SET next_check_at=unixepoch()-1"));
+        QVERIFY(rewindReviewCooldown(path,"concern-lock-clock"));
+        const auto job=db.claimDueConcern(12,60);
+        QCOMPARE(job["id"].toInteger(),id);
+        const int version=job["version"].toInt();
+        auto submit=[&]{return db.finishConcernReview(id,version,{{"concern_action","keep"}});};
+        QSqlQuery timeout(QSqlDatabase::database("memory_db_connection"));
+        QVERIFY(timeout.exec("PRAGMA busy_timeout=567"));
+        timeout.finish();
+        std::promise<bool> ready;
+        auto acquired=ready.get_future();
+        std::thread writer([&]{
+            RawDb connection(path,"busy-concern-writer");
+            const bool ok=connection.open() && connection.exec("BEGIN IMMEDIATE");
+            ready.set_value(ok);
+            std::this_thread::sleep_for(std::chrono::milliseconds(hold));
+            if (ok) connection.exec("ROLLBACK");
+        });
+        const bool locked=acquired.get();
+        const auto first=submit();
+        writer.join();
+        QVERIFY(locked);
+        if (hold>200) {
+            QCOMPARE(first.failure,QString("db_error"));
+            QVERIFY(submit());
+        } else QVERIFY2(first,qPrintable(first.failure));
+        QVERIFY(!submit());
+        QVERIFY(timeout.exec("PRAGMA busy_timeout") && timeout.next());
+        QCOMPARE(timeout.value(0).toInt(),567);
+    }
+
     void reflectionCommitReportsFailureAndIsolatesContact()
     {
         ProactiveIdentityGuard config;

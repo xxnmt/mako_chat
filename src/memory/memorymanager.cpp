@@ -6695,6 +6695,25 @@ bool MemoryManager::recoverSuspendedFailure(const QString &sourceKind, const QSt
     return true;
 }
 
+// Settings overview, queried on demand. Never load content or rebuild indexes.
+QJsonObject MemoryManager::runtimeCounters() const
+{
+    QJsonObject result;
+    if (!m_db.isOpen()) return result;
+    QSqlQuery q(m_db);
+    if (q.exec("PRAGMA user_version") && q.next()) result["schema"]=q.value(0).toInt();
+    const auto budget=reviewBudgetUsage();
+    result["reviews"]=budget.value("total");
+    result["wakes"]=budget.value("open_wake");
+    if (q.exec("SELECT count(*) FROM delivery_ledger WHERE kind='contact' AND state<>'withheld' "
+               "AND date(created_at,'localtime')=date('now','localtime')") && q.next())
+        result["contacts"]=q.value(0).toInt();
+    if (q.exec("SELECT key,value FROM memory_index_state WHERE key IN ('chunks','embeddings')"))
+        while (q.next()) result[q.value(0).toString()]=q.value(1).toInt();
+    result["next"]=openWakeState()["next_due_iso"];
+    return result;
+}
+
 QJsonObject MemoryManager::openWakeState(const QString &scopeKey) const
 {
     QJsonObject result;
@@ -6975,7 +6994,7 @@ bool MemoryManager::finishOpenWake(qlonglong id, int version, const QString &dec
     if (!m_db.commit()) return fail(QStringLiteral("db_error"));
     rollback.dismiss();
     if (WakeObservation::enabled()) {
-        WakeObservation::thoughtCommitted(id,version,thoughtTrace);
+        WakeObservation::thoughtCommitted(id,version,thoughtTrace,trimmedNote,thoughtDraft);
         WakeObservation::terminal(id, version, "committed", decision, trimmedNote.size());
     }
     if (changesActivity && action == "abandon")
@@ -8027,7 +8046,7 @@ bool MemoryManager::finishOpenWakeWithActivity(qlonglong id, int version,
     if (!m_db.commit()) return fail(QStringLiteral("db_error"));
     rollback.dismiss();
     if (WakeObservation::enabled()) {
-        WakeObservation::thoughtCommitted(id,version,thoughtTrace);
+        WakeObservation::thoughtCommitted(id,version,thoughtTrace,trimmedNote,thoughtDraft);
         WakeObservation::terminal(id, version, "committed", decision, trimmedNote.size(), activityId);
     }
     if (result) {

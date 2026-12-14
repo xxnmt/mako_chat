@@ -23,16 +23,19 @@
 // 头文件实现（header-only），避免为观测新增编译单元与测试目标依赖。
 
 #include "wakeobservationconfig.h"
+#include <memory>
 #include <QByteArray>
 #include <QCryptographicHash>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QThread>
 #include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMessageAuthenticationCode>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QString>
@@ -46,6 +49,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <atomic>
 
 namespace WakeObservation {
 
@@ -67,15 +71,58 @@ inline QString sha256(const QByteArray &payload)
 }
 
 // 记录器：有界异步写入 + 按唤醒 id 关联响应。
+// 私人副本只能流向单独的写盘器。仅传递公开输出，不接收 HTTP 头。
+inline std::atomic_bool privateEnabled{false};
+// The standalone Stage 0 export must only contain OpenWake records.
+inline std::atomic_bool runtimeSession{false};
+
+inline QJsonValue privateValue(const QJsonValue &value,const QStringList &secrets,int depth=0)
+{
+    if (depth>32) return "[depth]";
+    if (value.isObject()) {
+        QJsonObject result;
+        const auto object=value.toObject();
+        static const QRegularExpression denied("reasoning|thinking|authorization|api[_-]?key|access[_-]?token|password|secret|image_url|audio_data|base64",
+                                                QRegularExpression::CaseInsensitiveOption);
+        for (auto it=object.begin();it!=object.end();++it)
+            if (!denied.match(it.key()).hasMatch())
+                result[privateValue(it.key(),secrets,depth+1).toString()]=privateValue(it.value(),secrets,depth+1);
+        return result;
+    }
+    if (value.isArray()) {
+        QJsonArray result;
+        for (const auto &v:value.toArray()) result.append(privateValue(v,secrets,depth+1));
+        return result;
+    }
+    if (!value.isString()) return value;
+    auto text=value.toString();
+    for (const auto &key:secrets) if (!key.isEmpty()) text.replace(key,"[credential]");
+    static const QRegularExpression secret(R"rx((?i)(?:bearer\s+|(?:api[_-]?key|access[_-]?token|authorization|token)["']?\s*[:=]\s*["']?(?:bearer\s+)?)[^\s"&,;']+|\bsk-[a-z0-9_-]{8,}|data:[^,\s]*;base64,[a-z0-9+/=]+)rx");
+    text.replace(secret,"[removed]");
+    return text;
+}
+
 struct Recorder
 {
+    std::unique_ptr<Recorder> privateSink;
+    bool privateWriter=false;
+    QStringList secrets;
+
+    void configurePrivate(bool on,const QStringList &keys)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        secrets=on ? keys : QStringList{};
+        privateEnabled.store(on);
+    }
+
     std::mutex mutex;
     std::condition_variable cv;
     struct PendingLine { QString path; QByteArray bytes; };
     std::deque<PendingLine> queue;
     QString runLog;
+    QByteArray aliasSalt;
     qint64 traceSequence=0;
-    std::thread worker;
+    std::unique_ptr<QThread> worker;
     bool started = false;
     bool stopping = false;
 
@@ -98,7 +145,7 @@ struct Recorder
     qint64 invalidFields = 0;
     qint64 evicted = 0;
     qint64 startFailed = 0;
-    QString target;
+    QString target, privateTarget;
 
     static QString path()
     {
@@ -133,8 +180,14 @@ struct Recorder
                 if (file.isOpen()) file.close();
                 file.setFileName(line.path);
             }
+            const auto folder=QFileInfo(line.path).absolutePath();
             const bool opened = file.isOpen() ||
-                (QDir().mkpath(QFileInfo(line.path).absolutePath()) &&
+                (QDir().mkpath(folder) &&
+                 (!privateWriter || (!QFileInfo(line.path).isSymLink()
+                     && !QFileInfo(folder).isSymLink()
+                     && QFileInfo(folder).canonicalFilePath().compare(
+                        QFileInfo(QDir(folder).filePath("../diagnostic")).canonicalFilePath(),Qt::CaseInsensitive)!=0)) &&
+
                  file.open(QIODevice::WriteOnly | QIODevice::Append));
             const bool ok = opened && writeLine(file, line.bytes);
             if (!ok) file.close();
@@ -150,7 +203,14 @@ struct Recorder
         if (started) return true;
         try {
             if (target.isEmpty()) target = path();
-            worker = std::thread([this] { run(); });
+            // QFile uses Qt thread-local state. Give Qt ownership of TLS teardown too.
+            worker.reset(QThread::create([this] { run(); }));
+            worker->start();
+            if (!worker->isRunning()) {
+                ++startFailed;
+                worker.reset();
+                return false;
+            }
             started = true;
             return true;
         } catch (...) {
@@ -180,17 +240,56 @@ struct Recorder
         }
     }
 
-    void configureRun(const QString &directory,const QString &sessionName)
+    void configureRun(const QString &directory,const QString &sessionName,const QByteArray &salt={})
     {
         std::lock_guard<std::mutex> lock(mutex);
         const auto id=sessionName.right(16).left(12);
         if (id!=runLog) traceSequence=0;
         runLog=id;
+        aliasSalt=salt;
+        runtimeSession.store(qEnvironmentVariableIsEmpty("MAKO_WAKE_OBSERVE_PATH"));
         const auto custom=qEnvironmentVariable("MAKO_WAKE_OBSERVE_PATH");
-        target=custom.isEmpty() ? QDir(directory).filePath("trace/trace_"+sessionName.mid(5).chopped(4)+".jsonl") : custom;
+        const auto name="trace_"+sessionName.mid(5).chopped(4)+".jsonl";
+        target=custom.isEmpty() ? QDir(directory).filePath("diagnostic/"+name) : custom;
+        privateTarget=custom.isEmpty() ? QDir(directory).filePath("private/"+name) : QString{};
     }
 
-    void push(QJsonObject record)
+    void enqueuePrivate(const QString &path,const QJsonObject &record,const QByteArray &data)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (data.size()>256*1024) { ++serializeFailed; return; }
+        QJsonObject row=record;
+        if (!data.isEmpty()) row["private_data"]=QJsonDocument::fromJson(data).object();
+        auto line=QJsonDocument(row).toJson(QJsonDocument::Compact);
+        const bool split=line.size()>kMaxLineBytes;
+        const int parts=split ? (data.size()+4095)/4096 : 1;
+        if (!parts || parts+int(queue.size())>kQueueCapacity) { ++dropped; return; }
+        QList<QByteArray> lines;
+        for (int i=0;i<parts;++i) {
+            if (split) {
+                row={{"run_log",record["run_log"]},{"trace_seq",record["trace_seq"]},{"phase",record["phase"]},
+                     {"part",i+1},{"parts",parts},{"complete",i+1==parts},
+                     {"private_json_b64",QString::fromLatin1(data.mid(i*4096,4096).toBase64())}};
+                line=QJsonDocument(row).toJson(QJsonDocument::Compact);
+            }
+            if (line.size()>kMaxLineBytes) { ++serializeFailed; return; }
+            lines.append(line);
+        }
+        target=path;
+        if (!ensureStarted()) return;
+        for (const auto &part:lines) { queue.push_back({path,part}); ++enqueued; }
+        cv.notify_one();
+    }
+
+    QString alias(const QString &value)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (aliasSalt.isEmpty() || value.isEmpty()) return {};
+        return "anon_"+QString::fromLatin1(QMessageAuthenticationCode::hash(
+            value.toUtf8(),aliasSalt,QCryptographicHash::Sha256).toHex().left(16));
+    }
+
+    void push(QJsonObject record,const QJsonObject &payload={})
     {
         QElapsedTimer timer;
         timer.start();
@@ -217,6 +316,15 @@ struct Recorder
             if (!ensureStarted()) return;
             queue.push_back({target,line});
             ++enqueued;
+            if (privateEnabled.load() && !privateTarget.isEmpty()) {
+                if (!privateSink) {
+                    privateSink=std::make_unique<Recorder>();
+                    privateSink->privateWriter=true;
+                }
+                const auto data=payload.isEmpty() ? QByteArray{} :
+                    QJsonDocument(privateValue(payload,secrets).toObject()).toJson(QJsonDocument::Compact);
+                privateSink->enqueuePrivate(privateTarget,record,data);
+            }
             lastEnqueueMs = timer.elapsed();
         }
         cv.notify_one();
@@ -229,11 +337,16 @@ struct Recorder
             stopping = true;
         }
         cv.notify_all();
-        if (worker.joinable()) worker.join();
+        if (worker) { worker->wait(); worker.reset(); }
         std::lock_guard<std::mutex> lock(mutex);
         started = stopping = false;
+        if (privateSink) privateSink->stop();
+        if (!privateWriter && !runLog.isEmpty()) runtimeSession.store(false);
+        privateTarget.clear();
         target.clear();
         runLog.clear();
+        aliasSalt.clear();
+        secrets.clear();
     }
 
     ~Recorder()
@@ -459,14 +572,20 @@ inline void abandon(qint64 id, int version, const QString &token)
               {"wake_version",version},{"error","superseded"}});
 }
 
-inline void thoughtCommitted(qint64 id,int version,const QJsonObject &result)
+inline void thoughtCommitted(qint64 id,int version,const QJsonObject &result,
+                             const QString &note={},const QJsonObject &draft={})
 {
     if (result.isEmpty()) return;
     QJsonObject event=result;
     event["phase"]="thought";
     event["wake_id"]=id;
     event["wake_version"]=version;
-    detail::recorder().push(event);
+    QJsonObject payload;
+    if (detail::privateEnabled.load() && result["event"]=="append") {
+        const auto spec=draft["spec"].toObject();
+        payload={{"note",note},{"open_question",spec["open_question"]},{"reason",spec["reason"]}};
+    }
+    detail::recorder().push(event,payload);
 }
 
 inline void terminal(qint64 id,int version,const QString &state,const QString &decision={},
@@ -518,11 +637,34 @@ inline void action(const QString &key, bool receipt, const QString &state)
 }
 
 // 诊断统计（只读；不写进记录行，避免把"尚未发生的写盘耗时"写进同一条记录）。
+inline void delivery(const char *stage,const QString &key,const QString &text={},const QString &outcome={})
+{
+    if (!enabled() || !detail::runtimeSession.load()) return;
+    static const QSet<QString> states{"protocol_accepted","handed_off","failed","known_failed","unknown",
+        "cancelled","rejected","protocol_rejected","withheld","pending"};
+    QJsonObject row{{"phase","delivery"},{"event",QLatin1String(stage)}};
+    if (!key.isEmpty()) {
+        row["delivery_id"]=detail::recorder().alias(key);
+    }
+    if (!outcome.isEmpty()) row["state"]=states.contains(outcome) ? outcome : "unknown";
+    QJsonObject data;
+    if (detail::privateEnabled.load()) data={{"key",key},{"text",text},{"outcome",outcome}};
+    detail::recorder().push(row,data);
+}
+
 inline QJsonObject stats()
 {
     auto &rec = detail::recorder();
     std::lock_guard<std::mutex> lock(rec.mutex);
+    QJsonObject extra;
+    if (rec.privateSink) {
+        auto &sink=*rec.privateSink;
+        std::lock_guard<std::mutex> guard(sink.mutex);
+        extra={{"written",sink.written},{"dropped",sink.dropped},{"write_failed",sink.writeFailed},
+               {"serialize_failed",sink.serializeFailed},{"thread_start_failed",sink.startFailed}};
+    }
     return QJsonObject{
+        {"private",extra},
         {"thread_start_failed", rec.startFailed},{"discarded_fields",rec.invalidFields},
         {"evicted",rec.evicted},{"tracked",rec.order.size()},
         {QStringLiteral("enqueued"), rec.enqueued},

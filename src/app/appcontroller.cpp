@@ -3,7 +3,7 @@
 #include "memoryindexworker.h"
 #include "cognitivecoordinator.h"
 #include "runtimelog.h"
-#include "wakeobservationconfig.h"
+#include "wakeobservation.h"
 #include "characterwidget.h"
 #include "bubblewidget.h"
 #include "llmservice.h"
@@ -178,9 +178,7 @@ AppController::AppController(QObject *parent)
     const auto retrievalConfig =
         ConfigManager::instance().getMemoryPolicyConfig().retrieval;
     m_memoryIndex = new MemoryIndexWorker(*m_memoryManager, retrievalConfig);
-    // m_settingsWidget = new SettingsWidget;
-    // m_settingsWidget->setMemoryManager(m_memoryManager);
-    m_settingsWidget =new SettingsWidget;
+    m_settingsWidget = new SettingsWidget;
     m_settingsWidget->setMemoryManager(m_memoryManager);
 
     m_memoryManager->decayEpisodicMemory();        // 启动时执行一次情景记忆衰减
@@ -197,6 +195,21 @@ AppController::AppController(QObject *parent)
     m_qqChannel = new QQChannelAdapter(this);
     m_sessionRouter = new SessionRouter(m_memoryManager, this);
     m_qqClient = new QQProtocolClient(this);
+    m_settingsWidget->runtimeOverview=[this] {
+        const auto v=m_memoryManager->runtimeCounters();
+        const auto number=[&](const char *key) { return v.contains(key) ? QString::number(v[key].toInt()) : QStringLiteral("—"); };
+        const auto &cfg=ConfigManager::instance();
+        const auto limits=ConfigManager::instance().getProactiveConfig();
+        const auto thought=!cfg.thoughtSessionsRequested() ? "关闭" : m_memoryManager->thoughtSessionsEnabled()
+            ? "可用" : v["schema"].toInt()!=34 ? "需要单独迁移至 v34" : "受唤醒、额度、长期记忆或会话权限限制";
+        return RuntimeLog::overview()+QStringLiteral("\n\n数据库 v%1    QQ %2    语音 %3\n索引最近记录   向量 %4 / 片段 %5\n\n私人思考   %6\n下次唤醒计划   %7（仍受空闲与调度限制）\n")
+            .arg(number("schema"),m_qqClient->isConnected() ? "已连接" : "未连接",
+                 m_ttsService->ready() ? "就绪" : m_ttsService->failed() ? "失败" : "未就绪",
+                 number("embeddings"),number("chunks"),thought,v["next"].toString("暂无"))
+            +QStringLiteral("今日回顾 %1 / %2，其中唤醒 %3。主动联系额度占用 %4 / %5")
+             .arg(number("reviews"),QString::number(limits.dailyLimit),number("wakes"),number("contacts"),
+                  limits.contactDailyLimit ? QString::number(limits.contactDailyLimit) : QStringLiteral("不限"));
+    };
     m_qqClient->setConfig(ConfigManager::instance().getQQConfig());
     m_qqChannel->setClient(m_qqClient);
     m_membershipService = new GroupMembershipService(
@@ -322,6 +335,7 @@ AppController::AppController(QObject *parent)
                     << "permanent=" << guard.value(QStringLiteral("permanent")).toBool();
             return false;
         }
+        WakeObservation::delivery("outbox_attempt",u.deliveryEcho,u.text);
         if (u.channel == Channel::kPet && u.sessionId == Channel::kDefaultSession)
             return m_petChannel->sendUtterance(u);
         if (u.channel == Channel::kQQPrivate
@@ -335,6 +349,7 @@ AppController::AppController(QObject *parent)
     connect(m_actionOutbox, &ActionOutboxDispatcher::actionSettled, this,
             [this, recordProactive](const QString &actionKey,const QString &outcome,
                               const QJsonObject &payload) {
+        WakeObservation::delivery("outbox_settled",actionKey,{},outcome);
         qInfo() << "[Outbox] settled key=" << actionKey << "outcome=" << outcome;
         // R12-2b：新来源（wake:/activity:）的回执统一写回 delivery_ledger + 领域行。
         // recordActionReceipt 幂等：重复回执不重复历史/版本；unknown/rejected/withheld 不写成功；
@@ -399,6 +414,7 @@ AppController::AppController(QObject *parent)
                 continue;
             }
             if (!m_memoryManager->recordDeliveryAttempt(QStringLiteral("reply"), ref)) continue;
+            WakeObservation::delivery("reply_retry",retry.deliveryEcho,retry.text);
             if (!m_qqChannel->sendUtterance(retry)) {
                 m_memoryManager->recordDeliveryOutcome(QStringLiteral("reply"), ref,
                                                        QStringLiteral("rejected"),
@@ -478,6 +494,7 @@ AppController::AppController(QObject *parent)
     });
     connect(m_qqClient, &QQProtocolClient::sendResult, this, [this](const QString &echo,const QString &outcome) {
         if (echo.startsWith(QStringLiteral("reply:"))) {
+            WakeObservation::delivery("reply_result",echo,{},outcome);
             // 普通回复回执（ForegroundReply 保持现状）：只落终态。unknown 表示协议层可能已送达，
             // 补发逻辑不会选它；rejected 才进入有限补发（attempts<2）。
             if (!m_memoryManager->recordDeliveryOutcome(QStringLiteral("reply"), echo, outcome))
@@ -549,10 +566,6 @@ AppController::~AppController()
         delete m_chatWidget;
         m_chatWidget = nullptr;
     }
-    // if (m_settingsWidget) {
-    //     delete m_settingsWidget;
-    //     m_settingsWidget = nullptr;
-    // }
     if(m_settingsWidget){
         delete m_settingsWidget;
         m_settingsWidget=nullptr;
@@ -662,7 +675,9 @@ void AppController::handleMakoReply(const QList<SentenceText> &sentences, const 
                 // 这样补发条件的 attempts<2 恰好等于"被明确拒绝后最多再补一次"。
                 m_memoryManager->recordDeliveryAttempt(QStringLiteral("reply"), utterance.deliveryEcho);
             }
+            WakeObservation::delivery("reply_attempt",utterance.deliveryEcho,utterance.text);
             if (!m_qqChannel->sendUtterance(utterance)) {
+                WakeObservation::delivery("reply_result",utterance.deliveryEcho,{},"rejected");
                 // 提交失败=确定未进入协议队列：直接落拒绝，供补发调度处理。
                 if (!m_memoryManager->recordDeliveryOutcome(QStringLiteral("reply"),
                                                             utterance.deliveryEcho,
@@ -799,6 +814,7 @@ void AppController::onPlayAudioAction(const QString &zhText, const QMap<QString,
     Utterance u;
     u.text = zhText;
     u.channel = Channel::kPet;
+    WakeObservation::delivery("pet_attempt",{},u.text);
     m_petChannel->sendUtterance(u);
 
     // 全局情绪层：立绘四维状态不随渠道拆分（D1 开关 Phase 1 在 QQ 渠道路径生效）
@@ -844,9 +860,6 @@ void AppController::initConnections()
     connect(m_appearance, &AppearanceManager::characterPathChanged,m_anchorManager, &AnchorManager::updateAllAnchors);
     connect(m_bubble, &BubbleWidget::bubbleShown,m_anchorManager, &AnchorManager::updateAllAnchors);
 
-    // connect(m_character, &CharacterWidget::settingsRequested, m_settingsWidget, &SettingsWidget::show);
-    // connect(m_settingsWidget, &SettingsWidget::settingsSaved, this, [this](){
-    //     m_llmService->setApiKey(ConfigManager::instance().getApiKey());});
     connect(m_character, &CharacterWidget::settingsRequested, m_settingsWidget, &SettingsWidget::show);
     connect(m_settingsWidget, &SettingsWidget::settingsSaved, this, [this](){
         // B5：只按有效配置差异更新受影响模块；无修改/无关保存不触发运行副作用。

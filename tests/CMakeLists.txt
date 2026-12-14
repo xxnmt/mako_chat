@@ -24,6 +24,12 @@ set(PHASE0_CORE_SOURCES
     ${PROJECT_SOURCE_DIR}/src/app/sessionrouter.cpp
 )
 
+# Only these three Core/Sql/Test targets have the same flags and MOC definitions.
+# Network, WebSockets and MAKO_WAKE_TEST_SWITCH consumers retain their own objects.
+add_library(mako_test_memory OBJECT ${PHASE0_CORE_SOURCES})
+target_include_directories(mako_test_memory PRIVATE ${MAKO_INCLUDE_DIRS})
+target_link_libraries(mako_test_memory PRIVATE Qt6::Core Qt6::Sql Qt6::Test)
+
 # ctest 直接运行 exe 时需能找到 Qt 与 MinGW 运行库
 get_target_property(_qmake_exe Qt6::qmake IMPORTED_LOCATION)
 get_filename_component(_qt_bin_dir "${_qmake_exe}" DIRECTORY)
@@ -39,7 +45,9 @@ function(add_phase0_test name)
     set_target_properties(${name} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
     )
-    add_test(NAME ${name} COMMAND ${name})
+    add_test(NAME ${name} COMMAND "${CMAKE_COMMAND}"
+        "-DEXE=$<TARGET_FILE:${name}>" "-DREPORT=${CMAKE_BINARY_DIR}/tests/${name}.qt.txt"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckQtTest.cmake")
     set_tests_properties(${name} PROPERTIES
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
         ENVIRONMENT "PATH=${_test_path_escaped}"
@@ -144,6 +152,7 @@ add_phase0_test(tst_groupmembership
 target_link_libraries(tst_groupmembership PRIVATE Qt6::WebSockets Qt6::Network)
 
 add_phase0_test(tst_memoryagent
+    ${PROJECT_SOURCE_DIR}/src/app/runtimelog.cpp
     ${PROJECT_SOURCE_DIR}/src/app/privatereview.cpp
     ${PROJECT_SOURCE_DIR}/src/app/cognitivecoordinator.cpp
     tst_memoryagent.cpp
@@ -236,7 +245,7 @@ add_phase0_test(tst_memoryoutputguard
 
 add_phase0_test(tst_sessionrouter
     tst_sessionrouter.cpp
-    ${PHASE0_CORE_SOURCES}
+    $<TARGET_OBJECTS:mako_test_memory>
 )
 
 add_phase0_test(tst_promptassembler
@@ -363,7 +372,7 @@ add_phase0_test(tst_cognitivesnapshot
     tst_cognitivesnapshot.cpp
     ${PROJECT_SOURCE_DIR}/src/cognition/cognitivesnapshot.h
     ${PROJECT_SOURCE_DIR}/src/cognition/cognitivesnapshot.cpp
-    ${PHASE0_CORE_SOURCES}
+    $<TARGET_OBJECTS:mako_test_memory>
 )
 
 # R12-3a：统一认知上下文/证据身份/去重/时间与覆盖状态（shadow 数据层）。
@@ -412,5 +421,5 @@ target_link_libraries(tst_actionoutbox PRIVATE Qt6::WebSockets)
 # 用临时 MemoryManager 造真实数据，验证器用假函数注入，覆盖允许/压下/修复/降级路径。
 add_phase0_test(tst_actionpolicy
     tst_actionpolicy.cpp
-    ${PHASE0_CORE_SOURCES}
+    $<TARGET_OBJECTS:mako_test_memory>
 )

@@ -66,7 +66,7 @@ bool openFile(Sink &s, const QString &directory, bool separate, QDate date, QStr
     s.raw = std::move(raw);
     s.file = std::move(file);
     s.directory = directory;
-    WakeObservation::detail::recorder().configureRun(directory,s.sessionName);
+    WakeObservation::detail::recorder().configureRun(directory,s.sessionName,s.salt);
     s.date = date;
     s.separate = separate;
     return true;
@@ -244,7 +244,7 @@ QString protect(const Sink &s, QString message)
 
 // Only the diagnostic allowlist's output crosses this boundary. No free text,
 // console lines or arbitrary module names are forwarded to the trace.
-void traceEvent(const QString &safe, quint64 sequence)
+void traceEvent(const QString &safe, quint64 sequence,const QString &raw)
 {
     const auto module=safe.section(']',0,0).mid(1);
     static const QSet<QString> modules{"RuntimeLog","Wake","Review","Reflection","Concern",
@@ -273,7 +273,7 @@ void traceEvent(const QString &safe, quint64 sequence)
         row["trace_id"]=match.captured(1)+":"+match.captured(2)+":"+version;
     else if (fields["run_id"].toString().startsWith("anon_"))
         row["trace_id"]=fields["run_id"];
-    WakeObservation::detail::recorder().push(row);
+    WakeObservation::detail::recorder().push(row,WakeObservation::detail::privateEnabled.load() ? QJsonObject{{"message",raw}} : QJsonObject{});
 }
 
 void handle(QtMsgType type, const QMessageLogContext &context, const QString &message)
@@ -303,7 +303,7 @@ void handle(QtMsgType type, const QMessageLogContext &context, const QString &me
             };
             write(*s.file,safe);
             if (s.raw) write(*s.raw,raw);
-            if (WakeObservation::enabled()) traceEvent(safe,s.sequence);
+            if (WakeObservation::enabled() && WakeObservation::detail::runtimeSession.load()) traceEvent(safe,s.sequence,raw);
             console = safe;
         } else console = diagnostic(s,message,context);
         previous = s.previous;
@@ -325,7 +325,7 @@ bool RuntimeLog::configure(const QString &directory, bool separateRuns, QString 
 bool RuntimeLog::applySettings(const QString &directory, const QJsonObject &settings, QString *error)
 {
     auto &s=sink();
-    WakeObservation::configured.store(settings["logging"].toObject()["wake_observation"].toBool(false));
+    WakeObservation::configured.store((!settings["logging"].toObject().contains("wake_observation") || settings["logging"].toObject().value("wake_observation").toBool()));
     const bool full=settings["memory"].toObject()["debug_full_logs"].toBool(false);
     const bool separate=settings["logging"].toObject()["separate_runs"].toBool(true);
     const auto api=settings["api"].toObject();
@@ -338,12 +338,16 @@ bool RuntimeLog::applySettings(const QString &directory, const QJsonObject &sett
                                   qEnvironmentVariable(envName.constData())}) {
             if (!secret.isEmpty() && !s.secrets.contains(secret)) s.secrets.append(secret);
         }
+        WakeObservation::detail::recorder().configurePrivate(
+            (!settings["logging"].toObject().contains("private_trace") || settings["logging"].toObject().value("private_trace").toBool())
+            && qEnvironmentVariableIsEmpty("MAKO_WAKE_OBSERVE_PATH"),s.secrets);
         s.privateEnabled=full;
         if (!full) s.raw.reset();
         if (s.file && QDir::cleanPath(QDir(directory).absolutePath())==s.directory
             && s.separate==separate && bool(s.raw)==full) return true;
         if (!openFile(s,QDir(directory).absolutePath(),separate,QDate::currentDate(),error)) {
             s.raw.reset();
+            WakeObservation::detail::recorder().configurePrivate(false,{});
             s.privateEnabled=false;
             if (!s.file) openFile(s,QDir(directory).absolutePath(),separate,QDate::currentDate(),nullptr);
             return false;
@@ -410,11 +414,29 @@ void RuntimeLog::start(const QString &appData)
     if (!error.isEmpty()) qWarning().noquote() << "[RuntimeLog] requested directory unavailable:" << error;
 }
 
+QString RuntimeLog::overview()
+{
+    auto &s=sink();
+    QMutexLocker lock(&s.mutex);
+    const auto stats=WakeObservation::stats();
+    const auto brief=[](const QJsonObject &v) {
+        return QStringLiteral("写入 %1 行，丢弃 %2，写入失败 %3，序列化失败 %4，启动失败 %5")
+            .arg(v["written"].toInteger()).arg(v["dropped"].toInteger()).arg(v["write_failed"].toInteger())
+            .arg(v["serialize_failed"].toInteger()).arg(v["thread_start_failed"].toInteger());
+    };
+    return QStringLiteral("版本 %1 · %2 · Qt %3\n文本日志   脱敏 %4   私人 %5\n运行追踪   %6    %7\n私人追踪   %8    %9")
+        .arg(QStringLiteral(MAKO_BUILD_GIT_SHA).left(12),QStringLiteral(MAKO_BUILD_WORKTREE),qVersion(),
+             s.file ? "开" : "关",s.raw ? "开" : "关",WakeObservation::enabled() ? "开" : "关",
+             brief(stats),WakeObservation::enabled() && WakeObservation::detail::privateEnabled.load() ? "开" : "关",
+             brief(stats["private"].toObject()));
+}
+
 void RuntimeLog::stop()
 {
     auto &s = sink();
     QMutexLocker lock(&s.mutex);
     qInstallMessageHandler(s.previous);
+    WakeObservation::detail::recorder().configurePrivate(false,{});
     WakeObservation::detail::recorder().stop();
     s.file.reset();
     s.raw.reset();

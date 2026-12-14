@@ -288,7 +288,6 @@ private slots:
         QVERIFY(!groups.enabled);
         QVERIFY(groups.groupAllow.isEmpty());
         QVERIFY(groups.senderAllowByGroup.isEmpty());
-        QCOMPARE(groups.retentionDays, 30);
         QCOMPARE(groups.membershipRefreshMinutes, 30);
         QCOMPARE(groups.membershipMaxAgeMinutes, 1440);
     }
@@ -391,7 +390,6 @@ private slots:
         const QQGroupMemoryConfig groups = cfg.getQQGroupMemoryConfig();
         QVERIFY(groups.enabled);
         QCOMPARE(groups.groupAllow, (QList<qlonglong>{30001}));
-        QCOMPARE(groups.retentionDays, 7);
         QCOMPARE(groups.membershipRefreshMinutes, 15);
         QCOMPARE(groups.membershipMaxAgeMinutes, 120);
         QCOMPARE(groups.modeByGroup.value(QStringLiteral("30001")),
@@ -406,12 +404,13 @@ private slots:
         QVERIFY(cfg.saveSetting());
         QVERIFY(cfg.loadSetting());
         QCOMPARE(cfg.getMemoryPolicyConfig().privacyRules.size(), 2);
-        QCOMPARE(cfg.getQQGroupMemoryConfig().retentionDays, 7);
         QCOMPARE(cfg.getQQGroupMemoryConfig().membershipRefreshMinutes, 15);
         QCOMPARE(cfg.getQQGroupMemoryConfig().membershipMaxAgeMinutes, 120);
         QFile savedConfig(cfg.getConfigFilePath());
         QVERIFY(savedConfig.open(QIODevice::ReadOnly));
-        const auto savedMemory = QJsonDocument::fromJson(savedConfig.readAll()).object()["memory"].toObject();
+        const auto document = QJsonDocument::fromJson(savedConfig.readAll()).object();
+        QCOMPARE(document["qq"].toObject()["group_retention_days"].toInt(),7);
+        const auto savedMemory = document["memory"].toObject();
         QCOMPARE(savedMemory["agent_mode"].toString(), QStringLiteral("legacy"));
         QCOMPARE(savedMemory["agent_trigger"].toString(), QStringLiteral("always"));
         QCOMPARE(savedMemory["agent_plan_v2"], QJsonValue(false));
@@ -428,18 +427,28 @@ private slots:
     void wakeObservationRoundTrip()
     {
         auto &cfg=ConfigManager::instance();
-        QVERIFY(cfg.writeConfigDocument("setting.json",R"({"logging":{"wake_observation":true,"future":17}})",nullptr));
+        QVERIFY(cfg.writeConfigDocument("setting.json",R"({"logging":{"wake_observation":true,"private_trace":true,"future":17},"tts":{"gpt_model_dir":"legacy","sovits_model_dir":"old"}})",nullptr));
         QVERIFY(WakeObservation::configured.load());
         QCOMPARE(WakeObservation::enabled(),WakeObservation::environmentOverride()!=0);
         QVERIFY(cfg.saveSetting());
         QFile f(m_configDir+"/setting.json");
         QVERIFY(f.open(QIODevice::ReadOnly));
-        const auto saved=QJsonDocument::fromJson(f.readAll()).object()["logging"].toObject();
+        const auto doc=QJsonDocument::fromJson(f.readAll()).object();
+        const auto saved=doc["logging"].toObject();
+        QCOMPARE(doc["tts"].toObject()["gpt_model_dir"].toString(),"legacy");
+        QCOMPARE(doc["tts"].toObject()["sovits_model_dir"].toString(),"old");
+        QVERIFY(!cfg.effectiveSettings()["tts"].toObject().contains("sovits_model_dir"));
+        QVERIFY(!cfg.effectiveSettings()["qq"].toObject().contains("group_retention_days"));
         f.close();
         QCOMPARE(saved["future"].toInt(),17);
         QVERIFY(saved["wake_observation"].toBool());
+        QVERIFY(saved["private_trace"].toBool());
+        QVERIFY(!cfg.writeConfigDocument("setting.json",R"({"logging":{"private_trace":1}})",nullptr));
+        QVERIFY(!cfg.writeConfigDocument("identity.json",R"({"cognition":{"thought_sessions":{"enabled":1}}})",nullptr));
         QVERIFY(!cfg.writeConfigDocument("setting.json",R"({"logging":{"wake_observation":"false"}})",nullptr));
         QVERIFY(cfg.writeConfigDocument("setting.json","{}",nullptr));
+        QVERIFY(WakeObservation::configured.load());
+        QVERIFY(cfg.writeConfigDocument("setting.json",R"({"logging":{"wake_observation":false,"private_trace":false}})",nullptr));
         QVERIFY(!WakeObservation::configured.load());
     }
 

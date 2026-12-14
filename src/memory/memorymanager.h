@@ -401,6 +401,7 @@ public:
                                     int nextWakeMinutes,const QJsonObject &activityProposal,
                                     QJsonObject *result=nullptr,QString *error=nullptr,
                                     const QJsonObject &thoughtDraft={});
+    QJsonObject runtimeCounters() const;
     bool thoughtSessionsEnabled() const;
     QJsonArray openWakeInputs() const;
     QJsonObject bindWakeThought(const QJsonObject &thread, const QJsonArray &messages,

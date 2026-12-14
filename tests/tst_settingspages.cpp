@@ -13,6 +13,7 @@
 #include <QPlainTextEdit>
 #include <QToolButton>
 #include <QTableWidget>
+#include <QTabWidget>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -102,7 +103,9 @@ private slots:
         QVERIFY(!root->findChild<QWidget *>("tts.reference_mode"));
         QTemporaryDir custom;
         QVERIFY(custom.isValid());
-        auto *voiceApply = stack->currentWidget()->findChild<QPushButton *>("applySettings");
+        auto *tabs=qobject_cast<QTabWidget *>(stack->currentWidget());
+        QVERIFY(tabs && tabs->currentWidget()->isAncestorOf(referenceRow));
+        auto *voiceApply=tabs->currentWidget()->findChild<QPushButton *>("applySettings");
         reference->setText(custom.path());
         voiceApply->click();
         QCOMPARE(applied, 1); // Incomplete folders do not change the active configuration.
@@ -129,6 +132,12 @@ private slots:
         auto *groups = root->findChild<QWidget *>("qq.group_permissions")->findChild<QTableWidget *>();
         auto *accounts = root->findChild<QWidget *>("qq.private_permissions")->findChild<QTableWidget *>();
         QCOMPARE(groups->rowCount(), 1);
+        QCOMPARE(groups->columnCount(),4);
+        auto *container=root->findChild<QWidget *>("qq.group_permissions");
+        container->findChild<QLineEdit *>()->setText("20001");
+        for (auto *button:container->findChildren<QPushButton *>())
+            if (button->text().contains("核对")) button->click();
+        QVERIFY(groups->item(0,3) && !groups->item(0,3)->flags().testFlag(Qt::ItemIsEditable));
         QCOMPARE(groups->item(0, 1)->checkState(), Qt::Checked);
         QCOMPARE(groups->item(0, 2)->checkState(), Qt::Checked);
         QCOMPARE(accounts->item(0, 1)->checkState(), Qt::Checked);
@@ -149,7 +158,7 @@ private slots:
                                                             config.getMemoryPolicyConfig(), {});
         QVERIFY(decision.allowReply && decision.ephemeralReply);
         QVERIFY(!decision.persistRaw && !decision.persistChat);
-        search->setText(QStringLiteral("认知与自主行为"));
+        search->setText(QStringLiteral("自主认知"));
         // 执行端约束：联系每日上限、关注默认间隔与保留天数都要在设置页可编辑。
         struct NumericField {
             QString path;
@@ -186,7 +195,7 @@ private slots:
         root->show();
         QCoreApplication::processEvents();
         auto *search = root->findChild<QLineEdit *>("settingsSearch");
-        search->setText(QStringLiteral("认知与自主行为"));
+        search->setText(QStringLiteral("自主认知"));
         QCOMPARE(root->findChild<QCheckBox *>("cognition.open_wake.enabled")->isChecked(), false);
         QCOMPARE(root->findChild<QCheckBox *>("cognition.open_wake.allow_contact")->isChecked(), false);
         QCOMPARE(root->findChild<QSpinBox *>("cognition.open_wake.max_per_day")->value(), 12);
@@ -217,22 +226,35 @@ private slots:
         QVERIFY(navigation);
         QStringList titles;
         for (int i = 0; i < navigation->count(); ++i) titles.append(navigation->item(i)->text());
-        QVERIFY(titles.contains(QStringLiteral("认知与自主行为")));
-        QVERIFY(!titles.contains(QStringLiteral("主动交流")));
-        QVERIFY(titles.contains(QStringLiteral("高级与诊断")));
-        // 三个上限只在认知页各有一个主要编辑入口。
+        QVERIFY(titles.contains(QStringLiteral("自主认知")));
+        QVERIFY(titles.contains(QStringLiteral("主动交流")));
+        QCOMPARE(titles.size(),11);
+        QCOMPARE(titles.first(),QStringLiteral("运行概览"));
+        QVERIFY(root->findChild<QLabel *>("runtimeOverview")->text().contains("有效日上限"));
+        auto *trace=root->findChild<QCheckBox *>("logging.wake_observation");
+        auto *copy=root->findChild<QCheckBox *>("logging.private_trace");
+        QVERIFY(trace && copy && trace->isChecked() && copy->isChecked());
+        trace->setChecked(true);
+        QVERIFY(copy->isEnabled());
+        trace->setChecked(false);
+        QVERIFY(!copy->isEnabled());
+        root->findChild<QCheckBox *>("memory.retrieval.rerank_enabled")->setChecked(false);
+        QVERIFY(!root->findChild<QWidget *>("memory.retrieval.rerank_model")->isEnabled());
+        QVERIFY(root->findChild<QWidget *>("memory.retrieval.rerank_limit")->isEnabled());
+        QVERIFY(titles.contains(QStringLiteral("日志与诊断")));
+        // 三个上限各有唯一编辑入口。
         QCOMPARE(root->findChildren<QWidget *>(QStringLiteral("proactive.daily_limit")).size(), 1);
         QCOMPARE(root->findChildren<QWidget *>(QStringLiteral("proactive.contact_daily_limit")).size(), 1);
         QCOMPARE(root->findChildren<QWidget *>(QStringLiteral("cognition.open_wake.max_per_day")).size(), 1);
-        // 高级诊断字段不再出现在记忆与检索主要入口。
+        // 向量服务回归记忆与检索页。
         auto *search = root->findChild<QLineEdit *>("settingsSearch");
         auto *stack = root->findChild<QStackedWidget *>();
         search->setText(QStringLiteral("记忆与检索"));
-        QVERIFY(!stack->currentWidget()->findChild<QWidget *>("memory.retrieval.embedding_provider"));
-        search->setText(QStringLiteral("高级与诊断"));
         QVERIFY(stack->currentWidget()->findChild<QWidget *>("memory.retrieval.embedding_provider"));
+        search->setText(QStringLiteral("日志与诊断"));
+        QVERIFY(!stack->currentWidget()->findChild<QWidget *>("memory.retrieval.embedding_provider"));
         QVERIFY(!stack->currentWidget()->findChild<QWidget *>("memory.agent_plan_v2"));
-        search->setText(QStringLiteral("日志")); // 日志已移入高级与诊断
+        search->setText(QStringLiteral("日志")); // 日志已移入日志与诊断
         QVERIFY(stack->currentWidget()->findChild<QWidget *>("logging.directory"));
         QVERIFY(stack->currentWidget()->findChild<QCheckBox *>("logging.wake_observation"));
         QVERIFY(stack->currentWidget()->findChild<QCheckBox *>("memory.debug_full_logs"));
@@ -247,7 +269,7 @@ private slots:
         QWidget host;
         auto *root = buildSettingsPages(new QLabel("History"), [] {}, &host);
         auto *search = root->findChild<QLineEdit *>("settingsSearch");
-        search->setText(QStringLiteral("认知与自主行为"));
+        search->setText(QStringLiteral("自主认知"));
         root->findChild<QCheckBox *>("showAdvancedSettings")->setChecked(true);
         QCoreApplication::processEvents();
         auto *minimum = root->findChild<QSpinBox *>(
@@ -281,7 +303,7 @@ private slots:
         QWidget host;
         auto *root = buildSettingsPages(new QLabel("History"), [] {}, &host);
         auto *search = root->findChild<QLineEdit *>("settingsSearch");
-        search->setText(QStringLiteral("认知与自主行为"));
+        search->setText(QStringLiteral("自主认知"));
         root->findChild<QCheckBox *>("showAdvancedSettings")->setChecked(true);
         QCoreApplication::processEvents();
         // ConfigManager 归一后：最小=最大=默认=7200，快照预算夹到 8192。
@@ -349,6 +371,13 @@ private slots:
         const auto observationPlan=MakoSettings::plan(base,wakeOnly);
         QVERIFY(observationPlan.logging && !observationPlan.permissions && !observationPlan.indexReconfigure
             && !observationPlan.qqReconnect && !observationPlan.ttsReload);
+        logging["private_trace"]=true;
+        wakeSetting["logging"]=logging;
+        auto privateOnly=wakeOnly;
+        privateOnly["setting"]=wakeSetting;
+        const auto privatePlan=MakoSettings::plan(wakeOnly,privateOnly);
+        QVERIFY(privatePlan.logging && !privatePlan.permissions && !privatePlan.indexReconfigure
+            && !privatePlan.qqReconnect && !privatePlan.ttsReload);
         // 普通检索参数不打断索引；向量模型变化才 reconfigure。
         changed = base;
         setting = changed.value(QStringLiteral("setting")).toObject();
@@ -466,8 +495,8 @@ private slots:
         auto *navigation = root->findChild<QListWidget *>();
         auto *stack = root->findChild<QStackedWidget *>();
         QVERIFY(search && navigation && stack);
-        search->setText(QStringLiteral("认知与自主行为"));
-        QCOMPARE(navigation->currentItem()->text(), QStringLiteral("认知与自主行为"));
+        search->setText(QStringLiteral("自主认知"));
+        QCOMPARE(navigation->currentItem()->text(), QStringLiteral("自主认知"));
         search->clear(); // 回到完整页面：高级设置仍默认收起
         QCoreApplication::processEvents();
         auto *enabled = root->findChild<QCheckBox *>("cognition.open_wake.enabled");
@@ -501,6 +530,9 @@ private slots:
         QCOMPARE(backoff->text(), QStringLiteral("120, 300, 900"));
         // 修改常用参数 + 高级参数 + actual 开关。
         enabled->setChecked(true);
+        auto *thought=root->findChild<QCheckBox *>("cognition.thought_sessions.enabled");
+        QVERIFY(thought && !thought->isChecked());
+        thought->setChecked(true);
         allow->setChecked(true);
         actual->setChecked(true);
         budget->setValue(8192);
@@ -519,6 +551,9 @@ private slots:
             "cognition.max_review_failures"))->setValue(5);
         stack->currentWidget()->findChild<QPushButton *>("applySettings")->click();
         QCOMPARE(applied, 1);
+        search->setText("主动交流");
+        stack->currentWidget()->findChild<QPushButton *>("applySettings")->click();
+        QCOMPARE(applied, 2);
         // 重新读取文件：展示字段保存、未展示字段仍在。
         QFile identityFile(config.getConfigDirPath() + "/identity.json");
         QVERIFY(identityFile.open(QIODevice::ReadOnly));
@@ -527,6 +562,7 @@ private slots:
         const auto savedOpenWake = saved.value("cognition").toObject()
                                        .value("open_wake").toObject();
         QCOMPARE(savedOpenWake.value("enabled").toBool(), true);
+        QVERIFY(config.thoughtSessionsConfigured());
         QCOMPARE(savedOpenWake.value("allow_contact").toBool(), true);
         QCOMPARE(savedOpenWake.value("initial_delay_seconds").toInt(), 600);
         QCOMPARE(savedOpenWake.value("default_interval_seconds").toInt(), 1200);
@@ -566,7 +602,7 @@ private slots:
         // 重新打开界面，数值一致。
         auto *root2 = buildSettingsPages(new QLabel("History"), [] {}, &host);
         auto *search2 = root2->findChild<QLineEdit *>("settingsSearch");
-        search2->setText(QStringLiteral("认知与自主行为"));
+        search2->setText(QStringLiteral("自主认知"));
         QCOMPARE(root2->findChild<QCheckBox *>("cognition.open_wake.enabled")->isChecked(), true);
         QCOMPARE(root2->findChild<QCheckBox *>("cognition.open_wake.allow_contact")->isChecked(), true);
         QCOMPARE(root2->findChild<QCheckBox *>("cognition.context_actual_enabled")->isChecked(), true);
@@ -579,7 +615,7 @@ private slots:
         qputenv("MAKO_COGNITIVE_CONTEXT_ACTUAL", "0");
         auto *root3 = buildSettingsPages(new QLabel("History"), [] {}, &host);
         auto *search3 = root3->findChild<QLineEdit *>("settingsSearch");
-        search3->setText(QStringLiteral("认知与自主行为"));
+        search3->setText(QStringLiteral("自主认知"));
         auto *status3 = root3->findChild<QLabel *>("cognition.context_actual_enabled.status");
         QVERIFY(status3);
         QVERIFY(status3->text().contains(QStringLiteral("环境变量")));

@@ -1,4 +1,5 @@
 #include "settingspages.h"
+#include <QTabWidget>
 #include "configmanager.h"
 #include "wakeobservationconfig.h"
 #include "ttsreferencemanager.h"
@@ -79,7 +80,6 @@ QString settingHelp(const Field &field)
         {"qq.group_sender_allowlist", "按群填写允许记录的发送者账号。多个账号用空格或逗号分隔。"},
         {"qq.membership_max_age_minutes", "判断已缓存群成员信息是否过期的时间。"},
         {"qq.membership_refresh_minutes", "刷新群成员缓存的间隔。0 关闭定时刷新。"},
-        {"qq.group_retention_days", "配置保留期限，单位为天。当前只保存此值，自动到期清理尚未接入。"},
         {"memory.interaction_gap_seconds", "相邻消息间隔超过此值时，可切为新的互动片段。显式引用关系仍参与分段。"},
         {"memory.interaction_max_events", "一段互动最多容纳的消息数量。达到上限后开始下一段。"},
         {"memory.interaction_max_minutes", "一段互动从首条消息开始计算的最长分钟数。达到上限后开始下一段。"},
@@ -93,14 +93,15 @@ QString settingHelp(const Field &field)
         {"proactive.concern_default_check_minutes", "关注默认再检查间隔，0 表示只在新证据时。"},
         {"proactive.concern_retention_days", "限制已留存关注的定时复查与失败重试。到期后，仍可由新证据命中或读到已有历史。"},
         {"proactive.cooldown_seconds", "两次后台创作回顾之间的间隔，单位为秒。运行时至少等待 60 秒。"},
-        {"proactive.schedule", "可填写 HH:mm 及 fixed（固定）或 random（随机）。当前只保存，定时调度尚未接入。"},
+        {"cognition.thought_sessions.enabled", "允许主人域自主唤醒读取并追加私人短记。需 v34、长期记忆、内部唤醒、可用额度和桌宠会话授权。关闭停止后续读取与提交，已有记录保留，已发请求无法撤回。开关不升级数据库。MAKO_THOUGHT_SESSIONS=0/1 优先。"},
+        {"logging.private_trace", "需同时开启运行追踪。私人 JSONL 含模型输入与公开输出、记忆和活动正文。与原始文本独立，默认开启。单文件路径覆盖时禁用私人副本。"},
         {"logging.directory", "默认根目录为 app_data/logs。diagnostic 保存脱敏事件，private 可选保存原始输出。更换目录只影响后续记录，不移动旧文件。"},
         {"api.vision_enabled","开启后，回复带图的消息时，会把所选桌宠图片或 QQ 图片地址交给配置的百炼视觉模型分析。每轮最多分析四张。"},
         {"api.vision_model","填写百炼服务支持的图文对话模型标识；使用上方 API 密钥和服务地址。"},
         {"conversation.input_pause_ms", "同一会话、发送者和引用目标的连续输入可一起回答。每条新输入重新计时，从第一条起最多等待 6 秒。0 表示逐条处理。"},
         {"logging.separate_runs", "开启后每次运行生成独立文件。关闭后按本地日期追加，跨午夜自动换文件。"},
         {"memory.debug_full_logs", "另存原始运行日志，含对话、模型请求和私人记忆，仅供本地查阅。默认关闭。关闭后停止写入原始文件，已有文件保留。脱敏日志始终开启。"},
-        {"logging.wake_observation", "按启动记录脱敏运行事件、自主唤醒、思考接续和行动结果，不含正文。默认关闭。建议空闲时切换。文件在日志目录的 trace 子目录，MAKO_WAKE_OBSERVE_PATH 可指定文件。环境变量 MAKO_WAKE_OBSERVE 为 0 或 1 时优先。"},
+        {"logging.wake_observation", "按启动记录脱敏运行事件、自主唤醒、思考接续和行动结果，不含正文。默认开启。建议空闲时切换。文件在日志目录的 diagnostic 子目录，MAKO_WAKE_OBSERVE_PATH 可指定文件。环境变量 MAKO_WAKE_OBSERVE 为 0 或 1 时优先。"},
         {"cognition.open_wake.enabled", "允许系统按计划创建内部唤醒（OpenWake）。关闭后不再创建新的唤醒；已有的提醒、回顾和主动联系仍按各自开关执行。"},
         {"cognition.open_wake.allow_contact", "允许内部唤醒在符合条件时主动联系主人。与启用唤醒独立：只开启唤醒、不开启此项时，唤醒只做内部回顾。"},
         {"cognition.open_wake.max_per_day", "0 停止 OpenWake 领取。正值同时受每日共享额度与共享预算占比限制。"},
@@ -111,7 +112,6 @@ QString settingHelp(const Field &field)
         {"cognition.open_wake.default_interval_seconds", "模型没有给出下次唤醒时间时使用的默认间隔。"},
         {"cognition.open_wake.min_interval_seconds", "允许模型提议的最小唤醒间隔；小于此值会在提交边界被夹紧。"},
         {"cognition.open_wake.max_interval_seconds", "允许模型提议的最大唤醒间隔。"},
-        {"cognition.open_wake.max_model_steps_per_wake", "单次内部唤醒最多允许的模型步骤数。"},
         {"cognition.open_wake.max_non_open_jobs_when_due", "内部唤醒到期后，先让出多少次普通回顾任务再执行唤醒。"},
         {"cognition.review_backoff_seconds", "回顾连续失败后的退避秒数列表（最多 5 个，每个 30 至 86400）。例如 120, 300, 900。"},
         {"cognition.max_review_failures", "连续失败多少次后暂停回顾；达到后退避列表用尽即 suspended。"},
@@ -234,6 +234,7 @@ bool applyValueToBinding(Binding &binding, const QJsonValue &value)
 QJsonValue effectiveIdentityValue(const QString &path)
 {
     auto &config = ConfigManager::instance();
+    if (path=="cognition.thought_sessions.enabled") return config.thoughtSessionsConfigured();
     if (path.startsWith(QStringLiteral("cognition.open_wake."))) {
         const auto openWake = config.getOpenWakeConfig();
         const QString key = path.section(QLatin1Char('.'), -1);
@@ -245,7 +246,6 @@ QJsonValue effectiveIdentityValue(const QString &path)
         if (key == QStringLiteral("max_interval_seconds")) return openWake.maxIntervalSeconds;
         if (key == QStringLiteral("max_per_day")) return openWake.maxPerDay;
         if (key == QStringLiteral("shared_budget_percent")) return openWake.sharedBudgetPercent;
-        if (key == QStringLiteral("max_model_steps_per_wake")) return openWake.maxModelStepsPerWake;
         if (key == QStringLiteral("max_non_open_jobs_when_due")) return openWake.maxNonOpenJobsWhenDue;
         return {};
     }
@@ -375,15 +375,51 @@ Binding permissionBinding(const Field &field, const QJsonObject &lists, QLabel *
     auto *container = new QWidget(parent);
     auto *layout = new QVBoxLayout(container);
     layout->setContentsMargins(0, 0, 0, 0);
-    auto *table = new QTableWidget(0, 3, container);
+    auto *table = new QTableWidget(0, 4, container);
     table->setHorizontalHeaderLabels({
         field.type == "group_permissions" ? QStringLiteral("群号") : QStringLiteral("QQ 账号"),
-        QStringLiteral("允许记录"), QStringLiteral("允许回复")});
+        QStringLiteral("记录名单"), QStringLiteral("回复名单"),QStringLiteral("已保存策略")});
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setMinimumHeight(145);
     table->setMaximumHeight(220);
     layout->addWidget(table);
+    const bool group=field.type=="group_permissions";
+    auto *hint=new QLabel(group ? "按群内 @ 茉子时的入站策略预览。填写发送者账号可核对成员权限。"
+                                : "预览当前已保存的入站策略。名单改动请保存后刷新。",container);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    auto *sender=new QLineEdit(container);
+    sender->setPlaceholderText("模拟发送者 QQ 号（仅本地核对）");
+    sender->setVisible(group);
+    layout->addWidget(sender);
+    auto *preview=new QPushButton("核对记录与回复资格",container);
+    layout->addWidget(preview);
+    QObject::connect(preview,&QPushButton::clicked,container,[table,sender,group]{
+        auto &cfg=ConfigManager::instance();
+        const auto qq=cfg.getQQConfig();
+        const auto masters=cfg.getMasterQQAccounts();
+        for (int i=0;i<table->rowCount();++i) {
+            QQInboundMessage msg;
+            msg.channel=group ? "qq_group" : "qq_private";
+            msg.sessionId=table->item(i,0)->text().trimmed();
+            msg.senderId=group ? sender->text().trimmed() : msg.sessionId;
+            msg.mentionedSelf=true;
+            msg.valid=msg.sessionId.toLongLong()>0 && msg.senderId.toLongLong()>0;
+            const auto decision=QQInboundPolicyEngine::decide(msg,qq.reply,qq.groupMemory,cfg.getMemoryPolicyConfig(),masters);
+            auto *result=new QTableWidgetItem(!msg.valid ? QStringLiteral("待填号码") :
+                cfg.isBlindZone(msg.channel,msg.sessionId) ? QStringLiteral("会话盲区") :
+                QStringLiteral("%1 / %2").arg(decision.persistRaw ? "可记录" : "不记录",decision.allowReply ? "可回" : "不回"));
+            result->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable);
+            table->setItem(i,3,result);
+        }
+    });
+    QObject::connect(sender,&QLineEdit::textChanged,container,[table]{
+        for (int i=0;i<table->rowCount();++i) delete table->takeItem(i,3);
+    });
+    QObject::connect(table,&QTableWidget::cellChanged,container,[table](int i,int col){
+        if (col==0) delete table->takeItem(i,3);
+    });
     auto append = [table](const QString &id, bool record, bool reply) {
         const auto row = table->rowCount();
         table->insertRow(row);
@@ -446,8 +482,6 @@ Binding tableBinding(const Field &field, const QJsonValue &value, QLabel *label,
     else if (field.type == "rules")
         columns = {{"id","规则名称",{}},{"type","匹配方式",{"keyword","exact","pattern"}},
                    {"value","匹配内容",{}},{"action","处理方式",{"redact","block"}}};
-    else if (field.type == "schedule")
-        columns = {{"at","时间（HH:mm）",{}},{"type","方式",{"fixed","random"}}};
     else columns = {{"channel","渠道",{"pet","qq_private","qq_group"}},{"session_id","会话",{}}};
 
     auto *container = new QWidget(parent);
@@ -531,8 +565,6 @@ Binding tableBinding(const Field &field, const QJsonValue &value, QLabel *label,
                 if (field.type == "rules" && entry.value("type") == "pattern"
                     && !QRegularExpression(entry.value("value").toString()).isValid())
                     throw QStringLiteral("正则表达式无效");
-                if (field.type == "schedule" && !QTime::fromString(entry.value("at").toString(), "HH:mm").isValid())
-                    throw QStringLiteral("时间应为 HH:mm");
                 if ((field.type == "targets" || field.type == "zones") && entry.value("session_id").toString().isEmpty())
                     throw QStringLiteral("会话不能为空（桌宠填 default）");
                 list.append(entry);
@@ -550,6 +582,10 @@ Binding buildField(const Field &field, const QJsonValue &value, QWidget *parent)
     if (field.type == "bool") {
         auto *box = new QCheckBox(parent);
         box->setChecked(value.toBool());
+        if (field.path.join('.')=="cognition.thought_sessions.enabled") {
+            const auto env=qgetenv("MAKO_THOUGHT_SESSIONS");
+            if (env=="0" || env=="1") label->setText(field.label + (env=="1" ? "（环境强制开）" : "（环境强制关）"));
+        }
         if (field.path.join('.')=="logging.wake_observation" && WakeObservation::environmentOverride()>=0)
             label->setText(field.label + (WakeObservation::enabled()
                 ? QStringLiteral("（环境变量强制开启）") : QStringLiteral("（环境变量强制关闭）")));
@@ -589,7 +625,7 @@ Binding buildField(const Field &field, const QJsonValue &value, QWidget *parent)
         editor->setMinimumHeight(120);
         return {field, editor, label, [editor] { return QJsonValue(editor->toPlainText()); }, {}};
     }
-    if (field.type == "rules" || field.type == "schedule" || field.type == "targets"
+    if (field.type == "rules" || field.type == "targets"
         || field.type == "zones" || field.type == "modes" || field.type == "senders")
         return tableBinding(field, value, label, parent);
     if (field.type == "ints") {
@@ -599,7 +635,7 @@ Binding buildField(const Field &field, const QJsonValue &value, QWidget *parent)
         text->setPlaceholderText(QStringLiteral("多个整数以逗号或空格分隔，例如 120, 300, 900"));
         return {field, text, label, [text]() -> QJsonValue {
             QString normalized = text->text();
-            normalized.replace(QLatin1Char('，'), QLatin1Char(','));
+            normalized.replace(QChar(u'，'), QLatin1Char(','));
             const auto parts = normalized.split(QRegularExpression(QStringLiteral("[,;\\s]+")),
                                                 Qt::SkipEmptyParts);
             QJsonArray result;
@@ -698,6 +734,33 @@ QString integerRange(int minimum, int maximum)
 QList<Page> pages()
 {
     return {
+        {"角色设定", "修改茉子的人格与表达设定。", "prompt.txt", {
+            {"角色提示词", {
+                field("prompt", "角色提示词", "", "multiline"),
+            }},
+        }},
+        {"身份与盲区", "绑定账户，并指定不进入长期记忆的会话。", "identity.json", {
+            {"身份与会话", {
+                field("identity.self.qq", "茉子的 QQ 账号", QJsonArray{}, "ids"),
+                field("identity.master.qq", "主人的 QQ 账号", QJsonArray{}, "ids"),
+                field("memory.blind_zones", "记忆盲区", QJsonArray{}, "zones"),
+            }},
+            {"桌宠表现", {
+                field("appearance.follow_external_mood", "桌宠跟随外部渠道情绪", true, "bool"),
+            }},
+        }},
+        {"时间与状态", "设置昼夜切换与桌宠状态持续时间。", "setting.json", {
+            {"昼夜切换", {
+                field("time.night_start", "夜间开始", "22:00", "time"),
+                field("time.night_end", "夜间结束", "07:00", "time"),
+            }},
+            {"状态持续时间", {
+                field("time.blush_lasting", "脸红（秒）", 30, "num:1:3600"),
+                field("time.emotion_lasting", "表情（秒）", 15, "num:1:3600"),
+                field("time.distance_lasting", "距离（秒）", 15, "num:1:3600"),
+                field("time.bubble_lasting", "气泡（秒）", 15, "num:1:3600"),
+            }},
+        }},
         {"模型与服务", "配置对话和语义检索所用的服务。", "setting.json", {
             {"DeepSeek", {
                 field("api.deepseek_api_key", "API 密钥", "", "secret"),
@@ -746,6 +809,59 @@ QList<Page> pages()
                 field("memory.agent_max_rounds", "最多工具轮数", 2, "num:1:4"),
                 field("memory.agent_max_results", "最多返回条数", 8, "num:1:20"),
             }},
+            {"向量与重排服务", {
+                field("memory.retrieval.embedding_enabled", "启用向量召回", false, "bool"),
+                field("memory.retrieval.embedding_provider", "向量服务", "", "choice:=未指定|dashscope=阿里云百炼"),
+                field("memory.retrieval.embedding_endpoint", "向量端点", "", "text"),
+                field("memory.retrieval.embedding_api_key_env", "向量密钥环境变量", "DASHSCOPE_API_KEY", "text"),
+                field("memory.retrieval.embedding_model", "向量模型", "", "text"),
+                field("memory.retrieval.embedding_dimension", "向量维度（0 为自动）", 0, "num:0:8192"),
+                field("memory.retrieval.rerank_endpoint", "重排端点", "", "text"),
+                field("memory.retrieval.rerank_model", "重排模型", "qwen3-rerank", "text"),
+            }},
+        }},
+        {"自主认知", "共享回顾额度、内部唤醒、思考接续与认知投影。联系权限另见主动交流。", "identity.json", {
+            {"回顾与关注", {
+                field("proactive.private_writing", "允许私下回顾与创作", false, "bool"),
+                field("proactive.concern_default_check_minutes", "关注再检查间隔（分钟）", 720, "num:0:10080"),
+                field("proactive.concern_retention_days", "关注定时复查保留期（天）", 14, "num:1:365"),
+                field("proactive.cooldown_seconds", "回顾间隔（秒）", 900, "num:60:604800"),
+                field("proactive.idle_seconds", "空闲等待（秒）", 1800, "num:0:604800"),
+            }},
+            {"每日共享额度", {
+                field("proactive.daily_limit", "每日回顾上限", 3, "num:0:999"),
+                field("cognition.open_wake.max_per_day", "每日自主唤醒上限", OpenWakeConfig{}.maxPerDay, integerRange(0, OpenWakeConfig::maxDailyLimit)),
+            }},
+            {"内部唤醒与快照", {
+                field("cognition.open_wake.enabled", "启用内部唤醒（OpenWake）", false, "bool"),
+                field("cognition.thought_sessions.enabled", "保留与接续私人思考", false, "bool"),
+                field("cognition.open_wake.shared_budget_percent", "共享每日预算占比（%）", 30, "num:1:100"),
+                field("cognition.snapshot_budget_bytes", "认知快照提示词预算（字节）", 4096, "num:2048:8192"),
+                field("cognition.context_actual_enabled", "启用统一认知上下文", false, "bool"),
+            }},
+            {"调度与失败退避", {
+                field("cognition.open_wake.initial_delay_seconds", "首次唤醒延迟（秒）", OpenWakeConfig{}.initialDelaySeconds,
+                      integerRange(OpenWakeConfig::minDelaySeconds, OpenWakeConfig::maxDelaySeconds)),
+                field("cognition.open_wake.default_interval_seconds", "默认唤醒间隔（秒）", OpenWakeConfig{}.defaultIntervalSeconds,
+                      integerRange(OpenWakeConfig::minFollowupSeconds, OpenWakeConfig::maxDelaySeconds)),
+                field("cognition.open_wake.min_interval_seconds", "最小唤醒间隔（秒）", OpenWakeConfig{}.minIntervalSeconds,
+                      integerRange(OpenWakeConfig::minFollowupSeconds, OpenWakeConfig::maxDelaySeconds)),
+                field("cognition.open_wake.max_interval_seconds", "最大唤醒间隔（秒）", OpenWakeConfig{}.maxIntervalSeconds,
+                      integerRange(OpenWakeConfig::minFollowupSeconds, OpenWakeConfig::maxDelaySeconds)),
+                field("cognition.open_wake.max_non_open_jobs_when_due", "到期后先让出的普通回顾次数", 3, "num:0:20"),
+                field("cognition.review_backoff_seconds", "回顾失败退避（秒，逗号分隔）", QJsonArray{120, 300, 900}, "ints"),
+                field("cognition.max_review_failures", "连续失败暂停阈值", 4, "num:1:10"),
+            }, true},
+        }},
+        {"主动交流", "适用于自主联系。用户委托提醒独立执行。授权不保证实际发送。", "identity.json", {
+            {"交流权限与目标", {
+                field("proactive.enabled", "允许主动联系", false, "bool"),
+                field("cognition.open_wake.allow_contact", "允许内部唤醒联系主人", false, "bool"),
+                field("proactive.targets", "允许联系的会话", QJsonArray{}, "targets"),
+                field("proactive.contact_daily_limit", "每日主动联系上限（0 表示不限）", 3, "num:0:99"),
+                field("proactive.quiet_hours.start", "安静开始", "23:00", "time"),
+                field("proactive.quiet_hours.end", "安静结束", "08:00", "time"),
+            }},
         }},
         {"QQ 渠道", "设置 OneBot 连接、回应范围和群聊记忆。", "setting.json", {
             {"连接", {
@@ -788,93 +904,19 @@ QList<Page> pages()
                 field("memory.recent_group_context.warm_line_max_chars", "较旧单条消息字数", 24, "num:8:200"),
             }},
         }},
-        {"隐私规则", "设置跨渠道记忆、内容过滤与策略版本。", "setting.json", {
+        {"隐私与权限", "设置跨渠道记忆和内容过滤。会话盲区在身份页配置。", "setting.json", {
             {"记忆权限", {
                 field("memory.owner_cross_channel_private", "允许主人跨私聊渠道使用个人记忆", false, "bool"),
                 field("memory.privacy_rules", "内容过滤规则", QJsonArray{}, "rules"),
             }},
         }},
-        {"身份与盲区", "绑定账户，并指定不进入长期记忆的会话。", "identity.json", {
-            {"身份与会话", {
-                field("identity.self.qq", "茉子的 QQ 账号", QJsonArray{}, "ids"),
-                field("identity.master.qq", "主人的 QQ 账号", QJsonArray{}, "ids"),
-                field("memory.blind_zones", "记忆盲区", QJsonArray{}, "zones"),
-            }},
-            {"桌宠表现", {
-                field("appearance.follow_external_mood", "桌宠跟随外部渠道情绪", true, "bool"),
-            }},
-        }},
-        {"认知与自主行为", "设置主动联系、回顾、内部唤醒、每日上限与统一认知上下文。", "identity.json", {
-            {"主动联系与回顾", {
-                field("proactive.enabled", "允许主动联系", false, "bool"),
-                field("proactive.private_writing", "允许私下回顾与创作", false, "bool"),
-                field("proactive.concern_default_check_minutes", "关注再检查间隔（分钟）", 720, "num:0:10080"),
-                field("proactive.concern_retention_days", "关注定时复查保留期（天）", 14, "num:1:365"),
-                field("proactive.cooldown_seconds", "回顾间隔（秒）", 900, "num:60:604800"),
-                field("proactive.idle_seconds", "空闲等待（秒）", 1800, "num:0:604800"),
-                field("proactive.quiet_hours.start", "安静开始", "23:00", "time"),
-                field("proactive.quiet_hours.end", "安静结束", "08:00", "time"),
-                field("proactive.targets", "允许联系的会话", QJsonArray{}, "targets"),
-            }},
-            {"每日回顾额度与主动联系上限", {
-                field("proactive.daily_limit", "每日回顾上限", 3, "num:0:999"),
-                field("cognition.open_wake.max_per_day", "每日自主唤醒上限", OpenWakeConfig{}.maxPerDay, integerRange(0, OpenWakeConfig::maxDailyLimit)),
-                field("proactive.contact_daily_limit", "每日主动联系上限（0 表示不限）", 3, "num:0:99"),
-            }},
-            {"内部唤醒与快照", {
-                field("cognition.open_wake.enabled", "启用内部唤醒（OpenWake）", false, "bool"),
-                field("cognition.open_wake.allow_contact", "允许内部唤醒联系主人", false, "bool"),
-                field("cognition.open_wake.shared_budget_percent", "共享每日预算占比（%）", 30, "num:1:100"),
-                field("cognition.snapshot_budget_bytes", "认知快照提示词预算（字节）", 4096, "num:2048:8192"),
-                field("cognition.context_actual_enabled", "启用统一认知上下文", false, "bool"),
-            }},
-            {"高级设置：调度与失败退避", {
-                field("cognition.open_wake.initial_delay_seconds", "首次唤醒延迟（秒）", OpenWakeConfig{}.initialDelaySeconds,
-                      integerRange(OpenWakeConfig::minDelaySeconds, OpenWakeConfig::maxDelaySeconds)),
-                field("cognition.open_wake.default_interval_seconds", "默认唤醒间隔（秒）", OpenWakeConfig{}.defaultIntervalSeconds,
-                      integerRange(OpenWakeConfig::minFollowupSeconds, OpenWakeConfig::maxDelaySeconds)),
-                field("cognition.open_wake.min_interval_seconds", "最小唤醒间隔（秒）", OpenWakeConfig{}.minIntervalSeconds,
-                      integerRange(OpenWakeConfig::minFollowupSeconds, OpenWakeConfig::maxDelaySeconds)),
-                field("cognition.open_wake.max_interval_seconds", "最大唤醒间隔（秒）", OpenWakeConfig{}.maxIntervalSeconds,
-                      integerRange(OpenWakeConfig::minFollowupSeconds, OpenWakeConfig::maxDelaySeconds)),
-                field("cognition.open_wake.max_non_open_jobs_when_due", "到期后先让出的普通回顾次数", 3, "num:0:20"),
-                field("cognition.review_backoff_seconds", "回顾失败退避（秒，逗号分隔）", QJsonArray{120, 300, 900}, "ints"),
-                field("cognition.max_review_failures", "连续失败暂停阈值", 4, "num:1:10"),
-            }, true},
-        }},
-        {"高级与诊断", "检索服务与诊断日志；普通使用无需修改。", "setting.json", {
-            {"检索服务（高级诊断）", {
-                field("memory.retrieval.embedding_enabled", "启用向量召回", false, "bool"),
-                field("memory.retrieval.embedding_provider", "向量服务", "", "choice:=未指定|dashscope=阿里云百炼"),
-                field("memory.retrieval.embedding_endpoint", "向量端点", "", "text"),
-                field("memory.retrieval.embedding_api_key_env", "向量密钥环境变量", "DASHSCOPE_API_KEY", "text"),
-                field("memory.retrieval.embedding_model", "向量模型", "", "text"),
-                field("memory.retrieval.embedding_dimension", "向量维度（0 为自动）", 0, "num:0:8192"),
-                field("memory.retrieval.rerank_endpoint", "重排端点", "", "text"),
-                field("memory.retrieval.rerank_model", "重排模型", "qwen3-rerank", "text"),
-            }},
+        {"日志与诊断", "脱敏文本始终开启。私人文件仅限本机查阅，关闭不会删除已有文件。", "setting.json", {
             {"日志与诊断", {
                 field("logging.directory", "日志文件夹", "", "log_directory"),
                 field("logging.separate_runs", "每次启动单独创建日志", true, "bool"),
                 field("memory.debug_full_logs", "另存私人原始日志（含对话与模型请求）", false, "bool"),
-                field("logging.wake_observation", "记录运行追踪与 OpenWake 观测", false, "bool"),
-            }},
-        }},
-        {"时间与状态", "设置昼夜切换与桌宠状态持续时间。", "setting.json", {
-            {"昼夜切换", {
-                field("time.night_start", "夜间开始", "22:00", "time"),
-                field("time.night_end", "夜间结束", "07:00", "time"),
-            }},
-            {"状态持续时间", {
-                field("time.blush_lasting", "脸红（秒）", 30, "num:1:3600"),
-                field("time.emotion_lasting", "表情（秒）", 15, "num:1:3600"),
-                field("time.distance_lasting", "距离（秒）", 15, "num:1:3600"),
-                field("time.bubble_lasting", "气泡（秒）", 15, "num:1:3600"),
-            }},
-        }},
-        {"角色设定", "修改茉子的人格与表达设定。", "prompt.txt", {
-            {"角色提示词", {
-                field("prompt", "角色提示词", "", "multiline"),
+                field("logging.wake_observation", "记录运行追踪与 OpenWake 观测", true, "bool"),
+                field("logging.private_trace", "另存私人追踪（含对话、思考与模型正文）", true, "bool"),
             }},
         }},
     };
@@ -933,7 +975,7 @@ PageView buildPage(const Page &page, const std::function<void()> &applied, QWidg
                                          [](const Group &group) { return group.advanced; });
     QCheckBox *advancedToggle = nullptr;
     if (hasAdvanced) {
-        advancedToggle = new QCheckBox(QStringLiteral("显示高级设置"), contents);
+        advancedToggle = new QCheckBox(QStringLiteral("展开调度与退避参数"), contents);
         advancedToggle->setObjectName(QStringLiteral("showAdvancedSettings"));
         cards->addWidget(advancedToggle);
         QObject::connect(advancedToggle, &QCheckBox::toggled, contents,
@@ -1057,6 +1099,33 @@ PageView buildPage(const Page &page, const std::function<void()> &applied, QWidg
         view.groups.append({card, indexes});
     }
     cards->addStretch();
+    if (auto *trace=panel->findChild<QCheckBox *>("logging.wake_observation")) {
+        auto *copy=panel->findChild<QCheckBox *>("logging.private_trace");
+        const auto refresh=[copy](bool on) {
+            const int forced=WakeObservation::environmentOverride();
+            copy->setEnabled((forced<0 ? on : forced==1) && qEnvironmentVariableIsEmpty("MAKO_WAKE_OBSERVE_PATH"));
+        };
+        QObject::connect(trace,&QCheckBox::toggled,copy,refresh);
+        refresh(trace->isChecked());
+    }
+    const auto depends=[panel](const char *master,QStringList keys) {
+        auto *box=panel->findChild<QCheckBox *>(master);
+        if (!box) return;
+        const auto update=[panel,keys](bool on) {
+            for (const auto &key:keys)
+                if (auto *row=panel->findChild<QWidget *>(key)) row->setEnabled(on);
+        };
+        QObject::connect(box,&QCheckBox::toggled,panel,update);
+        update(box->isChecked());
+    };
+    depends("memory.agent_enabled",{"memory.agent_protocol","memory.agent_timeout_ms","memory.agent_max_rounds","memory.agent_max_results"});
+    depends("memory.retrieval.rerank_enabled",{"memory.retrieval.rerank_endpoint","memory.retrieval.rerank_model"});
+    depends("api.vision_enabled",{"api.vision_model"});
+    depends("memory.recent_group_context.enabled",{"memory.recent_group_context.max_age_minutes",
+        "memory.recent_group_context.candidate_limit_per_group","memory.recent_group_context.max_owner_groups",
+        "memory.recent_group_context.targeted_item_limit","memory.recent_group_context.targeted_char_budget",
+        "memory.recent_group_context.overview_item_limit","memory.recent_group_context.overview_char_budget",
+        "memory.recent_group_context.hot_window_items","memory.recent_group_context.warm_line_max_chars"});
     auto *footer = new QHBoxLayout;
     auto *feedback = new QLabel(panel);
     feedback->setObjectName(QStringLiteral("settingsFeedback"));
@@ -1205,7 +1274,8 @@ PageView buildPage(const Page &page, const std::function<void()> &applied, QWidg
 }
 } // namespace
 
-QWidget *buildSettingsPages(QWidget *history, std::function<void()> applied, QWidget *parent)
+QWidget *buildSettingsPages(QWidget *history, std::function<void()> applied, QWidget *parent,
+                            std::function<QString()> overview)
 {
     auto *root = new QWidget(parent);
     auto *layout = new QHBoxLayout(root);
@@ -1246,10 +1316,49 @@ QWidget *buildSettingsPages(QWidget *history, std::function<void()> applied, QWi
     layout->addWidget(stack, 1);
     const auto definitions = pages();
     QList<PageView> views;
+    navigation->addItem("运行概览");
+    auto *summary=new QWidget(stack);
+    auto *overviewLayout=new QVBoxLayout(summary);
+    overviewLayout->setContentsMargins(24,20,24,16);
+    auto *title=new QLabel("运行概览",summary);
+    auto overviewFont=title->font();
+    overviewFont.setPointSize(overviewFont.pointSize()+8);
+    overviewFont.setBold(true);
+    title->setFont(overviewFont);
+    overviewLayout->addWidget(title);
+    auto *details=new QLabel(summary);
+    details->setObjectName("runtimeOverview");
+    details->setTextFormat(Qt::PlainText);
+    details->setWordWrap(true);
+    details->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    overviewLayout->addWidget(details);
+    auto *refresh=new QPushButton("刷新状态",summary);
+    overviewLayout->addWidget(refresh,0,Qt::AlignLeft);
+    overviewLayout->addStretch();
+    auto update=[details,overview] {
+        details->setText((overview ? overview() : QStringLiteral("运行服务未连接"))+"\\n"+openWakeCapStatus());
+    };
+    QObject::connect(refresh,&QPushButton::clicked,summary,update);
+    stack->addWidget(summary);
+    update();
+    QObject::connect(stack,&QStackedWidget::currentChanged,summary,[update](int i){ if (i==0) update(); });
+    QList<int> section;
+    QTabWidget *tabs=nullptr;
     for (const auto &page : definitions) {
-        navigation->addItem(page.title);
-        auto view = buildPage(page, applied, stack);
-        stack->addWidget(view.widget);
+        auto view=buildPage(page,applied,stack);
+        if (page.title=="角色设定" || page.title=="模型与服务") {
+            navigation->addItem(page.title=="角色设定" ? "人格与身份" : "模型与服务");
+            tabs=new QTabWidget(stack);
+            stack->addWidget(tabs);
+        }
+        if (tabs) {
+            tabs->addTab(view.widget,page.title=="模型与服务" ? "模型与视觉" : page.title);
+            if (page.title=="身份与盲区" || page.title=="语音合成") tabs=nullptr;
+        } else {
+            navigation->addItem(page.title=="时间与状态" ? "外观与交互" : page.title);
+            stack->addWidget(view.widget);
+        }
+        section.append(navigation->count()-1);
         views.append(view);
     }
     navigation->addItem(QStringLiteral("历史会话"));
@@ -1262,10 +1371,15 @@ QWidget *buildSettingsPages(QWidget *history, std::function<void()> applied, QWi
     });
     QObject::connect(search, &QLineEdit::textChanged, root, [=](const QString &text) {
         const auto query = text.trimmed();
-        int first = -1;
+        const bool summaryMatch=QStringLiteral("运行概览").contains(query);
+        navigation->item(0)->setHidden(!summaryMatch);
+        int first=summaryMatch ? 0 : -1;
+        QSet<int> matched;
         for (int i = 0; i < views.size(); ++i) {
             const auto &view = views[i];
-            const bool all = query.isEmpty() || definitions[i].title.contains(query, Qt::CaseInsensitive);
+            const auto index=section.at(i);
+            const bool all = query.isEmpty() || definitions[i].title.contains(query, Qt::CaseInsensitive)
+                || navigation->item(index)->text().contains(query,Qt::CaseInsensitive);
             bool pageMatches = all;
             for (int groupIndex = 0; groupIndex < view.groups.size(); ++groupIndex) {
                 auto [card, indexes] = view.groups.at(groupIndex);
@@ -1288,10 +1402,15 @@ QWidget *buildSettingsPages(QWidget *history, std::function<void()> applied, QWi
                 card->setVisible(any && advancedVisible);
                 pageMatches |= any && advancedVisible;
             }
-            navigation->item(i)->setHidden(!pageMatches);
-            if (first < 0 && pageMatches) first = i;
+            if (pageMatches) {
+                matched.insert(index);
+                if (first<0) first=index;
+            }
+            if (auto *tab=qobject_cast<QTabWidget *>(stack->widget(index)))
+                tab->setTabVisible(tab->indexOf(view.widget),pageMatches);
+            navigation->item(index)->setHidden(!matched.contains(index));
         }
-        const int historyIndex = views.size();
+        const int historyIndex = navigation->count()-1;
         const bool historyMatches = QStringLiteral("历史会话").contains(query);
         navigation->item(historyIndex)->setHidden(!historyMatches);
         if (first < 0 && historyMatches) first = historyIndex;

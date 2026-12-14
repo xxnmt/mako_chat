@@ -1,4 +1,5 @@
 #include "runtimelog.h"
+#include "wakeobservation.h"
 #include <QtTest>
 #include <QCryptographicHash>
 #include <QTemporaryDir>
@@ -16,27 +17,128 @@ class TestRuntimeLog : public QObject {
         return file.open(QIODevice::WriteOnly) && file.write(R"({"memory":{"debug_full_logs":true}})")>0;
     }
 private slots:
+    void pairedTracePrivacyAndChunks()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        RuntimeLog::start(dir.path());
+        const auto root=dir.filePath("logs");
+        QJsonObject config{
+                           {"api",QJsonObject{{"deepseek_api_key","known-secret"}}}};
+        const auto ok=RuntimeLog::applySettings(root,config);
+        auto &rec=WakeObservation::detail::recorder();
+        rec.push({{"phase","model_request"}},{{"message","PRIVATE-A known-secret sk-0000000000 Bearer hidden-token"},
+            {"reasoning_content","HIDDEN"},{"image_url","SECRET-IMAGE"}});
+        const QString longText(10000,QChar(u'春'));
+        rec.push({{"phase","model_response"}},{{"content",longText}});
+        WakeObservation::thoughtCommitted(12,3,{{"event","append"},{"session_id",19}},
+                                         "PRIVATE-NOTE",{{"spec",QJsonObject{{"open_question","PRIVATE-QUESTION"}}}});
+        WakeObservation::delivery("reply_attempt","PRIVATE-KEY","PRIVATE-B");
+        WakeObservation::delivery("reply_result","PRIVATE-KEY",{},"protocol_accepted");
+        config["logging"]=QJsonObject{{"wake_observation",true},{"private_trace",false}};
+        const auto off=RuntimeLog::applySettings(root,config);
+        rec.push({{"phase","after_disable"}},{{"message","PRIVATE-OFF"}});
+        RuntimeLog::stop();
+        QVERIFY(ok && off);
+        QDir folder(root+"/diagnostic");
+        const auto names=folder.entryList({"trace_*.jsonl"});
+        QCOMPARE(names.size(),1);
+        QFile safe(folder.filePath(names.first())), raw(root+"/private/"+names.first());
+        QVERIFY(safe.open(QIODevice::ReadOnly) && raw.open(QIODevice::ReadOnly));
+        const auto diagnostic=safe.readAll(), bytes=raw.readAll();
+        QVERIFY(diagnostic.contains("after_disable") && !bytes.contains("after_disable"));
+        QVERIFY(!diagnostic.contains("PRIVATE") && !diagnostic.contains("private_data"));
+        for (const auto &item:{"known-secret","sk-0000000000","hidden-token","HIDDEN","SECRET-IMAGE","PRIVATE-OFF"})
+            QVERIFY(!bytes.contains(item) && !diagnostic.contains(item));
+        QVERIFY(bytes.contains("PRIVATE-A") && bytes.contains("PRIVATE-NOTE") && bytes.contains("PRIVATE-QUESTION"));
+        QVERIFY(QDir(root+"/private").entryList({"*.txt"}).isEmpty());
+        QHash<int,QJsonObject> rows;
+        for (const auto &line:diagnostic.split('\n')) {
+            if (line.isEmpty()) continue;
+            const auto row=QJsonDocument::fromJson(line).object();
+            rows.insert(row["trace_seq"].toInt(),row);
+        }
+        QByteArray assembled;
+        int part=0;
+        bool complete=false;
+        QString delivery;
+        for (const auto &line:bytes.split('\n')) {
+            if (line.isEmpty()) continue;
+            QVERIFY(line.size()<=8192);
+            const auto row=QJsonDocument::fromJson(line).object();
+            const auto metadata=rows.value(row["trace_seq"].toInt());
+            QVERIFY(!metadata.isEmpty());
+            QCOMPARE(row["run_log"],metadata["run_log"]);
+            QCOMPARE(row["phase"],metadata["phase"]);
+            if (row.contains("part")) {
+                QCOMPARE(row["part"].toInt(),++part);
+                assembled+=QByteArray::fromBase64(row["private_json_b64"].toString().toLatin1());
+                complete=row["complete"].toBool();
+            }
+            if (row["phase"]=="delivery") {
+                if (delivery.isEmpty()) delivery=row["delivery_id"].toString();
+                QCOMPARE(row["delivery_id"],delivery);
+            }
+        }
+        QVERIFY(!delivery.isEmpty() && complete && part>1);
+        QCOMPARE(QJsonDocument::fromJson(assembled).object()["content"].toString(),longText);
+    }
+
+    void privateSinkFailureIsolated()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        // Start disabled to isolate the live transition from startup events.
+        QVERIFY(QDir(dir.path()).mkpath("config"));
+        QFile initial(dir.filePath("config/setting.json"));
+        QVERIFY(initial.open(QIODevice::WriteOnly));
+        QVERIFY(initial.write(R"({"logging":{"wake_observation":false}})")>0);
+        initial.close();
+        RuntimeLog::start(dir.path());
+        const auto root=dir.filePath("logs");
+        QFile obstacle(root+"/private");
+        const bool blocked=obstacle.open(QIODevice::WriteOnly);
+        const auto before=WakeObservation::stats()["private"].toObject()["write_failed"].toInteger();
+        const bool ok=RuntimeLog::applySettings(root,{{"logging",QJsonObject{{"wake_observation",true},{"private_trace",true}}}});
+        WakeObservation::delivery("reply_attempt","PRIVATE-KEY","PRIVATE");
+        RuntimeLog::stop();
+        QVERIFY(blocked && ok);
+        QCOMPARE(WakeObservation::stats()["private"].toObject()["write_failed"].toInteger(),before+1);
+        QDir folder(root+"/diagnostic");
+        for (const auto &name:folder.entryList(QDir::Files)) {
+            QFile f(folder.filePath(name));
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QVERIFY(!f.readAll().contains("PRIVATE"));
+        }
+    }
+
     void sharedTrace()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const auto first=dir.filePath("logs"), second=dir.filePath("moved");
         QJsonObject settings{{"logging",QJsonObject{{"wake_observation",true}}}};
+        // Start disabled to isolate the live transition from startup events.
+        QVERIFY(QDir(dir.path()).mkpath("config"));
+        QFile initial(dir.filePath("config/setting.json"));
+        QVERIFY(initial.open(QIODevice::WriteOnly));
+        QVERIFY(initial.write(R"({"logging":{"wake_observation":false}})")>0);
+        initial.close();
         RuntimeLog::start(dir.path());
-        QVERIFY(!QDir(first+"/trace").exists());
+        QVERIFY(QDir(first+"/diagnostic").entryList({"trace_*.jsonl"}).isEmpty());
         QVERIFY(RuntimeLog::applySettings(first,settings));
         qInfo().noquote()<<"[Review] result kind=open_wake ref=wake/128 version=2 decision=rest stage=commit reason=-";
         qInfo().noquote()<<"[Review] result kind=reflection ref=reflection/128 version=2 reason=PRIVATE_BODY";
         qInfo().noquote()<<"[LLM][debug] PRIVATE_CHAT";
         QVERIFY(RuntimeLog::applySettings(second,settings));
         qInfo().noquote()<<"[Review] attempt kind=concern ref=concern/128 version=2 run_id=PRIVATE_RUN";
-        QVERIFY(RuntimeLog::applySettings(second,{}));
+        QVERIFY(RuntimeLog::applySettings(second,{{"logging",QJsonObject{{"wake_observation",false}}}}));
         qInfo().noquote()<<"[Review] attempt kind=concern ref=concern/888 version=1";
         RuntimeLog::stop();
         QString run;
         qint64 prev=0;
         for (const auto &root:{first,second}) {
-            QDir traces(root+"/trace");
+            QDir traces(root+"/diagnostic");
             const auto names=traces.entryList({"trace_*.jsonl"});
             QCOMPARE(names.size(),1);
             QFile trace(traces.filePath(names.first()));
