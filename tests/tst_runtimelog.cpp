@@ -36,6 +36,7 @@ private slots:
         qInfo().noquote() << "[LLM][debug] messages: PRIVATE_BODY\n[Review] id=987654321";
         qWarning().noquote() << "SECRET_CONFIG Authorization: Bearer SECRET_TOKEN access_token=SECRET_QQ";
         qInfo().noquote() << "[Outbox] settled key=wake:128:2:contact outcome=handed_off";
+        qInfo().noquote() << "[Contact] contact_rejected kind=concern id=128 version=2 reason=contact_decision_mismatch";
         qInfo().noquote() << "[Semantic] declared claim request=private_abc refs=QJsonArray([\"chat/73\",\"PRIVATE_REF\"])";
         qWarning() << "[Review] db_failure kind=reflection turn=" << 1042 << "operation=" << "reflection_update" << "sqlite_code=" << 5;
         qWarning() << "[Concern] update_failed by=" << 52 << "ref=" << "reflection/952";
@@ -55,6 +56,7 @@ private slots:
         QVERIFY(!safe.contains("PRIVATE") && !safe.contains("987654321") && !safe.contains("private_abc"));
         QVERIFY(safe.contains("ref=wake/128") && safe.contains("decision=contact"));
         QVERIFY(safe.contains("key=wake:128:2:contact") && safe.contains("outcome=handed_off"));
+        QVERIFY(safe.contains("event=contact_rejected kind=concern id=128 version=2 reason=contact_decision_mismatch"));
         QVERIFY(safe.contains("evidence_ref=chat/73"));
         QVERIFY(safe.contains("id=128 version=2 decision=keep timing=next_chat"));
         QVERIFY(safe.contains("event=db_failure kind=reflection turn=1042 operation=reflection_update sqlite_code=5"));

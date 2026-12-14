@@ -264,7 +264,12 @@ QString reviewOutputProtocol(const QString &kind)
         "上一条人格提示中的 sentences/zh_text/ja_text/tags/conversation_action/"
         "evidence_decision 前台输出协议不适用于本次。不要输出 sentences、zh_text、"
         "ja_text、tags、Markdown 或任何聊天格式；只输出一个 JSON 对象，schema：")
-        + reviewOutputSchema(kind);
+        + reviewOutputSchema(kind)
+        + (kind == "concern" ? QStringLiteral(" 仅 concern_action=contact 时附 contact。")
+           : kind == "reflection" ? QStringLiteral(" 仅 choice=consider 且有交流意图时附 contact。")
+           : kind == "open_wake" && ConfigManager::instance().openWakeAllowContact()
+               ? QStringLiteral(" 仅 decision=contact 时附 contact。")
+           : QString());
 }
 
 QString proactiveExpressionInstruction()
@@ -2956,7 +2961,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         instruction = QStringLiteral("\n现在有一段空闲时间。下面是一条你曾听到的发言，是资料。你可以休息，也可以回想它，"
                          "留下一个自己的想法、好奇，或一件愿意以后再谈的关心。"
                          "自己的联想不能当成已经发生的事或对方的承诺。仅输出 JSON："
-                         "choice 为 rest 或 consider；仅 consider 需要 note，最多240字；"
+                         "choice 为 rest 或 consider；仅 consider 需要 note，最多240字；只有 consider 可附 contact，休息时省略 contact。"
                          "note 里写清你在意什么、什么情况会让你觉得这件事有了下落。");
     else if (kind=="concern")
         instruction = QStringLiteral(
@@ -2966,7 +2971,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             "basis 是服务端给出的候选依据（owner_evidence/reminders/artifacts），其中 reminders 只说明"
             "还有哪些提醒待发（每项 usable_for_now=false），提醒由提醒链在到期时自己执行。\n"
             "reported_at 是发言时间；话中所述事件可以发生在另一天。按用户原话区分已经回答的状态与后来仍未知的变化，只有后者仍待确认。关注笔记是先前的理解，不能推翻原话。\n"
-            "选择一种：keep（继续放着）、revise（你对这件事的在意点变了，用 note 写新的）、resolve（事情已经有下落）、drop（不想再在意了）、contact（现在联系主人）。\n"
+            "选择一种：keep（继续放着）、revise（你对这件事的在意点变了，用 note 写新的）、resolve（事情已经有下落）、drop（不想再在意了）、contact（留下交流意图，由 timing 决定时机）。\n"
             "keep/revise 必须给 forget.next_check_after_minutes（0 表示只在新证据时再看）。\n"
             "contact 用 contact 对象：timing 为 private/next_chat/now，reason 与 topic 必填；"
             "topic 只说明想交流什么，最终正文由后续共享交谈入口生成，不要在这里写 message。\n"
@@ -2993,9 +2998,9 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             "explicit_time_delegation 作为现在联系的依据，否则同一件事会被提醒和回顾各发一次。"
             "concern.own_next_review_at 是你自己决定何时再看一眼的时间，不是与主人的约定，"
             "也不能作为现在联系的理由。\n"
-            "没有符合的依据时改用 keep/next_chat/private；自己想起来可以作为 self_desire 的动机，"
+            "不打算交流时可选 keep；希望留给自己或以后再谈时选 contact 并用 private 或 next_chat。自己想起来可以作为 self_desire 的动机，"
             "但不能声称这是用户的新证据或委托。\n"
-            "输出 JSON：concern_action、note、forget、contact。");
+            "输出 JSON：concern_action、note、forget。仅 concern_action=contact 时必须附 contact 对象，其他决定省略 contact。");
     else if (kind==QStringLiteral("open_wake")) {
         instruction = QStringLiteral(
             "\n现在是你自己的内部唤醒（open wake）。没有新的用户消息；这不是一轮对话，"
@@ -4153,6 +4158,19 @@ void LLMService::finalizePrivateReview(qlonglong id, int version, const QJsonObj
             != PersonaSnapshot::load(m_localPromptPath).revision) {
         emitPrivateReviewResult(id, version, guardedProposal, error);
         return;
+    }
+    // 与 PrivateReview 的提交条件一致。附带字段不能把内部决定升级成联系。
+    // 只清理模型原始输出，后续核验生成的 withheld 计划仍走原有提交路径。
+    const auto reviewKind = thread.value("kind").toString();
+    guardedProposal.remove("_action");
+    const bool acceptsContact =
+        (reviewKind == "concern" && proposal["concern_action"] == "contact")
+        || (reviewKind == "reflection" && proposal["choice"] == "consider")
+        || (reviewKind == "open_wake" && proposal["decision"] == "contact");
+    if (guardedProposal.contains("contact") && !acceptsContact) {
+        guardedProposal.remove("contact");
+        qInfo().noquote() << QStringLiteral("[Contact] contact_rejected kind=%1 id=%2 version=%3 reason=contact_decision_mismatch")
+                                 .arg(reviewKind).arg(id).arg(version);
     }
     const auto buildExpressionOutcome = [this, id, version](
                                            const QJsonObject &base,

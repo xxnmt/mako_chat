@@ -4775,6 +4775,111 @@ private slots:
                  QStringLiteral("expressed"));
     }
 
+    void reviewContactDecision_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<QString>("choice");
+        QTest::addColumn<QString>("timing");
+        QTest::newRow("keep-now") << QString("concern") << QString("keep") << QString("now");
+        QTest::newRow("keep-private") << QString("concern") << QString("keep") << QString("private");
+        QTest::newRow("resolve-next") << QString("concern") << QString("resolve") << QString("next_chat");
+        QTest::newRow("contact-now") << QString("concern") << QString("contact") << QString("now");
+        QTest::newRow("rest-now") << QString("reflection") << QString("rest") << QString("now");
+        QTest::newRow("consider-now") << QString("reflection") << QString("consider") << QString("now");
+        QTest::newRow("wake-reflect-now") << QString("open_wake") << QString("reflect") << QString("now");
+    }
+
+    void reviewContactDecision()
+    {
+        QFETCH(QString, kind);
+        QFETCH(QString, choice);
+        QFETCH(QString, timing);
+        OpenWakeConfigGuard config;
+        auto options = openWakeTestJson(true,12,3);
+        options["allow_contact"] = true;
+        QVERIFY(config.write(options, {{"enabled",true},{"private_writing",true},{"cooldown_seconds",0},
+            {"quiet_hours",QJsonObject{{"start","00:00"},{"end","00:00"}}},
+            {"targets",QJsonArray{QJsonObject{{"channel","pet"},{"session_id","default"}}}}}));
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("decision.db");
+        MemoryManager db(path);
+        if (kind=="open_wake") {
+            QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+        } else {
+            RequestMeta meta;
+            meta.channel=Channel::kPet;
+            meta.sessionId=Channel::kDefaultSession;
+            meta.subject="user";
+            meta.turnKind="reply";
+            meta.eventId=meta.runId="decision-test";
+            meta.receivedAtUtc=QDateTime::currentDateTimeUtc();
+            const auto turn=db.recordInput("合成历史",meta,true);
+            QVERIFY(turn>0 && db.recordQuiet(turn,"close"));
+            if (kind=="concern") {
+                const auto claimed=db.claimPrivateReflection(12,60);
+                QCOMPARE(claimed["id"].toInteger(),turn);
+                QVERIFY(db.finishPrivateReflection(turn,claimed["version"].toInt(),"consider","关注"));
+                RawSqlConnection raw(path,"decision");
+                QVERIFY(raw.open());
+                QVERIFY(raw.exec("UPDATE private_reflection SET next_check_at=unixepoch()-1"));
+                QVERIFY(raw.exec("UPDATE thought_review_log SET started_at=started_at-120"));
+            }
+        }
+        PrivateReview review(db);
+        QSignalSpy requested(&review,&PrivateReview::requested);
+        QSignalSpy contacts(&review,&PrivateReview::contactProposed);
+        const auto wake=kind=="open_wake" ? review.wake(12,60,ConfigManager::instance().getOpenWakeConfig())
+                                         : review.wake(12,60);
+        QVERIFY2(wake.started,qPrintable(wake.reason));
+        QCOMPARE(wake.kind,kind);
+        const auto job=requested.first();
+        const QString field=kind=="concern" ? "concern_action" : kind=="reflection" ? "choice" : "decision";
+        QJsonObject reply{{field,choice},{"note","合成想法"},{"contact",QJsonObject{
+            {"timing",timing},{"reason","想问候"},{"topic","问候"},
+            {"motivation",QJsonObject{{"type","self_desire"},{"summary","想问候"}}},{"claims",QJsonArray{}}}}};
+        if (kind=="open_wake") {
+            reply["schema_version"]=1;
+            reply["next_wake"]=QJsonObject{{"mode","after"},{"after_minutes",30}};
+        }
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server,bodies,[&](int) -> QString {
+            if (bodies.last().contains("【语义核验】"))
+                return verifierAnswer(bodies.last(),"complete","entailed","pure_self_desire");
+            return QString::fromUtf8(QJsonDocument(reply).toJson(QJsonDocument::Compact));
+        });
+        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy done(&model,&LLMService::privateReviewFinished);
+        model.requestPrivateReview(job[0].toLongLong(),job[1].toInt(),job[2].toJsonObject());
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,8000);
+        const auto result=done.first()[2].toJsonObject();
+        QCOMPARE(done.first()[3].toString(),QString());
+        QCOMPARE(result[field].toString(),choice);
+        review.receive(job[0].toLongLong(),job[1].toInt(),result,{});
+        const bool express=choice=="contact" || choice=="consider";
+        QCOMPARE(contacts.size(),express ? 1 : 0);
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM reflection_contact"),express ? 1 : 0);
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),0);
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM review_failure"),0);
+        if (kind=="open_wake")
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM open_wake WHERE state='committed' AND decision='reflect'"),1);
+        else if (choice=="keep")
+            QCOMPARE(textMemorySql("SELECT state FROM private_reflection"),QString("consider"));
+        else if (choice=="resolve")
+            QCOMPARE(textMemorySql("SELECT state FROM private_reflection"),QString("resolved"));
+        else
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM private_reflection WHERE state='pending'"),0);
+        QCOMPARE(bodies.size(),express ? 3 : 1);
+        QCOMPARE(result.contains("contact"),express);
+        if (express) {
+            QVERIFY(bodies[1].contains("【主动交谈表达】"));
+            QVERIFY(bodies[2].contains("【语义核验】"));
+        }
+    }
+
     void legacyContactBasisIsRetiredForNewProduction()
     {
         SemanticReviewConfigGuard config;
