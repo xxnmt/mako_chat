@@ -5188,6 +5188,15 @@ private slots:
                 const auto messages=QJsonDocument::fromJson(body).object()["messages"].toArray();
                 const auto task=messages.at(messages.size()-2).toObject()["content"].toString();
                 const auto schema=messages.at(messages.size()-3).toObject()["content"].toString();
+                if (kind!="disabled") {
+                    QVERIFY(task.contains("本次来源本身及更早的用户原话用 historical_fact"));
+                    QVERIFY(task.contains("new_evidence"));
+                    QVERIFY(!task.contains("reported_fact"));
+                }
+                if (kind=="reflection" || kind=="concern") {
+                    QVERIFY(task.contains("refs 每项原样复制一个已提供的句柄"));
+                    QVERIFY(!task.contains("chat/<turn>/source/"));
+                }
                 if (kind=="open_wake" || kind=="disabled") {
                     QVERIFY(!task.contains("rest|reflect|"));
                     QCOMPARE(schema.contains("activity_action|contact"),kind=="open_wake");
@@ -6766,9 +6775,16 @@ private slots:
         QTest::newRow("presupposition") << QStringLiteral("那次看海玩得怎么样？") << QString() << false;
         QTest::newRow("silence-is-not-behavior") << QStringLiteral("后来你一直在海边没动。") << QString() << false;
         for (const auto &prefix : {QByteArray("mock-"), QByteArray()}) {
+            QTest::newRow((prefix+"frequency").constData()) << QStringLiteral("你每天都会读书吗？") << QString() << true;
+            QTest::newRow((prefix+"frequency-pair").constData()) << QStringLiteral("你平常骑车吗？每天都骑吗？") << QString() << true;
+            QTest::newRow((prefix+"frequency-asserted").constData()) << QStringLiteral("你每天都在练琴，为什么这么坚持？") << QString() << false;
+            QTest::newRow((prefix+"frequency-mixed").constData()) << QStringLiteral("你去了公园，平时也每天去吗？") << QString() << false;
+            QTest::newRow((prefix+"conditional-detail").constData()) << QStringLiteral("如果去过音乐节，最喜欢哪场演出？") << QString() << true;
+            QTest::newRow((prefix+"conditional-outside").constData()) << QStringLiteral("你买了两张船票，如果出发了，海上风大吗？") << QString() << false;
             QTest::newRow((prefix+"conditional").constData()) << QStringLiteral("如果你去了展览，有喜欢的作品吗？") << QString() << true;
             QTest::newRow((prefix+"implicit-event").constData()) << QStringLiteral("你参观完展览后最喜欢哪件作品？") << QString() << false;
         }
+        QTest::newRow("mock-undeclared-history") << QStringLiteral("昨天你去了公园，平时也每天去吗？") << QString() << false;
         QTest::newRow("mock-open-question") << QStringLiteral("后来有去看海吗？") << QString() << true;
         QTest::newRow("mock-explicit-uncertainty") << QStringLiteral("不知道你后来有没有去看海。") << QString() << true;
         QTest::newRow("mock-presupposition") << QStringLiteral("那次看海玩得怎么样？") << QString() << false;
@@ -6822,11 +6838,19 @@ private slots:
             {"payload", QJsonObject{{"message",message},{"reason",QStringLiteral("想聊一聊")},
                                     {"core_claim_ids",claimType.isEmpty() ? QJsonArray{} : QJsonArray{"fact"}}}}});
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 35000);
+        if (QByteArray(QTest::currentDataTag()) == "mock-undeclared-history") {
+            const auto rejected=finished.first().at(0).toJsonObject();
+            QCOMPARE(rejected["state"].toString(),QString("withheld"));
+            QCOMPARE(rejected["withhold_reason"].toString(),QString("undeclared_external_fact"));
+            QVERIFY(bodies.isEmpty());
+            return;
+        }
         if (mock) {
             QCOMPARE(bodies.size(), 1);
             const auto input = verifierUserInput(bodies.first());
             const auto system = QJsonDocument::fromJson(bodies.first()).object()["messages"].toArray().first().toObject();
             QVERIFY(system["content"].toString().contains(QStringLiteral("未声明的前提列入 missing_claims")));
+            QVERIFY(input["rules"].toString().contains("待确认的日期、频率或持续性"));
             QCOMPARE(input["message"].toString(), message);
             QCOMPARE(input["declared_claims"].toArray().size(), claims.size());
             QCOMPARE(input["sources"].toArray().size(), claims.size());
@@ -9582,6 +9606,9 @@ private slots:
         }
         QVERIFY(assistantSeen);
         QVERIFY(bodies.first().contains(QStringLiteral("不能证明用户事实").toUtf8()));
+        QVERIFY(bodies.first().contains(QStringLiteral("即使轮次相同").toUtf8()));
+        QVERIFY(bodies.first().contains(user.toUtf8()));
+        QVERIFY(bodies.first().contains(assistant.toUtf8()));
         if (bodies.size() > 1)
             QVERIFY(!QJsonDocument::fromJson(bodies.last()).object().contains("tools"));
         const auto result = complete.first().first().toJsonObject();

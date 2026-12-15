@@ -127,7 +127,7 @@ private slots:
         RuntimeLog::start(dir.path());
         QVERIFY(QDir(first+"/diagnostic").entryList({"trace_*.jsonl"}).isEmpty());
         QVERIFY(RuntimeLog::applySettings(first,settings));
-        qInfo().noquote()<<"[Review] result kind=open_wake ref=wake/128 version=2 decision=rest stage=commit reason=-";
+        qInfo().noquote()<<"[Review] result kind=open_wake ref=wake/128 version=2 decision=rest stage=commit reason=stale_ref";
         qInfo().noquote()<<"[Review] result kind=reflection ref=reflection/128 version=2 reason=PRIVATE_BODY";
         qInfo().noquote()<<"[LLM][debug] PRIVATE_CHAT";
         QVERIFY(RuntimeLog::applySettings(second,settings));
@@ -144,6 +144,7 @@ private slots:
             QFile trace(traces.filePath(names.first()));
             QVERIFY(trace.open(QIODevice::ReadOnly));
             const auto bytes=trace.readAll();
+            if (root==first) QVERIFY(bytes.contains("stale_ref"));
             QVERIFY(!bytes.contains("PRIVATE") && !bytes.contains("888 version") && !bytes.contains("concern/888"));
             QFile diag(root+"/diagnostic/logs_"+names.first().mid(6).chopped(6)+".txt");
             QVERIFY(diag.open(QIODevice::ReadOnly));

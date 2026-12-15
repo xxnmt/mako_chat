@@ -636,6 +636,17 @@ private slots:
             purposeClaim(QStringLiteral("reported_fact"), QStringLiteral("主人今天说要去海边"),
                          {QStringLiteral("chat/%1").arg(earlier)}));
         QCOMPARE(legacyStale.reason, QStringLiteral("stale_ref"));
+        // The very turn being reviewed is historical, never a later report.
+        const auto sameRef = QStringLiteral("chat/%1").arg(concernTurn);
+        const auto same = [&](EvidencePurpose purpose, const QString &type) {
+            return policy.validateClaimForPurpose(Channel::kPet, Channel::kDefaultSession,
+                origin, purpose, purposeClaim(type, QStringLiteral("想起一件事"), {sameRef}));
+        };
+        QCOMPARE(same(EvidencePurpose::NewEvidence, "reported_fact").reason, QString("stale_ref"));
+        QCOMPARE(same(EvidencePurpose::HistoricalFact, "historical_fact").result, ClaimValidation::Entailed);
+        const QJsonArray both{purposeClaim("reported_fact","旧协议",{sameRef}),
+                              purposeClaim("new_evidence","新协议",{sameRef})};
+        QCOMPARE(ActionPolicy::factualClaimsForVerification(both),both);
         // 晚于来源 → 通过。
         const auto fresh = policy.validateClaimForPurpose(
             Channel::kPet, Channel::kDefaultSession, origin, EvidencePurpose::NewEvidence,

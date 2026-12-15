@@ -1962,7 +1962,8 @@ QJsonArray ActionPolicy::factualClaimsForVerification(const QJsonArray &claims)
         const QString type = value.toObject().value(QStringLiteral("type")).toString().trimmed();
         // historical_fact/current_state 同样需要 entailment（只是不需要"新证据"时序）；
         // reported_fact 是 NewEvidence 旧类型，保留在核验集合里。
-        if (type == kReportedFact || type == QStringLiteral("historical_fact")
+        if (type == kReportedFact || type == QStringLiteral("new_evidence")
+            || type == QStringLiteral("historical_fact")
             || type == QStringLiteral("current_state") || type == kUserCommitment
             || type == kExecutionResult || type == QStringLiteral("assistant_expression")
             || type == QStringLiteral("current_inference"))

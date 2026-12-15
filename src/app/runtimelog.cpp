@@ -173,7 +173,7 @@ QString diagnostic(const Sink &s, const QString &message, const QMessageLogConte
             "memory_recall memory_read foreground_reply proactive_expression private_review now none commit_rejected contact_rejected no_change updated schema parse failed withheld stop length debug release clean dirty "
             "prepare generate commit parse persist verify policy schema network_error truncated json_parse db_error cas_conflict "
             "filtered writing_disabled invalid_origin_json contact_reason_missing contact_plan_missing expression_declined contact_decision_mismatch "
-            "expression_ref_unregistered expression_ref_authority_mismatch claim_coverage_incomplete repair_failed "
+            "stale_ref expression_ref_unregistered expression_ref_authority_mismatch claim_coverage_incomplete repair_failed "
             "evidence_changed source_unavailable context_epoch_changed deferred_to_tool speak close defer entailed insufficient "
             "contradicted unsupported supported conflict historical_fact current_state assistant_expression conversational "
             "self_desire concern_followup activity_share internal_state projected not_eligible already_projected -").split(' ');
