@@ -6,6 +6,7 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSqlQuery>
+#include <QSqlError>
 
 // Stage 1 is opt-in. v33 stays untouched without explicit migration approval.
 bool MemoryManager::migrateThoughtSessions()
@@ -167,19 +168,55 @@ QJsonArray MemoryManager::openWakeInputs() const
     if (!thoughtSessionsEnabled()) return recent;
     const ReadContext ctx{m_db,persona(),boundary()};
     QSqlQuery q(m_db);
-    if (!q.exec("SELECT t.id FROM thought_session t WHERE disposition IN ('open','continue') "
-                "AND NOT EXISTS(SELECT 1 FROM thought_link l WHERE l.kind='thought_session' AND l.source_id=t.id) "
-                "ORDER BY t.formed_at_utc DESC,t.id DESC LIMIT 32")) return recent;
-    while (q.next()) {
-        const auto row=ctx.read(q.value(0).toLongLong());
-        if (row.isEmpty()) continue;
-        if (recent.size()==2) recent.removeLast();
-        recent.append(row);
-        break;
-    }
+    // Only committed owner wakes advance the rotation, including across restarts.
+    // Every other slot visits all leaves (including paused) in stable order.
+    const QString leaves=QStringLiteral(
+        " FROM thought_session t WHERE t.owner_scope='owner' "
+        "AND t.disposition IN ('open','continue','paused') "
+        "AND NOT EXISTS(SELECT 1 FROM thought_link l WHERE l.kind='thought_session' AND l.source_id=t.id) ");
+    if (!q.exec("SELECT count(*),(SELECT count(*) FROM open_wake WHERE scope_key='owner' "
+                "AND state='committed')" + leaves) || !q.next()) return recent;
+    const auto count=q.value(0).toLongLong(), n=q.value(1).toLongLong();
+    if (!count) return recent;
+    const auto offset=(n/2)%count;
+    auto scan=[&](bool latest,qint64 start,qint64 limit) {
+        QSqlQuery page(m_db);
+        page.prepare("SELECT t.id"+leaves+(latest ? "AND t.disposition!='paused' " : "")
+                     +"ORDER BY t.formed_at_utc DESC,t.id DESC LIMIT ? OFFSET ?");
+        page.addBindValue(limit);
+        page.addBindValue(start);
+        if (!page.exec()) return false;
+        while (page.next()) {
+            const auto row=ctx.read(page.value(0).toLongLong());
+            if (row.isEmpty()) continue;
+            if (recent.size()==2) recent.removeLast();
+            recent.append(row);
+            return true;
+        }
+        return false;
+    };
+    if (n%2==0 && scan(true,0,16)) return recent;
+    const qint64 budget=qMin<qint64>(count,n%2==0 ? 16 : 32);
+    const auto tail=qMin(budget,count-offset);
+    if (!scan(false,offset,tail) && tail<budget) scan(false,0,budget-tail);
     return recent;
 }
 
+
+// Dispatch must validate the queued identity without selecting a different leaf.
+bool MemoryManager::wakeThoughtStillVisible(const QJsonObject &row) const
+{
+    if (!thoughtSessionsEnabled()) return false;
+    const auto id=row["ref"].toString().section('/',1).section(':',0,0).toLongLong();
+    if (id<=0) return false;
+    QSqlQuery q(m_db);
+    q.prepare("SELECT 1 FROM thought_link WHERE kind='thought_session' AND source_id=?");
+    q.addBindValue(id);
+    if (!q.exec() || q.next() || q.lastError().isValid()) return false;
+    const auto state=row["disposition"].toString();
+    return (state=="open" || state=="continue" || state=="paused")
+        && ReadContext{m_db,persona(),boundary()}.read(id)==row;
+}
 
 QJsonObject MemoryManager::bindWakeThought(const QJsonObject &thread, const QJsonArray &messages,
                                           const QString &revision, const QHash<QString,QString> &matters) const
@@ -190,7 +227,6 @@ QJsonObject MemoryManager::bindWakeThought(const QJsonObject &thread, const QJso
     bool privateContext=false;
     QJsonObject visible;
     QSet<QString> ambiguous;
-    const ReadContext ctx{m_db,revision,boundary()};
     for (const auto &message : messages) {
         const auto m=message.toObject();
         if (m["role"]!="user") continue;
@@ -201,8 +237,8 @@ QJsonObject MemoryManager::bindWakeThought(const QJsonObject &thread, const QJso
             const auto ref=row["ref"].toString();
             if (!ref.startsWith("thought_session/")) continue;
             const auto id=ref.section('/',1).section(':',0,0).toLongLong();
-            if (id<=0 || ctx.read(id)!=row) continue;
             privateContext=true;
+            if (!wakeThoughtStillVisible(row)) continue;
             audit(m_db,"thought_read",origin["run_id"].toString(),id,"request_bound");
             visible[ref]=QJsonObject{{"id",id},{"version",1},{"kind","thought_session"},{"digest",digest({row})}};
         }
@@ -223,7 +259,7 @@ QJsonObject MemoryManager::bindWakeThought(const QJsonObject &thread, const QJso
         }
     }
     for (const auto &ref : ambiguous) visible.remove(ref);
-    return {{"origin",origin},{"persona",revision},{"boundary",ctx.permissions},
+    return {{"origin",origin},{"persona",revision},{"boundary",boundary()},
             {"action_epoch",thread["action_context_epoch"]},{"visible",visible},{"private_context",privateContext}};
 }
 
@@ -300,7 +336,8 @@ bool MemoryManager::appendWakeThought(qlonglong wake,int version,const QString &
     if (!prior.isEmpty()) {
         const auto parent=visible[prior].toObject();
         const auto id=parent["id"].toInteger();
-        const auto row=ctx.read(id);
+        const auto row=ctx.read(id,1); // Reserve one level for the new child.
+        if (row.isEmpty() && !ctx.read(id).isEmpty()) return reject("depth_limit");
         if (parent["kind"]!="thought_session" || row.isEmpty() || row["ref"]!=prior
             || digest({row})!=parent["digest"].toString()) return reject("invalid_previous");
         q.prepare("SELECT 1 FROM thought_link WHERE kind='thought_session' AND source_id=?");

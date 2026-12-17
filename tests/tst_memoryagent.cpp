@@ -5984,6 +5984,204 @@ private slots:
             QVERIFY(db.openWakeInputs().isEmpty());
     }
 
+    void thoughtRotation_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        QTest::addColumn<bool>("live");
+        for (const QString &name : QStringList{"rotation","pause","open","correction","shared","depth","overscan","wrongRefs","missingRelation","changed","observed"}) {
+            QTest::newRow(qPrintable(name))<<name<<false;
+            if (QStringList{"pause","open","correction","shared"}.contains(name))
+                QTest::newRow(qPrintable(name+"-provider"))<<name<<true;
+        }
+    }
+
+    void thoughtRotation()
+    {
+        QFETCH(QString,scenario);
+        QFETCH(bool,live);
+        const auto key=qEnvironmentVariable("MAKO_R12_ACCEPTANCE_KEY");
+        const auto url=qEnvironmentVariable("MAKO_R12_ACCEPTANCE_URL");
+        if (live && (key.isEmpty() || url.isEmpty())) QSKIP("isolated provider opt-in");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto flag=qgetenv("MAKO_THOUGHT_SESSIONS");
+        auto cleanup=qScopeGuard([&]{qputenv("MAKO_THOUGHT_SESSIONS",flag);});
+        qputenv("MAKO_THOUGHT_SESSIONS","1");
+        OpenWakeConfigGuard config;
+        QVERIFY(config.write(openWakeTestJson(true,30,0,100),{},120));
+        const bool observed=scenario=="observed";
+        const auto oldObs=qgetenv("MAKO_WAKE_OBSERVE"), oldPath=qgetenv("MAKO_WAKE_OBSERVE_PATH");
+        auto resetObservation=qScopeGuard([&]{
+            if (observed) WakeObservation::detail::recorder().stop();
+            qputenv("MAKO_WAKE_OBSERVE",oldObs);
+            qputenv("MAKO_WAKE_OBSERVE_PATH",oldPath);
+        });
+        const auto trace=dir.filePath("rotation.jsonl");
+        qputenv("MAKO_WAKE_OBSERVE_PATH",trace.toUtf8());
+        qputenv("MAKO_WAKE_OBSERVE",observed?"1":"0");
+        const auto path=dir.filePath("rotation.db");
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        QJsonObject reply;
+        serveCompletions(server,bodies,[&](int){
+            return QString::fromUtf8(QJsonDocument(reply).toJson(QJsonDocument::Compact));
+        });
+        const bool rotate=scenario=="rotation" || observed, depth=scenario=="depth";
+        const int steps=rotate?10:depth?65:scenario=="pause"&&!live?5:2;
+        const QString seed=scenario=="shared" ? QStringLiteral("记得好像分享过纸船作品，是否真的发出还要看回执。")
+            : scenario=="correction" ? QStringLiteral("原先以为花盆放在窗台，后来发现记错了，位置暂时不确定。")
+            : QStringLiteral("还没想好给小纸船画星星还是月亮。");
+        QSet<int> seen;
+        for(int n=0;n<steps;++n) {
+            MemoryManager db(path);
+            QVERIFY(db.ensureOpenWakeScheduled("owner",0));
+            RawSqlConnection sql(path,"rotation");
+            QVERIFY(sql.open());
+            QVERIFY(sql.exec("UPDATE open_wake_state SET next_due_at=unixepoch()-1"));
+            QVERIFY(sql.exec("UPDATE thought_review_log SET started_at=unixepoch()-120"));
+            if (depth) QVERIFY(sql.exec("UPDATE thought_review_log SET started_at=unixepoch()-172800"));
+            if (n==1 && (scenario=="correction" || scenario=="shared")) {
+                RequestMeta meta;
+                meta.channel=Channel::kPet; meta.sessionId=Channel::kDefaultSession;
+                meta.subject="user"; meta.turnKind="reply"; meta.eventId=meta.runId="st2-event";
+                meta.receivedAtUtc=QDateTime::currentDateTimeUtc();
+                const QString report=scenario=="shared" ? QStringLiteral("纸船作品我已经收到了，谢谢。")
+                                                      : QStringLiteral("更正，花盆现在在书架上。");
+                const auto turn=db.recordInput(report,meta,true);
+                QVERIFY(turn>0 && db.recordQuiet(turn,"close"));
+                QVERIFY(sql.exec("INSERT INTO matter_revision(matter,version,source,topic,status,quote,kind,understanding) "
+                    "SELECT 'fixture',1,id,'fixture','active',input,'self_report',input FROM cognitive_source WHERE event='st2-event'"));
+                QVERIFY(sql.exec("UPDATE chat_history SET turn_state='handed_off',raw_reply='{}'"));
+            }
+            if (n==1 && scenario=="overscan") {
+                // 33 newer leaves deliberately lack a committed matching run.
+                QVERIFY(sql.exec("WITH RECURSIVE seq(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM seq WHERE x<34) "
+                    "INSERT INTO thought_session SELECT x,revision,owner_scope,wake_id,x,'invalid'||x,context_epoch,persona_revision,"
+                    "boundary,process_kind,'masked',open_question,formation_mode,uncertainty,raw_choice,final_choice,"
+                    "disposition,link_count,formed_at_utc,recorded_at_utc FROM thought_session,seq WHERE id=1"));
+                QVERIFY(sql.exec("WITH RECURSIVE seq(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM seq WHERE x<67) "
+                    "INSERT INTO open_wake(scope_key,run_id,state,trigger_reason,created_at) "
+                    "SELECT 'owner','history'||x,'committed','fixture',unixepoch() FROM seq"));
+            }
+            const auto preview=db.openWakeInputs();
+            QCOMPARE(db.openWakeInputs(),preview);
+            PrivateReview review(db);
+            QSignalSpy requested(&review,&PrivateReview::requested);
+            auto wake=review.wake(120,0,ConfigManager::instance().getOpenWakeConfig());
+            QVERIFY2(wake.started,qPrintable(wake.reason));
+            QCOMPARE(wake.kind,QString("open_wake"));
+            const auto job=requested.first();
+            const auto thread=job[2].toJsonObject();
+            QCOMPARE(thread["recent_open_wake_notes"].toArray(),preview);
+            const auto prev=preview.isEmpty()?QJsonObject{}:preview.last().toObject();
+            const auto ref=prev["ref"].toString();
+            const bool closed=scenario=="pause" && n==4;
+            if (n && !closed) {
+                QVERIFY(db.wakeThoughtStillVisible(prev));
+                auto fake=prev;
+                fake["note"]="forged";
+                QVERIFY(!db.wakeThoughtStillVisible(fake));
+            }
+            if (rotate && n>=3) {
+                const int selected=ref.section('/',1).section(':',0,0).toInt();
+                QCOMPARE(selected,n%2==0 ? 3 : 3-(n/2)%3);
+                if (n<9) seen.insert(selected);
+            }
+            if (n && scenario=="changed") {
+                QVERIFY(sql.exec("DELETE FROM open_wake WHERE id=1"));
+                QVERIFY(!db.wakeThoughtStillVisible(prev));
+            }
+            reply=openWakeProposal({},"reflect","ignored");
+            QJsonObject spec{{"retain",true},{"process_kind","intent"},{"formation_mode","hypothesis"},
+                {"uncertain",true},{"refs",QJsonArray{}},{"disposition","open"}};
+            if (!n || (rotate && n<3)) {
+                if ((rotate && n==1) || scenario=="pause") spec["disposition"]="paused";
+                reply["note"]=rotate?QString("seed-%1").arg(n+1):seed;
+                reply["thought"]=spec;
+            } else if (depth || scenario=="wrongRefs" || scenario=="missingRelation" || (rotate && n==9) || (scenario=="pause" && (n==2 || n==3))) {
+                if (scenario=="wrongRefs") spec["refs"]=QJsonArray{ref};
+                if (rotate || (n==2 && !depth)) QCOMPARE(prev["disposition"].toString(),QString("paused"));
+                const bool close=scenario=="pause" && n==3;
+                spec["previous"]=ref;
+                spec["formation_mode"]="derived";
+                spec["reason"]="new idea";
+                if (scenario!="missingRelation") spec["relation"]=close?"close":"continue";
+                spec["disposition"]=close?"closed":"continue";
+                reply["note"]=QString("revision-%1").arg(n);
+                reply["thought"]=spec;
+            }
+            const bool real=live && n==1;
+            LLMService model(real?key:QString("test"),nullptr,real?QUrl(url):
+                QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+            model.setMemoryManager(&db);
+            model.setCognitiveContextActualEnabled(true);
+            QSignalSpy finished(&model,&LLMService::privateReviewFinished);
+            model.requestPrivateReview(job[0].toLongLong(),job[1].toInt(),thread);
+            QTRY_COMPARE_WITH_TIMEOUT(finished.size(),1,real?60000:8000);
+            if (!real) {
+                QCOMPARE(bodies.size(),n+1);
+                QVERIFY(!bodies.last().contains("masked"));
+                QVERIFY(bodies.last().contains("前序短记只填 previous"));
+                QVERIFY(bodies.last().contains("必须同时写全 previous、relation、reason"));
+                if (n && scenario=="correction") QVERIFY(bodies.last().contains("更正，花盆现在在书架上"));
+                if (n && scenario=="shared") QVERIFY(bodies.last().contains("纸船作品我已经收到了"));
+                if (closed) QVERIFY(!bodies.last().contains("revision-"));
+                if (n && scenario=="changed") {
+                    QVERIFY(!bodies.last().contains(ref.toUtf8()));
+                    QVERIFY(!bodies.last().contains(seed.toUtf8()));
+                } else if (n && !closed) {
+                    QVERIFY(bodies.last().contains(ref.toUtf8()));
+                    QVERIFY(bodies.last().contains(prev["note"].toString().toUtf8()));
+                }
+            }
+            const auto result=finished.first();
+            QVERIFY(result[3].toString().isEmpty());
+            review.receive(job[0].toLongLong(),job[1].toInt(),result[2].toJsonObject(),{});
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),0);
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM open_wake WHERE state='committed'"),
+                     n+1+(scenario=="overscan" && n?66:0)-(scenario=="changed" && n?1:0));
+            if (real) {
+                QCOMPARE(scalarMemorySql("SELECT count(*) FROM cognitive_audit WHERE kind='thought_read'"),1);
+                const auto draft=result[2].toJsonObject()["_thought_draft"].toObject();
+                const auto specOut=draft["spec"].toObject();
+                const bool requestedRetention=draft.contains("spec");
+                const bool referenced=!specOut["previous"].toString().isEmpty();
+                qInfo()<<"S2A_PROVIDER"<<scenario<<result[2].toJsonObject()["decision"].toString()
+                       <<"retainAttempt"<<requestedRetention<<"previous"<<referenced
+                       <<"process"<<specOut["process_kind"].toString()<<"mode"<<specOut["formation_mode"].toString()
+                       <<"relation"<<specOut["relation"].toString()<<"state"<<specOut["disposition"].toString()
+                       <<"refs"<<specOut["refs"].toArray().size()<<"reasonLen"<<specOut["reason"].toString().size()
+                       <<"sessions"<<scalarMemorySql("SELECT count(*) FROM thought_session")
+                       <<"uses"<<scalarMemorySql("SELECT count(*) FROM cognitive_audit WHERE kind='thought_use'");
+                QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_session"),requestedRetention?2:1);
+                QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_link WHERE kind='thought_session'"),referenced?1:0);
+            }
+            if ((scenario=="wrongRefs" || scenario=="missingRelation") && n) {
+                QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_session"),1);
+                QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_link"),0);
+            }
+            if (depth) QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_session"),qMin(n+1,64));
+            if (rotate && n==9) {
+                QCOMPARE(seen.size(),3);
+                QVERIFY(!db.wakeThoughtStillVisible(prev));
+                QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_link WHERE source_id=2 AND relation='continue'"),1);
+            }
+            if (closed) {
+                QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_link"),2);
+                QVERIFY(!bodies.last().contains(seed.toUtf8()));
+            }
+        }
+        if (observed) {
+            WakeObservation::detail::recorder().stop();
+            QFile f(trace);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const auto data=f.readAll();
+            QVERIFY(!data.contains("seed-"));
+            QCOMPARE(data.count("\"event\":\"request_bound\""),9);
+        }
+    }
+
     void thoughtAcrossRestart_data()
     {
         QTest::addColumn<bool>("observe");

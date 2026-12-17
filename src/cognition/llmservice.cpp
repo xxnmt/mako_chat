@@ -3278,7 +3278,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         auto notes=modelThread.value("recent_open_wake_notes").toArray();
         for (int i=notes.size()-1;i>=0;--i) {
             if (!notes.at(i).toObject()["ref"].toString().startsWith("thought_session/")) continue;
-            if (!thoughtEnabled || !m_memoryManager->openWakeInputs().contains(notes.at(i))) {
+            if (!thoughtEnabled || !m_memoryManager->wakeThoughtStillVisible(notes.at(i).toObject())) {
                 notes.removeAt(i);
                 modelThread["recent_open_wake_notes"]=notes;
             }
@@ -3288,12 +3288,14 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         instruction += QStringLiteral(
             "\n可选私人短记：仅当你愿意留给以后再想时，复用 note（≤240字），另附 thought 对象。"
             "不必每次保留，不要求行动或结论，不写推理过程。过去的短记是当时想法，不能证明外部事实，最新更正优先。"
-            "thought 字段：retain=true，process_kind=intent|decision，formation_mode=direct|inductive|derived|hypothesis|unknown，"
-            "uncertain 布尔值，disposition=open|continue|paused|closed，open_question 可选≤120字。"
-            "refs 数组只填 current_understanding 中实际依据的 self_report 的 source/N，有 thought_ref 时必须原样使用该行 thought_ref 代替 source/N，后缀只在本次请求有效。直接依据至少一条，归纳至少两个不同来源。"
-            "自发想法可用 hypothesis 和空数组，未知用 unknown 和空数组，两者 uncertain=true。"
-            "接续时 previous 填 recent_open_wake_notes 内的 thought_session/N:1，relation=continue|refine|correct|pause|close，"
-            "附简短 reason≤120字。derived 必须有前序，暂停和结束前序分别用 pause 和 close。");
+            "若保留，thought 必填 retain=true、process_kind（intent 或 decision）、formation_mode、uncertain（布尔）、refs（数组）、disposition。open_question 可选≤120字。"
+            "新问题不填 previous、relation，disposition 选 open、paused 或 closed。"
+            "接续时 thought 内必须同时写全 previous、relation、reason 三个字段。previous 原样填 recent_open_wake_notes 的 thought_session/N:1，reason 为1至120字。"
+            "relation 必填且不能用 disposition 代替。两个字段依次配对为 continue→continue、refine→continue、correct→continue、pause→paused、close→closed。"
+            "此前 paused 的问题可略过、继续暂停或用 continue 接续，重新看到不代表已恢复活动或获准联系。"
+            "前序短记只填 previous，不能放进 refs。沿前序思考可用 formation_mode=derived，必须有 previous；无新增自述依据时 refs=[]。"
+            "refs 最多8条，只填 current_understanding 中 self_report 的 source/N，有 thought_ref 时必须原样使用该行 thought_ref 代替 source/N，同源只算一次。"
+            "direct 至少一条，inductive 至少两个不同来源。自发假设 hypothesis 可用空数组；unknown 仅用于无前序且无依据。两者 uncertain=true。");
     }
     modelThread.remove(QStringLiteral("prior_reason"));
     modelThread.remove(QStringLiteral("concern_matches"));

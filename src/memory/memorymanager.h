@@ -405,6 +405,7 @@ public:
     QJsonObject runtimeCounters() const;
     bool thoughtSessionsEnabled() const;
     QJsonArray openWakeInputs() const;
+    bool wakeThoughtStillVisible(const QJsonObject &row) const;
     QJsonObject bindWakeThought(const QJsonObject &thread, const QJsonArray &messages,
                                 const QString &persona, const QHash<QString,QString> &matters) const;
     bool deferOpenWake(qlonglong id,int version,int retrySeconds,const QString &reason);
