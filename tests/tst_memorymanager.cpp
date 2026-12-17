@@ -5611,6 +5611,35 @@ private slots:
     }
 
     // B1：注意力事件状态机（v25）。同 (kind,ref) 幂等；claim 按 priority,id；终态不可回退。
+    void idleNotificationAndExpiry()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path=dir.filePath("idle-expiry.db");
+        MemoryManager db(path);
+        RawDb raw(path,"idle-expiry");
+        QVERIFY(raw.open());
+        QVERIFY(db.enqueueAttentionEvent("due_wake","idle:123",{},"idle",30)>0);
+        QVERIFY(db.enqueueAttentionEvent("due_wake","other:123",{},"idle",30)>0);
+        QCOMPARE(db.reconcileAttentionNotifications(),1);
+        QCOMPARE(db.reconcileAttentionNotifications(),0);
+        QCOMPARE(raw.scalar("SELECT state FROM attention_event WHERE ref='idle:123'").toString(),QString("abandoned"));
+        QCOMPARE(raw.scalar("SELECT state FROM attention_event WHERE ref='other:123'").toString(),QString("pending"));
+        QVERIFY(raw.insertReminder(-1,"pet","default",-120,"old"));
+        QVERIFY(raw.insertReminder(-2,"pet","default",120,"future"));
+        QVERIFY(raw.exec("UPDATE reminder SET expires=unixepoch() WHERE turn=-1"));
+        QVERIFY(raw.exec("CREATE TRIGGER block_expiry BEFORE UPDATE ON reminder BEGIN SELECT RAISE(ABORT,'rollback'); END"));
+        QVERIFY(!db.expirePendingReminders());
+        QCOMPARE(raw.scalar("SELECT count(*) FROM delivery_ledger").toInt(),0);
+        QVERIFY(raw.exec("DROP TRIGGER block_expiry"));
+        QVERIFY(db.expirePendingReminders());
+        QVERIFY(db.expirePendingReminders());
+        QCOMPARE(raw.scalar("SELECT count(*) FROM delivery_ledger WHERE state='expired'").toInt(),1);
+        QCOMPARE(raw.scalar("SELECT state FROM reminder WHERE turn=-1").toString(),QString("expired"));
+        QCOMPARE(raw.scalar("SELECT state FROM reminder WHERE turn=-2").toString(),QString("pending"));
+        QCOMPARE(raw.scalar("SELECT count(*) FROM action_outbox").toInt(),0);
+    }
+
     void attentionEventLifecycle()
     {
         QTemporaryDir dir;

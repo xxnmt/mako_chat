@@ -325,7 +325,7 @@ QString proactiveExpressionInstruction()
         "不要把这些内容仅标为 conversational。单纯询问未知情况无需预先知道答案。"
         "外发核验优先使用 action_claims [{id,type,text,refs,core}]。一项只说明一个事实或推断，"
         "只引用有正文的对应证据。origin、reflection、concern 和 wake 是动机来源，不能证明用户事实。"
-        "不要把动机编号放进外部事实的 refs，也不要按相同数字转换编号；缺少依据时可补查或不作断言。"
+        "time_context 只用于理解时间，不可填入 refs。不要把动机编号放进外部事实的 refs，也不要按相同数字转换编号；缺少依据时可补查或不作断言。"
         "回忆用户曾经的自述用 historical_fact 引 chat/N 等用户原话，当前事实用 current_state，"
         "回忆自己说过的话用 assistant_expression，只选正文确属自己的 reply/N。即使轮次相同，chat/N 也只代表用户一侧，不能证明你的发言；缺少 reply 引用时先补查或省略该断言。明确为猜测的表达用 current_inference。"
         "承诺、真实执行、已完成成果分别用 user_commitment、execution_result、artifact_result。"
@@ -365,7 +365,19 @@ QJsonArray normalizedProactiveClaims(const QJsonObject &decision,
                 return false;
             }
             const auto origin = evidence.value(ref).toObject();
-            if (origin.contains("state_ref") && purpose != EvidencePurpose::CurrentState) {
+            if (purpose==EvidencePurpose::ArtifactResult && origin.contains("artifact_version")) {
+                for (const auto &key : {"artifact_version","artifact_hash"}) {
+                    if (claim.contains(key) && claim.value(key)!=origin.value(key)) {
+                        *error=QStringLiteral("expression_artifact_mismatch");
+                        return false;
+                    }
+                    claim.insert(key,origin.value(key));
+                }
+                if (!resolved.contains(ref)) resolved.append(ref);
+                continue;
+            }
+            if ((origin.contains("state_ref") && purpose != EvidencePurpose::CurrentState)
+                || (origin.contains("artifact_version") && !origin.contains("state_ref"))) {
                 *error = QStringLiteral("expression_ref_purpose_mismatch");
                 return false;
             }
@@ -2312,7 +2324,33 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
         evidence.insert(ref, entry);
     }
     registerActionEvidence(evidence, intent.value("evidence").toObject(), "activity_ref", "draft");
+    // Only server-projected completed results may provide an artifact binding.
+    for (const auto &v : capabilities["recent_activity_results"].toArray()) {
+        if (!privateMemory) break;
+        const auto row=v.toObject();
+        const auto ref=row["artifact_ref"].toString();
+        if (ref.isEmpty() || row["ref"]!=ref || row["status"]!="completed"
+            || row["artifact_version"].toInt()<=0 || row["artifact_hash"].toString().isEmpty()) continue;
+        auto entry=evidence[ref].toObject();
+        entry["artifact_version"]=row["artifact_version"];
+        entry["artifact_hash"]=row["artifact_hash"];
+        evidence[ref]=entry;
+    }
     QJsonObject expressionIntent = intent;
+    // A review may suggest refs, but cannot grant evidence authority.
+    if (intent.contains("evidence_claims")) {
+        QJsonArray hints;
+        for (const auto &v : intent["evidence_claims"].toArray()) {
+            auto hint=v.toObject();
+            QJsonArray refs;
+            for (const auto &r : hint["refs"].toArray())
+                if (r.isString() && evidence.contains(r.toString())) refs.append(r);
+            if (refs.isEmpty()) continue;
+            hint["refs"]=refs;
+            hints.append(hint);
+        }
+        expressionIntent["evidence_claims"]=hints;
+    }
     expressionIntent.insert(QStringLiteral("request_id"), requestId);
     expressionIntent.insert(
         QStringLiteral("now_local"),
@@ -3232,6 +3270,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     }
     // 内部排序/匹配字段不进模型上下文，避免模型把它当成置信度依据。
     QJsonObject modelThread=thread;
+    QHash<QString,QString> thoughtMatters;
     const bool thoughtEnabled = kind=="open_wake" && m_memoryManager
         && thread["origin"].toObject()["scope"]=="owner" && m_memoryManager->thoughtSessionsEnabled();
     if (kind=="open_wake") {
@@ -3251,7 +3290,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             "不必每次保留，不要求行动或结论，不写推理过程。过去的短记是当时想法，不能证明外部事实，最新更正优先。"
             "thought 字段：retain=true，process_kind=intent|decision，formation_mode=direct|inductive|derived|hypothesis|unknown，"
             "uncertain 布尔值，disposition=open|continue|paused|closed，open_question 可选≤120字。"
-            "refs 数组只填 current_understanding 中实际依据的 self_report 的 source/N，直接依据至少一条，归纳列全且至少两条。"
+            "refs 数组只填 current_understanding 中实际依据的 self_report 的 source/N，有 thought_ref 时必须原样使用该行 thought_ref 代替 source/N，后缀只在本次请求有效。直接依据至少一条，归纳至少两个不同来源。"
             "自发想法可用 hypothesis 和空数组，未知用 unknown 和空数组，两者 uncertain=true。"
             "接续时 previous 填 recent_open_wake_notes 内的 thought_session/N:1，relation=continue|refine|correct|pause|close，"
             "附简短 reason≤120字。derived 必须有前序，暂停和结束前序分别用 pause 和 close。");
@@ -3286,9 +3325,11 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                                       .toString().trimmed();
             return value.isEmpty() ? QStringLiteral("unknown") : value;
         };
-        const QJsonObject timeContext{
-            {QStringLiteral("now_local"), QDateTime::currentDateTime().toString(Qt::ISODate)},
-            {QStringLiteral("now_utc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+        const auto reviewNow=QDateTime::currentDateTimeUtc();
+        const auto localNow=reviewNow.toLocalTime();
+        QJsonObject timeContext{
+            {QStringLiteral("now_local"), localNow.toOffsetFromUtc(localNow.offsetFromUtc()).toString(Qt::ISODate)},
+            {QStringLiteral("now_utc"), reviewNow.toString(Qt::ISODate)},
             {QStringLiteral("source_reported_at"), sourceReportedAt},
             // R12-1a：当前会话与跨渠道（主人私聊域）分开给，避免把其它渠道时间当成本轮
             // “现在”；旧字段 last_owner_interaction_at/last_confirmed_outbound_at 保留兼容。
@@ -3307,6 +3348,14 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             {QStringLiteral("quiet_hours"),
              QJsonObject{{QStringLiteral("start"), options.quietStart},
                          {QStringLiteral("end"), options.quietEnd}}}};
+        for (const auto &key : interactionTimes.keys()) {
+            const auto instant=QDateTime::fromString(interactionTimes.value(key).toString(),Qt::ISODateWithMs);
+            if (!instant.isValid() || instant.timeSpec()==Qt::LocalTime) continue;
+            const auto local=instant.toLocalTime();
+            timeContext[key]=local.toOffsetFromUtc(local.offsetFromUtc()).toString(Qt::ISODateWithMs);
+            if (instant<=reviewNow) timeContext[key+"_elapsed_seconds"]=instant.secsTo(reviewNow);
+        }
+        instruction+=QStringLiteral(" 交谈时刻按 now_local 的本地时区理解，now_utc 仅用于校时；*_elapsed_seconds 是距今秒数。time_context 只供定位时间，不是可引用证据。");
         modelThread[QStringLiteral("time_context")] = timeContext;
     }
     // 认知快照（服务端事实分层，只读）：与前台共用同一套 authority/type 语义。
@@ -3332,12 +3381,25 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         if (audience.channel == Channel::kQQPrivate) audience.actorId = audience.sessionId;
         QString topic = modelThread.value("owner_statement").toString();
         if (topic.isEmpty()) topic = modelThread.value("concern").toObject().value("topic").toString();
-        const auto visible = m_memoryManager->currentUnderstanding(audience, topic, nullptr, {}, true,
+        QStringList matterKeys;
+        const auto visible = m_memoryManager->currentUnderstanding(audience, topic, &matterKeys, {}, true,
                                                                     m_memoryManager->localMatterScope(audience));
         QJsonArray current;
         for (const auto &item : visible) {
             if (current.size() == 4) break;
-            current.append(item);
+            auto row=item.toObject();
+            if (thoughtEnabled && row["source_kind"]=="self_report") {
+                const auto base=row["evidence_ref"].toString();
+                const auto matter=matterKeys.value(current.size());
+                if (!matter.isEmpty()) {
+                    int matches=0;
+                    for (const auto &other : visible)
+                        if (other.toObject()["evidence_ref"]==base) ++matches;
+                    if (matches>1) row["thought_ref"]=base+"@"+QString::number(current.size()+1);
+                    thoughtMatters.insert(row["thought_ref"].toString(base),matter);
+                }
+            }
+            current.append(row);
         }
         if (!current.isEmpty()) {
             modelThread.insert("current_understanding", current);
@@ -3616,7 +3678,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                      {"max_tokens", 4096}};
     const auto payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
     const auto thoughtBinding = thoughtEnabled
-        ? m_memoryManager->bindWakeThought(thread, messages, m_reviewPersona.revision) : QJsonObject{};
+        ? m_memoryManager->bindWakeThought(thread, messages, m_reviewPersona.revision, thoughtMatters) : QJsonObject{};
     const QString observationId = observeWake
         ? WakeObservation::request(id, version, payload, messages, wakeExposure ? &*wakeExposure : nullptr)
         : QString();
@@ -3865,7 +3927,7 @@ QString verifierSystemPrompt()
         "分别检查每个分句和声明。询问某行为是否经常发生、是否仍在继续时，不能把待确认的频率或持续性当作已断言的事实；独立预设的对象、既往事件和时间仍需依据。先确定条件的作用范围：假设某经历发生才询问其中细节或感受，条件及其范围内的问题都不声称这段经历发生过。"
         "只有无条件追问某次既定经历的细节或结果才预设其发生；条件范围外的独立陈述照常核验。"
         "即便 declared_claims 为空也要检查这些前提，缺失则 coverage 为 incomplete。"
-        "涉及发言时间时，同时核对本地日期与时段，任一冲突即 contradicted，不得只核对发言内容。"
+        "涉及发言时间时，将发言内容、报告日、时段作为独立前提。报告日按 report_calendar.relative_day 的本地日历日核对，跨过午夜即换日，不按作息或过去24小时合并。日期或时段冲突即 contradicted，即使引语内容完全吻合。"
         "对每个命题先做范围判断：仅被询问是否成立、明确未知或仅在假设条件下成立的内容，不是断言，"
         "不得要求答案的证据，不得列入 missing_claims。时间范围本身不证明事件发生。"
         "检验隐含前提：若事件未发生，可以直接作否定回答或条件不成立，提问仍成立，则不预设发生。"
@@ -4808,10 +4870,15 @@ LLMService::VerifierInputBudget LLMService::allocateVerifierInput(
             const auto local = report.toLocalTime();
             const auto delta = now.toLocalTime().date().daysTo(local.date());
             calendar.append(QJsonObject{{"ref",source["ref"]},
+                {"local_date",local.date().toString(Qt::ISODate)},
+                {"day_offset",delta},
                 {"reported_local",local.toOffsetFromUtc(local.offsetFromUtc()).toString(Qt::ISODate)},
                 {"relative_day",delta==0 ? "今天" : delta==-1 ? "昨天" : QString::number(delta)+"天(相对今天)"}});
         }
-        if (!calendar.isEmpty()) input["report_calendar"] = calendar;
+        if (!calendar.isEmpty()) {
+            input["report_calendar"] = calendar;
+            input["today_local"]=now.toLocalTime().date().toString(Qt::ISODate);
+        }
         input.insert(QStringLiteral("budget"),
                      QJsonObject{{QStringLiteral("selected_claims"), claims.size()},
                                  {QStringLiteral("omitted_claims"), omittedClaims},

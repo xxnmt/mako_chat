@@ -77,17 +77,18 @@ bool audit(const QSqlDatabase &db, const QString &kind, const QString &run, qint
 
 // Only full owner statements with an unambiguous identity can be L0 inputs.
 // The digest pins both the source event and its exact text across callbacks.
-QString sourceDigest(const QSqlDatabase &db, qint64 id, int version, const QString *quote=nullptr)
+QString sourceDigest(const QSqlDatabase &db, qint64 id, int version, const QString *quote=nullptr, const QString &matter={})
 {
     QSqlQuery q(db);
     q.prepare("SELECT s.channel,s.session,s.input,s.event,s.reported,r.matter,r.quote,r.status,r.understanding "
               "FROM cognitive_source s JOIN matter_revision r ON r.source=s.id "
               "JOIN chat_history h ON h.cognitive_event=s.event AND h.channel=s.channel AND h.session_id=s.session "
               "AND h.user_input=s.input AND h.subject=s.subject "
-              "WHERE s.id=? AND r.version=? AND s.subject='user' AND h.sensitive=0 AND h.turn_kind='reply' "
+              "WHERE s.id=? AND r.version=? AND (?='' OR r.matter=?) AND s.subject='user' AND h.sensitive=0 AND h.turn_kind='reply' "
               "AND h.turn_state IN ('handed_off','quiet') AND r.kind='self_report' "
               "AND NOT EXISTS(SELECT 1 FROM matter_revision newer WHERE newer.matter=r.matter AND newer.version>r.version)");
     q.addBindValue(id); q.addBindValue(version);
+    q.addBindValue(matter.isEmpty()?QStringLiteral(""):matter); q.addBindValue(matter);
     if (!q.exec() || !q.next()) return {};
     const auto channel=q.value(0).toString(), session=q.value(1).toString(), text=q.value(2).toString();
     const auto fragment=q.value(6).toString();
@@ -126,7 +127,7 @@ struct ReadContext {
             {"formed_at_utc",q.value(4).toString()},{"disposition",q.value(5).toString()}};
         const int expected=q.value(7).toInt();
         q.finish();
-        q.prepare("SELECT kind,source_id,digest,version FROM thought_link WHERE session_id=?");
+        q.prepare("SELECT kind,source_id,digest,version,facet FROM thought_link WHERE session_id=?");
         q.addBindValue(id);
         if (!q.exec()) return {};
         int count=0;
@@ -134,7 +135,11 @@ struct ReadContext {
             const auto source=q.value(1).toLongLong();
             const auto kind=q.value(0).toString();
             QString actual;
-            if (kind=="source") actual=sourceDigest(db,source,q.value(3).toInt());
+            if (kind=="source") {
+                const auto facet=q.value(4).toString();
+                if (facet!="user_statement" && !facet.startsWith("matter:")) return {};
+                actual=sourceDigest(db,source,q.value(3).toInt(),nullptr,facet.startsWith("matter:") ? facet.mid(7) : QString{});
+            }
             else if (kind=="thought_session" && source<id) {
                 const auto parent=read(source,depth+1);
                 if (!parent.isEmpty()) actual=digest({parent});
@@ -177,7 +182,7 @@ QJsonArray MemoryManager::openWakeInputs() const
 
 
 QJsonObject MemoryManager::bindWakeThought(const QJsonObject &thread, const QJsonArray &messages,
-                                          const QString &revision) const
+                                          const QString &revision, const QHash<QString,QString> &matters) const
 {
     const auto origin=thread["origin"].toObject();
     if (!thoughtSessionsEnabled() || thread["kind"]!="open_wake" || origin["kind"]!="open_wake"
@@ -203,15 +208,18 @@ QJsonObject MemoryManager::bindWakeThought(const QJsonObject &thread, const QJso
         }
         for (const auto &v : input["current_understanding"].toArray()) {
             const auto row=v.toObject();
-            const auto ref=row["evidence_ref"].toString();
+            const auto base=row["evidence_ref"].toString();
+            const auto ref=row["thought_ref"].toString(base);
+            const auto matter=matters.value(ref);
+            if (matter.isEmpty()) continue;
             if (visible.contains(ref)) { ambiguous.insert(ref); continue; }
-            const auto id=ref.section('/',1).toLongLong();
+            const auto id=base.section('/',1).toLongLong();
             const int version=row["revision"].toInt();
             const auto quote=row["quote"].toString();
-            if (id<=0 || ref!=QString("source/%1").arg(id) || version<=0 || row["source_kind"]!="self_report") continue;
-            const auto hash=sourceDigest(m_db,id,version,&quote);
+            if (id<=0 || base!=QString("source/%1").arg(id) || version<=0 || row["source_kind"]!="self_report") continue;
+            const auto hash=sourceDigest(m_db,id,version,&quote,matter);
             if (!hash.isEmpty())
-                visible[ref]=QJsonObject{{"id",id},{"version",version},{"kind","source"},{"digest",hash}};
+                visible[ref]=QJsonObject{{"id",id},{"version",version},{"kind","source"},{"matter",matter},{"digest",hash}};
         }
     }
     for (const auto &ref : ambiguous) visible.remove(ref);
@@ -279,10 +287,14 @@ bool MemoryManager::appendWakeThought(qlonglong wake,int version,const QString &
     for (const auto &value : refs) {
         const auto ref=value.toString();
         const auto item=visible[ref].toObject();
-        if (seen.contains(ref) || item["kind"]!="source" || item["digest"].toString().isEmpty()
-            || sourceDigest(m_db,item["id"].toInteger(),item["version"].toInt())!=item["digest"].toString())
+        if (item["kind"]!="source" || item["digest"].toString().isEmpty())
+            return reject("source_not_bound");
+        const auto source=QString::number(item["id"].toInteger());
+        if (seen.contains(source)) return reject("duplicate_source");
+        if (sourceDigest(m_db,item["id"].toInteger(),item["version"].toInt(),nullptr,
+                         item["matter"].toString())!=item["digest"].toString())
             return reject("source_unavailable");
-        seen.insert(ref);
+        seen.insert(source);
         links.append(item);
     }
     if (!prior.isEmpty()) {
@@ -317,7 +329,9 @@ bool MemoryManager::appendWakeThought(qlonglong wake,int version,const QString &
                   "VALUES(?,?,?,?,?,?,?,?,?)");
         q.addBindValue(id); q.addBindValue(parent?"L1":"L0"); q.addBindValue(item["kind"].toString());
         q.addBindValue(item["id"].toInteger()); q.addBindValue(item["version"].toInt());
-        q.addBindValue(parent?"note":"user_statement"); q.addBindValue(item["digest"].toString());
+        const auto matter=item["matter"].toString();
+        q.addBindValue(parent ? QStringLiteral("note") : matter.isEmpty() ? QStringLiteral("user_statement")
+                                                                          : "matter:"+matter); q.addBindValue(item["digest"].toString());
         q.addBindValue(parent?relation:QStringLiteral("basis")); q.addBindValue(reason);
         if (!q.exec()) return false;
     }

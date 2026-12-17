@@ -880,11 +880,14 @@ int MemoryManager::reconcileAttentionNotifications()
     // At startup there is no live message queue. Received turns are reconciled separately.
     // Activity notifications are audit projections of results that were already committed.
     if (!update.exec("UPDATE attention_event SET "
-                     "state=CASE kind WHEN 'message' THEN 'abandoned' ELSE 'done' END,"
+                     "state=CASE kind WHEN 'activity_result' THEN 'done' ELSE 'abandoned' END,"
                      "done_at=unixepoch(),"
-                     "reason=CASE kind WHEN 'message' THEN 'restart_notification' "
+                     "reason=CASE kind WHEN 'message' THEN 'restart_notification' WHEN 'due_wake' THEN 'idle_tick_interrupted' "
                      "ELSE 'activity_result_recorded' END "
-                     "WHERE state IN ('pending','claimed') AND kind IN ('message','activity_result')"))
+                     "WHERE state IN ('pending','claimed') AND (kind IN ('message','activity_result') "
+                     "OR (kind='due_wake' AND state='pending' AND claimed_at IS NULL AND reason='idle' "
+                     "AND ref GLOB 'idle:[0-9]*' AND substr(ref,6) NOT GLOB '*[^0-9]*' "
+                     "AND CAST(substr(ref,6) AS INTEGER)<unixepoch()/60))"))
         return -1;
     return update.numRowsAffected();
 }
@@ -8227,6 +8230,10 @@ QJsonArray MemoryManager::recentActivityResultsForModel(int limit, const QString
         const QJsonObject projected =
             activityForModel(ref, channel, session, subject, longTermMemoryEnabled);
         if (projected.isEmpty()) continue;
+        if (!ConfigManager::instance().getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
+            const auto origin=activityByRef(ref);
+            if (origin["channel"]!=channel || origin["session"]!=session) continue;
+        }
         rows.append(row);
     }
     return rows;

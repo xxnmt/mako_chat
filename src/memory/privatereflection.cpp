@@ -1801,7 +1801,7 @@ QJsonArray MemoryManager::pendingReminders(const RequestMeta &v) const
     QJsonArray result;
     if (v.subject!="user" || v.sensitive || !v.longTermMemoryEnabled || !allowedReminder(v.channel,v.sessionId)) return result;
     QSqlQuery q(m_db);
-    q.prepare("SELECT id,due,message FROM reminder WHERE channel=? AND session=? AND state='pending' AND expires>=unixepoch() ORDER BY due LIMIT 32");
+    q.prepare("SELECT id,due,message FROM reminder WHERE channel=? AND session=? AND state='pending' AND expires>unixepoch() ORDER BY due LIMIT 32");
     q.addBindValue(v.channel);
     q.addBindValue(v.sessionId);
     if (q.exec()) while(q.next()) {
@@ -1846,22 +1846,38 @@ bool MemoryManager::applyReminders(qint64 turn,const RequestMeta &v,const QJsonO
     return true;
 }
 
+bool MemoryManager::expirePendingReminders()
+{
+    const auto now=QDateTime::currentSecsSinceEpoch();
+    QSqlQuery due(m_db);
+    due.prepare("SELECT 1 FROM reminder WHERE state='pending' AND expires<=? LIMIT 1");
+    due.addBindValue(now);
+    if (!due.exec()) return false;
+    if (!due.next()) return !due.lastError().isValid();
+    due.finish();
+    if (!m_db.transaction()) return false;
+    auto rollback=qScopeGuard([this]{m_db.rollback();});
+    QSqlQuery expiry(m_db);
+    expiry.prepare("INSERT INTO delivery_ledger(kind,ref,channel,session,text,state,updated_at) "
+                   "SELECT 'reminder','reminder:'||id,channel,session,message,'expired',CURRENT_TIMESTAMP "
+                   "FROM reminder WHERE state='pending' AND expires<=? "
+                   "ON CONFLICT(kind,ref) DO NOTHING");
+    expiry.addBindValue(now);
+    if (!expiry.exec()) return false;
+    QSqlQuery update(m_db);
+    update.prepare("UPDATE reminder SET state='expired' WHERE state='pending' AND expires<=?");
+    update.addBindValue(now);
+    if (!update.exec() || !m_db.commit()) return false;
+    rollback.dismiss();
+    return true;
+}
+
 QJsonObject MemoryManager::claimDueReminder(const QString &channel,const QString &session)
 {
-    if (!allowedReminder(channel,session) || !m_db.transaction()) return {};
+    if (!allowedReminder(channel,session) || !expirePendingReminders() || !m_db.transaction()) return {};
     auto rollback=qScopeGuard([this]{m_db.rollback();});
     QSqlQuery q(m_db);
-    // 到期未发也要在流水里留痕，避免出现"消失的提醒"。
-    {
-        QSqlQuery expiry(m_db);
-        if (!expiry.exec("INSERT INTO delivery_ledger(kind,ref,channel,session,text,state,updated_at) "
-                         "SELECT 'reminder','reminder:'||id,channel,session,message,'expired',CURRENT_TIMESTAMP "
-                         "FROM reminder WHERE state='pending' AND expires<unixepoch() "
-                         "ON CONFLICT(kind,ref) DO UPDATE SET state='expired',updated_at=CURRENT_TIMESTAMP"))
-            qWarning()<<"[Reminder] 过期流水写入失败"<<expiry.lastError();
-    }
-    if (!q.exec("UPDATE reminder SET state='expired' WHERE state='pending' AND expires<unixepoch()")) return {};
-    q.prepare("SELECT id,message FROM reminder WHERE state='pending' AND channel=? AND session=? AND due<=unixepoch() ORDER BY due,id LIMIT 1");
+    q.prepare("SELECT id,message FROM reminder WHERE state='pending' AND channel=? AND session=? AND due<=unixepoch() AND expires>unixepoch() ORDER BY due,id LIMIT 1");
     q.addBindValue(channel); q.addBindValue(session);
     if (!q.exec()) return {};
     if (!q.next()) {q.finish(); if (m_db.commit()) rollback.dismiss(); return {};}

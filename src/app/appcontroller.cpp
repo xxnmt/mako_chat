@@ -430,6 +430,8 @@ AppController::AppController(QObject *parent)
         // 普通回复补发与主动联系解耦：只要 QQ 可用就补，不受提醒开关/安静时段影响，
         // 因此先于下面的主动联系门控执行（不能放在早退之后）。
         retryReplyDeliveries();
+        if (!m_memoryManager->expirePendingReminders())
+            qWarning()<<"[Reminder] expiry reconciliation failed";
         const auto options=ConfigManager::instance().getProactiveConfig();
         const auto now=QTime::currentTime(), start=QTime::fromString(options.quietStart,"HH:mm"), end=QTime::fromString(options.quietEnd,"HH:mm");
         if (!options.enabled || (start<end ? now>=start && now<end : start>end && (now>=start || now<end))) return;

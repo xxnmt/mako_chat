@@ -5800,7 +5800,7 @@ private slots:
         QTest::addColumn<QString>("scenario");
         for (const char *s : {"activity","activity_failure","failure","rest","invalid","wrong_kind",
                               "unauthorized","stale","cancel","source","correction","source_deleted","forged",
-                              "missing","decline","contact_denied","privacy","wrong_run","late_correction"})
+                              "missing","decline","contact_denied","privacy","wrong_run","late_correction","multi","multi_bare","multi_duplicate","multi_mixed","multi_provider"})
             QTest::newRow(s)<<QString(s);
     }
 
@@ -5827,14 +5827,20 @@ private slots:
         MemoryManager db(path);
         RawSqlConnection raw(path,"source");
         QVERIFY(raw.open());
-        const bool direct=QStringList{"source","correction","source_deleted","late_correction"}.contains(scenario);
+        const bool live=scenario=="multi_provider";
+        const auto api=qEnvironmentVariable("MAKO_R12_ACCEPTANCE_KEY");
+        const auto endpoint=qEnvironmentVariable("MAKO_R12_ACCEPTANCE_URL");
+        if (live && (api.isEmpty() || endpoint.isEmpty())) QSKIP("isolated provider opt-in");
+        const bool multi=scenario.startsWith("multi");
+        const bool direct=multi || QStringList{"source","correction","source_deleted","late_correction"}.contains(scenario);
         auto addReport=[&](int version) {
             RequestMeta meta;
             meta.channel=Channel::kPet; meta.sessionId=Channel::kDefaultSession;
             meta.subject="user"; meta.turnKind="reply";
             meta.eventId=meta.runId=QString("clock-%1").arg(version);
             meta.receivedAtUtc=QDateTime::currentDateTimeUtc();
-            const auto text=QString("synthetic-owner-%1").arg(version);
+            const auto text=live ? QStringLiteral("今天整理了书架，也把那盆薄荷搬到了窗台。")
+                                 : QString("synthetic-owner-%1").arg(version);
             const auto turn=db.recordInput(text,meta,true);
             return turn>0 && db.recordQuiet(turn,"close")
                 && raw.exec(QString("INSERT INTO matter_revision(matter,version,source,topic,status,quote,kind,understanding) "
@@ -5842,6 +5848,22 @@ private slots:
                                     "WHERE event='clock-%1'").arg(version));
         };
         if (direct) QVERIFY(addReport(1));
+        if (multi) {
+            QVERIFY(raw.exec("INSERT INTO matter_revision(matter,version,source,topic,status,quote,kind,understanding) "
+                             "SELECT 'second',1,id,'other','active',input,'self_report',input FROM cognitive_source"));
+            if (live) {
+                QVERIFY(raw.exec("UPDATE matter_revision SET quote='今天整理了书架',topic='书架',understanding='整理书架' WHERE matter='clock'"));
+                QVERIFY(raw.exec("UPDATE matter_revision SET quote='把那盆薄荷搬到了窗台',topic='薄荷',understanding='移动薄荷' WHERE matter='second'"));
+            }
+            if (scenario=="multi_mixed")
+                QVERIFY(raw.exec("INSERT INTO matter_revision(matter,version,source,topic,status,quote,kind,understanding) "
+                                 "SELECT 'third',1,id,'guess','active',input,'inference',input FROM cognitive_source"));
+        }
+        const auto sentAt=QDateTime::currentDateTimeUtc().addSecs(-19035);
+        if (multi) {
+            QVERIFY(raw.exec("UPDATE chat_history SET turn_state='handed_off',raw_reply='{}'"));
+            QVERIFY(raw.exec("UPDATE cognitive_source SET reported=?",sentAt.toString(Qt::ISODateWithMs)));
+        }
         QVERIFY(db.ensureOpenWakeScheduled("owner",0));
         PrivateReview review(db);
         QSignalSpy requested(&review,&PrivateReview::requested);
@@ -5863,6 +5885,8 @@ private slots:
             spec["formation_mode"]="direct";
             spec["refs"]=QJsonArray{direct?"source/1":scenario=="wrong_kind"?"chat/1":"source/999"};
         }
+        if (multi && scenario!="multi_bare") spec["refs"]=QJsonArray{"source/1@2"};
+        if (scenario=="multi_duplicate") spec["refs"]=QJsonArray{"source/1@1","source/1@2"};
         if (scenario=="decline") spec["retain"]=false;
         if (scenario=="forged") answer["_thought_draft"]=spec;
         else if (scenario!="missing") answer["thought"]=spec;
@@ -5870,14 +5894,43 @@ private slots:
         QVERIFY(server.listen(QHostAddress::LocalHost));
         QList<QByteArray> bodies;
         serveCompletions(server,bodies,[&](int){return QString::fromUtf8(QJsonDocument(answer).toJson());});
-        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        LLMService model(live?api:QString("test"),nullptr,live?QUrl(endpoint):QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
         model.setMemoryManager(&db);
         model.setCognitiveContextActualEnabled(true);
         QSignalSpy done(&model,&LLMService::privateReviewFinished);
         model.requestPrivateReview(id,version,thread);
-        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,8000);
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,live?60000:8000);
+        if (live) {
+            QVERIFY(done.first()[3].toString().isEmpty());
+            auto proposal=done.first()[2].toJsonObject();
+            const auto draft=proposal["_thought_draft"].toObject();
+            review.receive(id,version,proposal,{});
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM open_wake WHERE state='committed'"),1);
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),0);
+            const auto saved=scalarMemorySql("SELECT count(*) FROM thought_session");
+            qInfo()<<"MULTI_PROVIDER retained"<<draft.contains("spec")<<"saved"<<saved;
+            if (draft.contains("spec")) QCOMPARE(saved,1);
+            return;
+        }
         QCOMPARE(bodies.size(),1);
-        if (direct) QVERIFY(bodies[0].contains("synthetic-owner-1"));
+        if (direct) {
+            QVERIFY(bodies[0].contains("synthetic-owner-1"));
+            QVERIFY(bodies[0].contains("last_owner_interaction_at_elapsed_seconds"));
+        }
+        if (multi) {
+            QJsonObject tc;
+            for (const auto &msg:QJsonDocument::fromJson(bodies[0]).object()["messages"].toArray()) {
+                const auto obj=QJsonDocument::fromJson(msg.toObject()["content"].toString().toUtf8()).object();
+                if (obj.contains("time_context")) tc=obj["time_context"].toObject();
+            }
+            const auto stamp=tc["last_confirmed_outbound_at"].toString();
+            QCOMPARE(QDateTime::fromString(stamp,Qt::ISODateWithMs).toUTC(),sentAt);
+            QCOMPARE(stamp.left(19),sentAt.toLocalTime().toString("yyyy-MM-ddTHH:mm:ss"));
+            const auto elapsed=tc["last_confirmed_outbound_at_elapsed_seconds"].toInteger();
+            QVERIFY(elapsed>=19035 && elapsed<19065);
+            QVERIFY(bodies[0].contains("source/1@2"));
+            QVERIFY(!bodies[0].contains("source/1@3"));
+        }
         auto proposal=done.first()[2].toJsonObject();
         QVERIFY(done.first()[3].toString().isEmpty());
         const bool failure=scenario.endsWith("failure");
@@ -5895,7 +5948,7 @@ private slots:
             proposal["_thought_draft"]=draft;
         }
         review.receive(id,version,proposal,{});
-        const bool saved=QStringList{"rest","activity","source","source_deleted","correction","privacy","contact_denied"}.contains(scenario);
+        const bool saved=QStringList{"multi","multi_mixed","rest","activity","source","source_deleted","correction","privacy","contact_denied"}.contains(scenario);
         QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_session"),saved?1:0);
         QCOMPARE(scalarMemorySql("SELECT count(*) FROM open_wake WHERE state='committed'"),failure||scenario=="cancel"?0:1);
         QCOMPARE(scalarMemorySql("SELECT count(*) FROM internal_activity"),scenario=="activity"?1:0);
@@ -5906,6 +5959,13 @@ private slots:
             QCOMPARE(db.recentOpenWakeNotes().size(),1);
         else QVERIFY(db.recentOpenWakeNotes().isEmpty());
         if (saved) QCOMPARE(db.openWakeInputs().size(),1);
+        if (multi && saved) {
+            QCOMPARE(textMemorySql("SELECT facet FROM thought_link"),QString("matter:second"));
+            QVERIFY(addReport(2));
+            QCOMPARE(db.openWakeInputs().size(),1);
+            QVERIFY(raw.exec("UPDATE matter_revision SET understanding='changed' WHERE matter='second'"));
+            QVERIFY(db.openWakeInputs().isEmpty());
+        }
         WakeObservation::detail::recorder().stop();
         QFile events(trace);
         QVERIFY(events.open(QIODevice::ReadOnly));
@@ -6951,6 +7011,9 @@ private slots:
             QCOMPARE(calendar.size(),1);
             const auto local=calendar.first().toObject();
             QCOMPARE(local["ref"].toString(),ref);
+            QCOMPARE(local["day_offset"].toInt(999),morning?0:-1);
+            QCOMPARE(local["local_date"].toString(),reported.toLocalTime().date().toString(Qt::ISODate));
+            QCOMPARE(verifierUserInput(bodies.first())["today_local"].toString(),day.toString(Qt::ISODate));
             QCOMPARE(local["relative_day"].toString(),morning?QString("今天"):QString("昨天"));
             QCOMPARE(QDateTime::fromString(local["reported_local"].toString(),Qt::ISODate).toUTC(),reported);
             QCOMPARE(evidence["text"].toString(), statement);
@@ -9534,6 +9597,7 @@ private slots:
         QTest::newRow("assistant-history") << QString("assistant_expression") << QString("assistant") << QString("assistant_expression") << 400;
         QTest::newRow("inference-basis") << QString("current_inference") << QString("user") << QString("current_inference") << 422;
         QTest::newRow("role-mismatch") << QString("assistant_expression") << QString("user") << QString("expression_ref_authority_mismatch") << 200;
+        QTest::newRow("time-is-not-a-source") << QString("historical_fact") << QString("time_context") << QString("expression_ref_unregistered") << 200;
         QTest::newRow("review-origin-is-not-user-evidence") << QString("historical_fact") << QString("origin") << QString("expression_ref_unregistered") << 200;
         QTest::newRow("invented-self-alias") << QString("reported_fact") << QString("mixed") << QString("expression_ref_unregistered") << 200;
         QTest::newRow("retry-fails") << QString("reported_fact") << QString("user") << QString("network_error") << 403;
@@ -9563,7 +9627,8 @@ private slots:
         const auto turn = history.first().id;
         const auto user = QStringLiteral("chat/%1").arg(turn);
         const auto assistant = QStringLiteral("reply/%1").arg(turn);
-        const QJsonArray refs = handle == "origin" ? QJsonArray{QString("reflection/%1").arg(turn)}
+        const QJsonArray refs = handle == "time_context" ? QJsonArray{handle}
+                             : handle == "origin" ? QJsonArray{QString("reflection/%1").arg(turn)}
                              : handle == "mixed" ? QJsonArray{user, "self/" + user}
                              : QJsonArray{handle == "assistant" ? assistant : user};
         auto answer = QJsonDocument::fromJson(defaultProactiveExpressionReply().toUtf8()).object();
@@ -9589,11 +9654,22 @@ private slots:
         LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
         model.setMemoryManager(&db);
         QSignalSpy complete(&model,&LLMService::proactiveExpressionFinished);
-        model.requestProactiveExpression({{"target",QJsonObject{{"channel","pet"},{"session_id","default"}}}});
+        model.requestProactiveExpression({{"target",QJsonObject{{"channel","pet"},{"session_id","default"}}},
+            {"evidence_claims",QJsonArray{QJsonObject{{"refs",QJsonArray{"time_context",user}}}}}});
         QTRY_COMPARE_WITH_TIMEOUT(complete.size(),1,8000);
         QCOMPARE(bodies.size(), http == 200 ? 1 : 2);
         QVERIFY(QJsonDocument::fromJson(bodies.first()).object().contains("tools"));
         const auto native = QJsonDocument::fromJson(bodies.first()).object();
+        bool checkedHints=false;
+        for (const auto &message:native["messages"].toArray()) {
+            const auto content=message.toObject()["content"].toString();
+            if (!content.contains("evidence_claims")) continue;
+            const auto obj=QJsonDocument::fromJson(content.mid(content.indexOf('{')).toUtf8()).object();
+            if (!obj.contains("evidence_claims")) continue;
+            QCOMPARE(obj["evidence_claims"].toArray().first().toObject()["refs"].toArray(),QJsonArray{user});
+            checkedHints=true;
+        }
+        QVERIFY(checkedHints);
         QCOMPARE(native["tool_choice"].toString(), QString("auto"));
         QCOMPARE(native["tools"].toArray().size(), 2);
         bool assistantSeen = false;
@@ -10513,6 +10589,36 @@ private slots:
         QVERIFY(db.recentActivityResultsForModel(8, Channel::kPet,
                                                  Channel::kDefaultSession,
                                                  QStringLiteral("user"), true).size() >= 1);
+        // A normal wake expression, without a share intent or draft in its input.
+        QTcpServer expression;
+        QVERIFY(expression.listen(QHostAddress::LocalHost));
+        QList<QByteArray> requests;
+        auto response=QJsonDocument::fromJson(defaultProactiveExpressionReply().toUtf8()).object();
+        auto claim=QJsonObject{{"id","rain"},{"type","artifact_result"},{"text","雨声落在窗台。"},
+                              {"refs",QJsonArray{ref}},{"core",true}};
+        serveCompletions(expression,requests,[&](int) {
+            response["action_claims"]=QJsonArray{claim};
+            return QString::fromUtf8(QJsonDocument(response).toJson(QJsonDocument::Compact));
+        });
+        LLMService talk("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(expression.serverPort())));
+        talk.setMemoryManager(&db);
+        talk.setCognitiveContextActualEnabled(true);
+        QSignalSpy results(&talk,&LLMService::proactiveExpressionFinished);
+        const QJsonObject intent{{"source_kind","open_wake"},{"target",QJsonObject{{"channel","pet"},{"session_id","default"}}}};
+        talk.requestProactiveExpression(intent);
+        QTRY_COMPARE_WITH_TIMEOUT(results.size(),1,8000);
+        QVERIFY(requests.first().contains("recent_activity_results"));
+        const auto result=results.takeFirst().first().toJsonObject();
+        QCOMPARE(result["state"].toString(),QString("expressed"));
+        const auto bound=result["claims"].toArray().first().toObject();
+        QCOMPARE(bound["artifact_version"],db.activityByRef(ref)["artifact_version"]);
+        QVERIFY(!bound["artifact_hash"].toString().isEmpty());
+        claim["artifact_version"]=99999;
+        talk.requestProactiveExpression(intent);
+        QTRY_COMPARE_WITH_TIMEOUT(results.size(),1,8000);
+        QCOMPARE(results.first().first().toJsonObject()["error"].toString(),QString("expression_artifact_mismatch"));
+        QCOMPARE(scalarMemorySql("SELECT count(*) FROM action_outbox"),0);
+
     }
 
     // R12-1b 补充：Concern prompt 不再与 self_desire 冲突——自己想起来可以作为

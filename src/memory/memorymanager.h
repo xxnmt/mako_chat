@@ -189,6 +189,7 @@ public:
     QJsonArray retryableReflectionContacts(int limit = 4) const;
     QJsonArray pendingReminders(const RequestMeta &viewer) const;
     bool applyReminders(qint64 turn,const RequestMeta &viewer,const QJsonObject &plan);
+    bool expirePendingReminders();
     QJsonObject claimDueReminder(const QString &channel,const QString &session);
     void reminderOutcome(qint64 id,const QString &state);
     // R12-0 失败退避：backoffSeconds>0 时写 eligible_at=unixepoch()+backoffSeconds；
@@ -405,7 +406,7 @@ public:
     bool thoughtSessionsEnabled() const;
     QJsonArray openWakeInputs() const;
     QJsonObject bindWakeThought(const QJsonObject &thread, const QJsonArray &messages,
-                                const QString &persona) const;
+                                const QString &persona, const QHash<QString,QString> &matters) const;
     bool deferOpenWake(qlonglong id,int version,int retrySeconds,const QString &reason);
     bool cancelOpenWake(qlonglong id,int version,const QString &reason);
     int recoverOpenWakeLeases(int staleSeconds=1800);

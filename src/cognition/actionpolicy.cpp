@@ -543,7 +543,9 @@ RefEvidence readInternalStateRef(const QSqlDatabase &db, const QString &ref)
 // 成果 ref：thought/<id>（legacy）或 activity/<id>（internal）。
 // 要求 completed、artifact_ref 指回成果自身、正文 draft 非空；internal 还必须带成果版本/哈希。
 // legacy 旧 completed 允许缺 artifact_version/hash（只读兼容），版本按行版本兜底。
-RefEvidence readArtifactRef(const QSqlDatabase &db, const QString &ref)
+RefEvidence readArtifactRef(const QSqlDatabase &db, const QString &ref,
+                            const QString &viewerChannel=Channel::kPet,
+                            const QString &viewerSession=Channel::kDefaultSession)
 {
     RefEvidence out;
     ActivityRef activity;
@@ -581,7 +583,7 @@ RefEvidence readArtifactRef(const QSqlDatabase &db, const QString &ref)
             out.reason = QStringLiteral("sensitive_ref");
             return out;
         }
-        if (!channelVisibleFromOwnerPrivate(channel, session)) {
+        if (!visibleSession(channel, session, viewerChannel, viewerSession)) {
             out.reason = QStringLiteral("invisible_ref");
             return out;
         }
@@ -620,7 +622,7 @@ RefEvidence readArtifactRef(const QSqlDatabase &db, const QString &ref)
         out.reason = QStringLiteral("invisible_ref");
         return out;
     }
-    if (!channelVisibleFromOwnerPrivate(channel, session)) {
+    if (!visibleSession(channel, session, viewerChannel, viewerSession)) {
         out.reason = QStringLiteral("invisible_ref");
         return out;
     }
@@ -635,7 +637,8 @@ RefEvidence readArtifactRef(const QSqlDatabase &db, const QString &ref)
     const int artifactVersion = stored.value(QStringLiteral("artifact_version")).toInt();
     const QString artifactHash = stored.value(QStringLiteral("artifact_hash")).toString().trimmed();
     // internal 新写入的成果必须可核验（ref/版本/正文齐全）；缺字段说明不是真实成果。
-    if (artifactRef != canonical || draft.isEmpty() || artifactVersion <= 0) {
+    if (artifactRef != canonical || draft.isEmpty() || artifactVersion <= 0
+        || artifactHash!=artifactDraftHash(draft)) {
         out.reason = QStringLiteral("artifact_not_verifiable");
         return out;
     }
@@ -741,7 +744,7 @@ RefEvidence readPurposeRef(const MemoryManager *memory, const QSqlDatabase &db, 
     case EvidencePurpose::ExecutionResult:
         return readExecutionRef(db, ref);
     case EvidencePurpose::ArtifactResult:
-        return readArtifactRef(db, ref);
+        return readArtifactRef(db, ref, channel, session);
     case EvidencePurpose::InternalState:
         return readInternalStateRef(db, ref);
     }
