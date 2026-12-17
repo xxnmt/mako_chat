@@ -909,6 +909,30 @@ private slots:
         QVERIFY(!db.hasProposedContact(turn,next.at(1).toInt()));
     }
 
+    void shareCursorContention()
+    {
+        QTemporaryDir dir;
+        const auto path=dir.filePath("cursor.db");
+        MemoryManager db(path);
+        RawDb writer(path,"cursor_writer");
+        QVERIFY(writer.open());
+        const QString key="activity_share_recovery_cursor";
+        QVERIFY(db.setAttentionState(key,"0"));
+        QVERIFY(writer.exec("UPDATE attention_state SET updated_at=123 WHERE key='activity_share_recovery_cursor'"));
+        QVERIFY(writer.exec("BEGIN IMMEDIATE"));
+        QVERIFY(db.claimPendingActivityShareIntents(1).isEmpty());
+        QVERIFY(writer.exec("ROLLBACK"));
+        QVERIFY(writer.exec("CREATE TEMP TABLE verify(t INTEGER CHECK(t=123))"));
+        QVERIFY(writer.exec("INSERT INTO verify SELECT updated_at FROM attention_state WHERE key='activity_share_recovery_cursor'"));
+        QVERIFY(db.setAttentionState(key,"42"));
+        QVERIFY(writer.exec("BEGIN IMMEDIATE"));
+        QVERIFY(db.claimPendingActivityShareIntents(1).isEmpty());
+        QVERIFY(writer.exec("ROLLBACK"));
+        QCOMPARE(db.attentionState(key),QString("42"));
+        QVERIFY(db.claimPendingActivityShareIntents(1).isEmpty());
+        QCOMPARE(db.attentionState(key),QString("0"));
+    }
+
     void reflectionWriterContention_data()
     {
         QTest::addColumn<bool>("backoff");

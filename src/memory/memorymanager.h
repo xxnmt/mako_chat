@@ -267,7 +267,7 @@ public:
     bool completeAttentionEvent(qlonglong id, const QString &state, const QString &reason = {});
     QJsonObject attentionBacklog() const;
     // 当前活动/切换原因等"当下状态"的键值存档（attention_state）。
-    void setAttentionState(const QString &key, const QString &value);
+    bool setAttentionState(const QString &key, const QString &value);
     QString attentionState(const QString &key) const;
     // ===== R12-2c-2：Action Context Fence（行动相关语境版本）=====
     // 三维区分：origin_version=来源/成果版本（ActionOrigin.version）；

@@ -972,17 +972,19 @@ QJsonObject MemoryManager::attentionBacklog() const
             {QStringLiteral("oldest_age_seconds"), oldest}};
 }
 
-void MemoryManager::setAttentionState(const QString &key, const QString &value)
+bool MemoryManager::setAttentionState(const QString &key, const QString &value)
 {
     if (!m_db.isOpen() || key.isEmpty())
-        return;
+        return false;
     QSqlQuery q(m_db);
     q.prepare("INSERT INTO attention_state(key,value,updated_at) VALUES(?,?,unixepoch()) "
               "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at");
     q.addBindValue(key);
     q.addBindValue(value);
-    if (!q.exec())
-        qWarning() << "[Attention] state write failed" << key << q.lastError();
+    if (q.exec()) return true;
+    qWarning().noquote() << "[Attention] state_write_failed" << key
+                         << q.lastError().nativeErrorCode() << q.lastError();
+    return false;
 }
 
 QString MemoryManager::attentionState(const QString &key) const
@@ -12854,7 +12856,13 @@ QJsonArray MemoryManager::claimPendingActivityShareIntents(int limit, bool force
     // 位置之后取 64 行；不足 64 行说明扫到尾部，下一轮从头开始。避免大量历史 completed
     // 活动把新产生的分享意愿永久挡在首批之外。
     const QString cursorKey = QStringLiteral("activity_share_recovery_cursor");
-    qlonglong cursor = attentionState(cursorKey).toLongLong();
+    QSqlQuery checkpoint(m_db);
+    if (!checkpoint.exec("SELECT coalesce((SELECT value FROM attention_state "
+                         "WHERE key='activity_share_recovery_cursor'),'0')") || !checkpoint.next())
+        return result;
+    const qlonglong originalCursor = checkpoint.value(0).toLongLong();
+    checkpoint.finish();
+    qlonglong cursor = originalCursor;
     const auto loadRows = [this, &rows](qlonglong afterId) -> bool {
         rows.clear();
         QSqlQuery query(m_db);
@@ -12996,7 +13004,8 @@ QJsonArray MemoryManager::claimPendingActivityShareIntents(int limit, bool force
     qlonglong nextCursor = 0;
     if (result.size() >= capped && lastScannedId > cursor) nextCursor = lastScannedId;
     else if (rows.size() >= 64) nextCursor = rows.last().id;
-    setAttentionState(cursorKey, QString::number(nextCursor));
+    if (nextCursor != originalCursor && !setAttentionState(cursorKey, QString::number(nextCursor)))
+        return QJsonArray{};
     if (!m_db.commit()) return QJsonArray{};
     rollback.dismiss();
     if (!result.isEmpty()) qInfo() << "[Activity] share_intents_claimed=" << result.size();

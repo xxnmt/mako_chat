@@ -110,6 +110,14 @@ QString diagnostic(const Sink &s, const QString &message, const QMessageLogConte
         return result + " redacted chars=" + QString::number(message.size());
     if (!match.captured(2).isEmpty()) result += " mode=" + match.captured(2);
     const auto tail = message.mid(match.capturedEnd());
+    if (module=="Attention" && tail.startsWith("state_write_failed ")) {
+        static const QRegularExpression pattern(
+            R"(^state_write_failed (activity_share_recovery_cursor|current_activity|last_activity_result|last_switch_reason|last_start_at|last_wake_at|last_defer_reason|action_permissions) ([0-9]{1,8})(?: |$))");
+        const auto m=pattern.match(tail);
+        result+=" event=state_write_failed";
+        if (m.hasMatch()) result+=" state_key="+m.captured(1)+" sqlite_code="+m.captured(2);
+        return result;
+    }
     static const QSet<QString> events = [] { const auto list = QStringLiteral(
         "attempt result start finish finished response request committed deferred cancelled interrupted claimed "
         "unresolved db_failure update_failed uncovered protocol_rejection intent saved activity_created claim_rejected tick_drain interval contact_rejected contact_committed contact_commit_pending recovered reviewing "

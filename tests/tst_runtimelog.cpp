@@ -133,6 +133,8 @@ private slots:
         QVERIFY(RuntimeLog::applySettings(second,settings));
         qInfo().noquote()<<"[Review] attempt kind=concern ref=concern/128 version=2 run_id=PRIVATE_RUN";
         QVERIFY(RuntimeLog::applySettings(second,{{"logging",QJsonObject{{"wake_observation",false}}}}));
+        qWarning().noquote()<<"[Attention] state_write_failed activity_share_recovery_cursor 5 PRIVATE_SQL";
+        qWarning().noquote()<<"[Attention] state_write_failed PRIVATE_KEY 5 PRIVATE_SQL";
         qInfo().noquote()<<"[Review] attempt kind=concern ref=concern/888 version=1";
         RuntimeLog::stop();
         QString run;
@@ -149,6 +151,10 @@ private slots:
             QFile diag(root+"/diagnostic/logs_"+names.first().mid(6).chopped(6)+".txt");
             QVERIFY(diag.open(QIODevice::ReadOnly));
             const auto diagnostics=diag.readAll();
+            if (root==second) {
+                QVERIFY(diagnostics.contains("state_key=activity_share_recovery_cursor sqlite_code=5"));
+                QVERIFY(!diagnostics.contains("PRIVATE_KEY") && !diagnostics.contains("PRIVATE_SQL"));
+            }
             QStringList ids;
             for (const auto &line:bytes.split('\n')) {
                 if (line.isEmpty()) continue;
