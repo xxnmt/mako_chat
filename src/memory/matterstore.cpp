@@ -499,6 +499,11 @@ bool MemoryManager::commitObservation(qint64 source, const QJsonObject &proposal
         if (q.numRowsAffected()!=1) return abort("evidence_changed");
     }
     q.prepare("UPDATE cognitive_source SET outcome=?,last_error=NULL,input=CASE WHEN ?='no_change' "
+              // Private reviews recheck event identity and exact text at commit.
+              "AND NOT EXISTS(SELECT 1 FROM chat_history h WHERE h.cognitive_event=cognitive_source.event "
+              "AND h.subject='user' AND h.subject=cognitive_source.subject AND h.channel=cognitive_source.channel "
+              "AND h.session_id=cognitive_source.session AND h.user_input=cognitive_source.input "
+              "AND h.sensitive=0 AND h.turn_kind='reply' AND h.channel IN ('pet','qq_private')) "
               "AND NOT EXISTS(SELECT 1 FROM observation_history WHERE source=cognitive_source.id) THEN '' ELSE input END WHERE id=? AND outcome IS NULL");
     q.addBindValue(outcome);
     q.addBindValue(outcome);

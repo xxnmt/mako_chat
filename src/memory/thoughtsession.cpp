@@ -318,7 +318,7 @@ bool MemoryManager::appendWakeThought(qlonglong wake,int version,const QString &
         || ((mode=="hypothesis" || mode=="unknown") && !spec["uncertain"].toBool())
         || (mode=="unknown" && (!refs.isEmpty() || !prior.isEmpty())))
         return reject("invalid_basis");
-    QSet<QString> seen;
+    QSet<QString> seen, distinctSources;
     QJsonArray links;
     for (const auto &value : refs) {
         const auto ref=value.toString();
@@ -326,13 +326,17 @@ bool MemoryManager::appendWakeThought(qlonglong wake,int version,const QString &
         if (item["kind"]!="source" || item["digest"].toString().isEmpty())
             return reject("source_not_bound");
         const auto source=QString::number(item["id"].toInteger());
-        if (seen.contains(source)) return reject("duplicate_source");
+        // Each matter has its own revision and digest, but shares the same testimony.
+        const auto facet=source + "/" + item["matter"].toString();
+        if (seen.contains(facet)) return reject("duplicate_source");
         if (sourceDigest(m_db,item["id"].toInteger(),item["version"].toInt(),nullptr,
                          item["matter"].toString())!=item["digest"].toString())
             return reject("source_unavailable");
-        seen.insert(source);
+        seen.insert(facet);
+        distinctSources.insert(source);
         links.append(item);
     }
+    if (mode=="inductive" && distinctSources.size()<2) return reject("invalid_basis");
     if (!prior.isEmpty()) {
         const auto parent=visible[prior].toObject();
         const auto id=parent["id"].toInteger();

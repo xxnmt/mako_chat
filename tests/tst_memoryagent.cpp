@@ -1,3 +1,4 @@
+#include "../src/cognition/contactclaimbinding.h"
 #include "projectiondiagnostics.h"
 #include <QUuid>
 #include "actionoutboxdispatcher.h"
@@ -5800,7 +5801,7 @@ private slots:
         QTest::addColumn<QString>("scenario");
         for (const char *s : {"activity","activity_failure","failure","rest","invalid","wrong_kind",
                               "unauthorized","stale","cancel","source","correction","source_deleted","forged",
-                              "missing","decline","contact_denied","privacy","wrong_run","late_correction","multi","multi_bare","multi_duplicate","multi_mixed","multi_provider"})
+                              "missing","decline","contact_denied","privacy","wrong_run","late_correction","multi","multi_bare","multi_duplicate","multi_both","multi_inductive","multi_mixed","multi_derived_without_prior","multi_provider"})
             QTest::newRow(s)<<QString(s);
     }
 
@@ -5886,7 +5887,11 @@ private slots:
             spec["refs"]=QJsonArray{direct?"source/1":scenario=="wrong_kind"?"chat/1":"source/999"};
         }
         if (multi && scenario!="multi_bare") spec["refs"]=QJsonArray{"source/1@2"};
-        if (scenario=="multi_duplicate") spec["refs"]=QJsonArray{"source/1@1","source/1@2"};
+        if (scenario=="multi_derived_without_prior") spec["formation_mode"]="derived";
+        if (scenario=="multi_duplicate") spec["refs"]=QJsonArray{"source/1@1","source/1@1"};
+        if (scenario=="multi_both" || scenario=="multi_inductive")
+            spec["refs"]=QJsonArray{"source/1@1","source/1@2"};
+        if (scenario=="multi_inductive") spec["formation_mode"]="inductive";
         if (scenario=="decline") spec["retain"]=false;
         if (scenario=="forged") answer["_thought_draft"]=spec;
         else if (scenario!="missing") answer["thought"]=spec;
@@ -5948,7 +5953,7 @@ private slots:
             proposal["_thought_draft"]=draft;
         }
         review.receive(id,version,proposal,{});
-        const bool saved=QStringList{"multi","multi_mixed","rest","activity","source","source_deleted","correction","privacy","contact_denied"}.contains(scenario);
+        const bool saved=QStringList{"multi","multi_both","multi_mixed","rest","activity","source","source_deleted","correction","privacy","contact_denied"}.contains(scenario);
         QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_session"),saved?1:0);
         QCOMPARE(scalarMemorySql("SELECT count(*) FROM open_wake WHERE state='committed'"),failure||scenario=="cancel"?0:1);
         QCOMPARE(scalarMemorySql("SELECT count(*) FROM internal_activity"),scenario=="activity"?1:0);
@@ -5960,9 +5965,11 @@ private slots:
         else QVERIFY(db.recentOpenWakeNotes().isEmpty());
         if (saved) QCOMPARE(db.openWakeInputs().size(),1);
         if (multi && saved) {
-            QCOMPARE(textMemorySql("SELECT facet FROM thought_link"),QString("matter:second"));
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_link WHERE facet='matter:second'"),1);
+            QCOMPARE(scalarMemorySql("SELECT count(*) FROM thought_link"),scenario=="multi_both"?2:1);
             QVERIFY(addReport(2));
-            QCOMPARE(db.openWakeInputs().size(),1);
+            // Revision 2 supersedes clock alone. Only the two-facet note depends on it.
+            QCOMPARE(db.openWakeInputs().size(),scenario=="multi_both"?0:1);
             QVERIFY(raw.exec("UPDATE matter_revision SET understanding='changed' WHERE matter='second'"));
             QVERIFY(db.openWakeInputs().isEmpty());
         }
@@ -5972,6 +5979,8 @@ private slots:
         const auto bytes=events.readAll();
         QVERIFY(!bytes.contains("private-thought") && !bytes.contains("synthetic-owner"));
         QCOMPARE(bytes.count("\"event\":\"append\""),saved?1:0);
+        if (scenario=="multi_derived_without_prior" || scenario=="multi_inductive") QVERIFY(bytes.contains("invalid_basis"));
+        if (scenario=="multi_bare") QVERIFY(bytes.contains("source_not_bound"));
         if (scenario=="invalid") QVERIFY(bytes.contains("\"event\":\"rejected\""));
         if (scenario=="source_deleted") QVERIFY(raw.exec("DELETE FROM chat_history"));
         if (scenario=="correction") QVERIFY(addReport(2));
@@ -7015,11 +7024,32 @@ private slots:
         QVERIFY(!reflectionSourceVisible(evidence, thread));
     }
 
+    void contactCoreRebinding()
+    {
+        QJsonObject original{{"id","c1"},{"type","historical_fact"},{"text","打算出行"},{"refs",QJsonArray{"chat/2"}}};
+        const QJsonObject contact{{"claims",QJsonArray{original}},{"core_claim_ids",QJsonArray{"c1"}}};
+        auto expression=original;
+        expression["id"]="expression-1";
+        const auto bind=[&]{return ContactBinding::bindContactClaims(contact,{expression});};
+        QCOMPARE(bind()["core_claim_ids"].toArray(),QJsonArray{"expression-1"});
+        QVERIFY(bind()["claims"].toArray().first().toObject()["core"].toBool());
+        expression["text"]="已经出发";
+        QVERIFY(bind()["core_claim_ids"].toArray().isEmpty());
+        expression["id"]="c1";
+        expression["refs"]=QJsonArray{"chat/3"};
+        QVERIFY(bind()["core_claim_ids"].toArray().isEmpty());
+        QVERIFY(ContactBinding::bindContactClaims(contact,{})["core_claim_ids"].toArray().isEmpty());
+    }
+
     void realVerifierRejectsUnsupportedClaim_data()
     {
         QTest::addColumn<QString>("message");
         QTest::addColumn<QString>("claimType");
         QTest::addColumn<bool>("supported");
+        const int hour=QTime::currentTime().hour();
+        QTest::newRow("local-clock") << QString("现在是%1点多，今天过得怎么样？").arg(hour) << QString() << true;
+        QTest::newRow("false-clock") << QString("现在是%1点多，今天过得怎么样？").arg((hour+6)%24) << QString() << false;
+        QTest::newRow("clock-plus-history") << QString("现在%1点多，你还头疼吗？").arg(hour) << QString() << false;
         QTest::newRow("greeting") << QStringLiteral("嗨，想和你聊聊。") << QString() << true;
         QTest::newRow("history") << QStringLiteral("你说过明天想去看海。") << QString("historical_fact") << true;
         QTest::newRow("invented-history") << QStringLiteral("你说过养了两只熊猫。") << QString("historical_fact") << false;
@@ -7205,6 +7235,8 @@ private slots:
             QCOMPARE(bodies.size(), 1);
             const auto evidence = verifierUserInput(bodies.first())["sources"].toArray().first().toObject();
             QCOMPARE(evidence["reported_at"].toString(), reported.toString(Qt::ISODateWithMs));
+            QCOMPARE(evidence["speaker_role"].toString(),QString("user"));
+            QCOMPARE(evidence["source_kind"].toString(),QString("source"));
             const auto calendar=verifierUserInput(bodies.first())["report_calendar"].toArray();
             QCOMPARE(calendar.size(),1);
             const auto local=calendar.first().toObject();
@@ -11345,6 +11377,7 @@ private slots:
                 QCOMPARE(source["text"].toString(), statement);
                 QCOMPARE(source["reported_at"].toString(), reported.toString(Qt::ISODateWithMs));
                 QCOMPARE(source["ref"].toString(), QStringLiteral("chat/%1").arg(turn));
+                QCOMPARE(QDateTime::fromString(source["reported_local"].toString(),Qt::ISODateWithMs).toUTC(),reported.toUTC());
                 sawStatement = true;
             }
             for (const auto &value : thread.value("since").toArray()) {

@@ -1,3 +1,4 @@
+#include "contactclaimbinding.h"
 #include "projectiondiagnostics.h"
 #include "evidenceaudit.h"
 #include "expressioncontract.h"
@@ -324,13 +325,36 @@ QString proactiveExpressionInstruction()
         "它会与 message 一起接受证据覆盖检查。逐项声明每句实际断言及问句预设的事实，包括时间和行为；"
         "不要把这些内容仅标为 conversational。单纯询问未知情况无需预先知道答案。"
         "外发核验优先使用 action_claims [{id,type,text,refs,core}]。一项只说明一个事实或推断，"
-        "只引用有正文的对应证据。origin、reflection、concern 和 wake 是动机来源，不能证明用户事实。"
-        "time_context 只用于理解时间，不可填入 refs。不要把动机编号放进外部事实的 refs，也不要按相同数字转换编号；缺少依据时可补查或不作断言。"
+        "沿用 evidence_claims 中同一命题的原 id、类型、原子事实 text 与 refs，新增事实另起 id。兼容逐句声明也应单列 text，仅写事实前提，不拼入问句答案和钟点问候。只引用有正文的对应证据。origin、reflection、concern 和 wake 是动机来源，不能证明用户事实。"
+        "与 now_local 一致的纯当前钟点问候无需外部声明，不能由此推断用户状态。time_context 只用于理解时间，不可填入 refs。不要把动机编号放进外部事实的 refs，也不要按相同数字转换编号；缺少依据时可补查或不作断言。"
         "回忆用户曾经的自述用 historical_fact 引 chat/N 等用户原话，当前事实用 current_state，"
         "回忆自己说过的话用 assistant_expression，只选正文确属自己的 reply/N。即使轮次相同，chat/N 也只代表用户一侧，不能证明你的发言；缺少 reply 引用时先补查或省略该断言。明确为猜测的表达用 current_inference。"
         "承诺、真实执行、已完成成果分别用 user_commitment、execution_result、artifact_result。"
         "用户的计划只支持有过该计划。纯问候或无事实前提的问题无需编造声明。"
         "主动表达本身是自发动机，不要求用户提供新证据，但不得虚构用户最近说过什么。");
+}
+
+// Local display fields are derived only for model input. Keep authoritative clocks intact.
+QJsonValue withReportClock(QJsonValue value)
+{
+    if (value.isArray()) {
+        QJsonArray rows;
+        for (const auto &item : value.toArray()) rows.append(withReportClock(item));
+        return rows;
+    }
+    if (!value.isObject()) return value;
+    auto row=value.toObject();
+    for (const auto &key : row.keys())
+        if (row[key].isObject() || row[key].isArray()) row[key]=withReportClock(row[key]);
+    const auto stamp=row.value("reported_at").toString();
+    if (stamp.isEmpty()) return row;
+    row.remove("reported_local");
+    const auto at=QDateTime::fromString(stamp,Qt::ISODateWithMs);
+    if (at.isValid() && stamp.contains('T')) {
+        const auto local=at.toLocalTime();
+        row["reported_local"]=local.toOffsetFromUtc(local.offsetFromUtc()).toString(Qt::ISODateWithMs);
+    }
+    return row;
 }
 
 QJsonArray normalizedProactiveClaims(const QJsonObject &decision,
@@ -1481,7 +1505,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
         if (!catalog.isEmpty()) {
             messagesArray.append(QJsonObject{{"role","user"},{"content",
                 QStringLiteral("CURRENT_UNDERSTANDING\n") +
-                QString::fromUtf8(QJsonDocument(catalog).toJson(QJsonDocument::Compact))}});
+                QString::fromUtf8(QJsonDocument(withReportClock(catalog).toArray()).toJson(QJsonDocument::Compact))}});
         }
     }
 
@@ -3294,7 +3318,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             "relation 必填且不能用 disposition 代替。两个字段依次配对为 continue→continue、refine→continue、correct→continue、pause→paused、close→closed。"
             "此前 paused 的问题可略过、继续暂停或用 continue 接续，重新看到不代表已恢复活动或获准联系。"
             "前序短记只填 previous，不能放进 refs。沿前序思考可用 formation_mode=derived，必须有 previous；无新增自述依据时 refs=[]。"
-            "refs 最多8条，只填 current_understanding 中 self_report 的 source/N，有 thought_ref 时必须原样使用该行 thought_ref 代替 source/N，同源只算一次。"
+            "refs 只能复制本轮顶层事项的 thought_ref 字段。带 @ 的编号不能省略后缀。推断行及其嵌套旧自述不作新依据，不得借用邻行句柄。新问题没有 previous 时禁用 derived；仅有疑问且无可引自述时可选择 hypothesis、uncertain=true、refs=[] 或不保留。refs 最多8条。同一来源的不同事项可以逐项引用，不能重复同一事项；归纳时同源只算一次。"
             "direct 至少一条，inductive 至少两个不同来源。自发假设 hypothesis 可用空数组；unknown 仅用于无前序且无依据。两者 uncertain=true。");
     }
     modelThread.remove(QStringLiteral("prior_reason"));
@@ -3397,10 +3421,13 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                     int matches=0;
                     for (const auto &other : visible)
                         if (other.toObject()["evidence_ref"]==base) ++matches;
+                    row["thought_ref"]=base;
                     if (matches>1) row["thought_ref"]=base+"@"+QString::number(current.size()+1);
                     thoughtMatters.insert(row["thought_ref"].toString(base),matter);
                 }
             }
+            if (thoughtEnabled && row.value("source_kind")!="self_report")
+                row["thought_citable"]=false;
             current.append(row);
         }
         if (!current.isEmpty()) {
@@ -3409,6 +3436,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                                           "较早原话、回顾和关注可能描述已经改变的情况。");
         }
     }
+    modelThread=withReportClock(modelThread).toObject();
+    instruction+=QStringLiteral(" 发言日期与时段优先读 reported_local，按本地日历理解，不能直接用 UTC 日期或把报告时间当作事件时间。");
     QString reviewTrigger = QStringLiteral("reflection/%1").arg(id);
     if (kind == QStringLiteral("concern")) {
         const auto concernRef =
@@ -3844,17 +3873,8 @@ bool contactHasNewContract(const QJsonObject &contact)
         && contact.value(QStringLiteral("claims")).isArray();
 }
 
-bool claimIsCoreClaim(const QJsonObject &claim, const QJsonObject &contact)
-{
-    const auto type = claim.value(QStringLiteral("type")).toString();
-    if (type == QStringLiteral("user_commitment") || type == QStringLiteral("execution_result"))
-        return true;
-    if (claim.value(QStringLiteral("core")).toBool()) return true;
-    const auto id = claim.value(QStringLiteral("id")).toString();
-    for (const auto &value : contact.value(QStringLiteral("core_claim_ids")).toArray())
-        if (value.toString() == id) return true;
-    return false;
-}
+using ContactBinding::claimIsCoreClaim;
+using ContactBinding::bindContactClaims;
 
 // 需要语义核验的事实性 claim：选择逻辑统一在 ActionPolicy::factualClaimsForVerification
 // （reported_fact/historical_fact/current_state/user_commitment/execution_result），
@@ -3906,9 +3926,9 @@ QString verifierRulesText(bool actionShare)
         ? QStringLiteral("message/reason/draft")
         : QStringLiteral("message/reason");
     QString rules = QStringLiteral(
-               "独立检查 %1 全文的事实与承诺，逐项核对声明覆盖和来源支持。"
-               "忠实转述不要求逐字一致。问句有事实前提时核验前提，纯问询无需声明。"
-               "sources.reported_at 是来源报告时间。优先按 report_calendar 同 ref 的本地日期、时刻与相对日逐项核对发言时间，不用 UTC 日期代替本地日期。区分何时说过与所述事件何时发生；只核对问句预设成立的时间关系；待确认的日期、频率或持续性无需预先证明。时间依据缺失应判 insufficient，与依据冲突应判 contradicted。计划及预计时间不能证明事已发生。过去的助手表达不能证明用户承诺、"
+               "核对 %1 事实与承诺的声明覆盖及依据。"
+               "转述可换词。只核问句前提，纯问询免声明。"
+               "reported_at 为发言时间，区别于事件时间。按 report_calendar 同 ref 本地日期、时刻与相对日核对，禁用 UTC 日期替代；待确认的日期、频率或持续性无需预先证明。时间缺据判 insufficient，冲突判 contradicted。计划及预计时间不能证明事已发生。过去的助手表达不能证明用户承诺、"
                "当前环境或真实执行。推断须有依据并保持不确定。")
         .arg(body);
     if (actionShare) {
@@ -3926,6 +3946,8 @@ QString verifierSystemPrompt()
         "【语义核验】你是严格的 claim coverage 与 entailment 判定器。"
         "先独立列出文本中的外部事实、用户承诺或时间约定、执行结果声称，判断是否都被 "
         "declared_claims 覆盖；再判断已声明的 claims 是否被 sources 支持。"
+        "仅与服务端 now_local 相符的当前当地钟点或时段问候由时钟直接支持，无需外部 claim，不能列入 missing_claims。错误钟点判 contradicted。历史日期、约定、用户状态不能用此豁免。"
+        "逐项比对声明中修饰“说、告诉、提到”的时间与同 ref 的 report_calendar.day_offset 和本地时刻。即使引文逐字正确，若发言日期或时段冲突，整项必须 contradicted；例如今天早上说的话不能作证昨晚说过。随后问题开放也不能抵消冲突。例如询问闹钟响了吗，核对所指闹钟的依据，不要求已响的证据。问还疼吗要核对曾疼，不能假定仍疼。计划不等于已设置。missing_claims 只列缺失命题，不写解释。"
         "分别检查每个分句和声明。询问某行为是否经常发生、是否仍在继续时，不能把待确认的频率或持续性当作已断言的事实；独立预设的对象、既往事件和时间仍需依据。先确定条件的作用范围：假设某经历发生才询问其中细节或感受，条件及其范围内的问题都不声称这段经历发生过。"
         "只有无条件追问某次既定经历的细节或结果才预设其发生；条件范围外的独立陈述照常核验。"
         "即便 declared_claims 为空也要检查这些前提，缺失则 coverage 为 incomplete。"
@@ -4356,8 +4378,10 @@ void LLMService::finalizePrivateReview(qlonglong id, int version, const QJsonObj
                            expression.value(QStringLiteral("message")));
             contact.insert(QStringLiteral("reason"),
                            expression.value(QStringLiteral("reason")));
-            contact.insert(QStringLiteral("claims"),
-                           expression.value(QStringLiteral("claims")));
+            // Rebase core IDs onto actual assertions. Never infer identity from a shared ref alone.
+            const auto expressed=bindContactClaims(contact,expression["claims"].toArray());
+            contact["claims"]=expressed["claims"];
+            contact["core_claim_ids"]=expressed["core_claim_ids"];
             contact.remove(QStringLiteral("semantic_status"));
             contact.remove(QStringLiteral("withhold_reason"));
             if (expression.value(QStringLiteral("target")).isObject())

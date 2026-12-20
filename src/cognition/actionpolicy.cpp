@@ -1181,7 +1181,7 @@ QString ActionPolicy::validateMotivation(const QString &channel, const QString &
     return {};
 }
 
-QString ActionPolicy::refExcerpt(const QString &ref, int maxChars, QString &reportedAt) const
+QString ActionPolicy::refExcerpt(const QString &ref, int maxChars, QString &reportedAt, QString *speaker) const
 {
     reportedAt.clear();
     if (!m_memory || ref.isEmpty()) return {};
@@ -1205,13 +1205,23 @@ QString ActionPolicy::refExcerpt(const QString &ref, int maxChars, QString &repo
         row.addBindValue(turn);
         if (!row.exec() || !row.next()) return {};
         const auto input = row.value(0).toString();
-        if (!input.isEmpty()) reportedAt = row.value(2).toString();
+        if (speaker) *speaker=input.isEmpty() ? "assistant" : "user";
+        if (!input.isEmpty()) {
+            reportedAt = row.value(2).toString();
+            // Legacy chat timestamps are local wall time.
+            if (reportedAt.size()>10 && reportedAt.at(10)==' ') {
+                auto iso=reportedAt;
+                iso[10]='T';
+                const auto stamp=QDateTime::fromString(iso,Qt::ISODateWithMs);
+                if (stamp.isValid()) reportedAt=stamp.toUTC().toString(Qt::ISODateWithMs);
+            }
+        }
         return truncate(input.isEmpty() ? replyText(row.value(1).toString()) : input);
     }
     if (ref.startsWith(QStringLiteral("source/"))) {
         const auto id = ref.mid(QStringLiteral("source/").size()).section(':', 0, 0).toLongLong();
         QSqlQuery row(m_memory->m_db);
-        row.prepare("SELECT input,reported FROM cognitive_source WHERE id=?");
+        row.prepare("SELECT input,reported FROM cognitive_source WHERE id=? AND subject='user'");
         row.addBindValue(id);
         if (!row.exec() || !row.next()) return {};
         reportedAt = row.value(1).toString();
@@ -1300,6 +1310,7 @@ bool ActionPolicy::proposalEvidence(const QJsonArray &claims, QJsonArray *source
     QJsonArray evidence;
     for (auto ref = references.cbegin(); ref != references.cend(); ++ref) {
         QString excerpt;
+        QString speaker="assistant";
         QString reportedAt;
         if (ref.value() && ref.key().startsWith(QStringLiteral("chat/"))) {
             QSqlQuery row(m_memory->m_db);
@@ -1308,11 +1319,16 @@ bool ActionPolicy::proposalEvidence(const QJsonArray &claims, QJsonArray *source
             if (!row.exec() || !row.next()) return false;
             excerpt = replyText(row.value(0).toString());
         } else {
-            excerpt = refExcerpt(ref.key(), std::numeric_limits<int>::max(), reportedAt);
+            excerpt = refExcerpt(ref.key(), std::numeric_limits<int>::max(), reportedAt, &speaker);
         }
         if (excerpt.trimmed().isEmpty()) return false;
         QJsonObject source{{"ref", ref.key()}, {"text", excerpt}};
         if (!reportedAt.isEmpty()) source.insert("reported_at", reportedAt);
+        const auto family=ref.key().section('/',0,0);
+        if (family=="chat" || family=="source" || family=="reply") {
+            source["source_kind"]=family;
+            source["speaker_role"]=family=="source" ? QStringLiteral("user") : speaker;
+        }
         evidence.append(source);
     }
     *sources = evidence;

@@ -1048,6 +1048,24 @@ private slots:
         QCOMPARE(timeout.value(0).toInt(),567);
     }
 
+    void reflectionSurvivesNoChange()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        MemoryManager db(dir.filePath("no-change.db"));
+        RequestMeta meta;
+        meta.subject="user";
+        meta.eventId=meta.runId="r13b-preserve";
+        const auto turn=db.recordInput("synthetic review",meta,true);
+        QVERIFY(turn>0 && db.recordQuiet(turn,"close"));
+        const auto job=db.claimPrivateReflection(12,0);
+        QCOMPARE(job["id"].toInteger(),turn);
+        const auto source=db.pendingObservation()["source"].toInteger();
+        QVERIFY(source>0);
+        QVERIFY(db.commitObservation(source,{{"outcome","no_change"},{"changes",QJsonArray{}}}));
+        QCOMPARE(db.finishPrivateReflection(turn,job["version"].toInt(),"rest",{},{}).failure,QString());
+    }
+
     void reflectionCommitReportsFailureAndIsolatesContact()
     {
         ProactiveIdentityGuard config;
