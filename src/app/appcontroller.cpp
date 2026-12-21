@@ -672,10 +672,11 @@ void AppController::handleMakoReply(const QList<SentenceText> &sentences, const 
             if (!m_memoryManager->recordDelivery(QStringLiteral("reply"), utterance.deliveryEcho,
                                                  meta.channel, meta.sessionId, sentence.zhText)) {
                 qWarning() << "[Reply] delivery claim not recorded" << utterance.deliveryEcho;
+                continue;
             } else {
                 // 首发送前也占一次尝试：attempts 语义="已提交的发送次数"，
                 // 这样补发条件的 attempts<2 恰好等于"被明确拒绝后最多再补一次"。
-                m_memoryManager->recordDeliveryAttempt(QStringLiteral("reply"), utterance.deliveryEcho);
+                if (!m_memoryManager->recordDeliveryAttempt(QStringLiteral("reply"), utterance.deliveryEcho)) continue;
             }
             WakeObservation::delivery("reply_attempt",utterance.deliveryEcho,utterance.text);
             if (!m_qqChannel->sendUtterance(utterance)) {

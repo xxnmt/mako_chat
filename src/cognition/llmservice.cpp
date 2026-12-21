@@ -317,15 +317,15 @@ QString proactiveExpressionInstruction()
         "【主动交谈表达】这是同一个茉子的主动交谈入口，不是用户发来了一句话，也不是要复述回顾记录。"
         "上方给出的是服务端记录的交流意图、实际目标场景、近期交谈、自己的历史表达、"
         "当前认识、能力和可用证据。结合这些资料，像普通对话一样决定此刻是否开口。\n"
-        "conversation_action=reply 时才提供 sentences；close 表示意识到这件事不必再说，"
+        "reply 提供 sentences，close 可附结束语或沉默，"
         "defer 表示留到以后，两者都是合法终态。不得把“可以联系”理解成“必须联系”。\n"
         "不要只把意图摘要改写成通知，也不要用模板问候填充。表达要接住最近交谈和已经说过的话，"
         "发言的日期与话中事件的日期可能不同；重新提起时区分对方已答过的事实与此后未知的变化。回顾来源可能早于其后的交流；结合后来用户的态度、已交给渠道的表达，重新判断动机现在是否仍成立。具体事实、用户承诺、当前状态和执行结果仍按共享输出契约声明。"
         "可选 intent_reason 用一句不新增外部事实的话说明为什么此刻表达，"
         "它会与 message 一起接受证据覆盖检查。逐项声明每句实际断言及问句预设的事实，包括时间和行为；"
         "不要把这些内容仅标为 conversational。单纯询问未知情况无需预先知道答案。"
-        "外发核验优先使用 action_claims [{id,type,text,refs,core}]。一项只说明一个事实或推断，"
-        "沿用 evidence_claims 中同一命题的原 id、类型、原子事实 text 与 refs，新增事实另起 id。兼容逐句声明也应单列 text，仅写事实前提，不拼入问句答案和钟点问候。只引用有正文的对应证据。origin、reflection、concern 和 wake 是动机来源，不能证明用户事实。"
+        "外发只用 evidence_decision.claims [{sentence_index,relation,text,refs}]。当前没有用户输入，禁用 current_input。refs 必须逐字选自 available_refs 或后续工具明确返回的引用，不得加前缀、版本或说明。一项只说明一个事实或推断，"
+        "沿用 evidence_claims 中同一命题的类型、原子事实 text 与 refs，id 由服务端分配。逐句声明必须单列 text，仅写事实前提，不拼入问句答案和钟点问候。只引用有正文的对应证据。origin、reflection、concern 和 wake 是动机来源，不能证明用户事实。"
         "与 now_local 一致的纯当前钟点问候无需外部声明，不能由此推断用户状态。time_context 只用于理解时间，不可填入 refs。不要把动机编号放进外部事实的 refs，也不要按相同数字转换编号；缺少依据时可补查或不作断言。"
         "回忆用户曾经的自述用 historical_fact 引 chat/N 等用户原话，当前事实用 current_state，"
         "回忆自己说过的话用 assistant_expression，只选正文确属自己的 reply/N。即使轮次相同，chat/N 也只代表用户一侧，不能证明你的发言；缺少 reply 引用时先补查或省略该断言。明确为猜测的表达用 current_inference。"
@@ -451,19 +451,23 @@ QJsonArray normalizedProactiveClaims(const QJsonObject &decision,
     for (const auto &value : sentenceClaims.toArray()) {
         const auto declaration = value.toObject();
         auto relation = declaration.value("relation").toString();
-        if (relation == "conversational") continue;
         if (relation == "reported_fact") relation = QStringLiteral("historical_fact");
         const int index = declaration.value("sentence_index").toInt(-1);
         if (index < 0 || index >= sentences.size())
             return fail(QStringLiteral("invalid_expression_claim_index"));
+        if (relation == "conversational") continue;
         const auto sentence = sentences.at(index).toObject().value("zh_text").toString();
         QJsonObject claim{
-            {"id", QStringLiteral("expression-%1").arg(claims.size() + 1)},
+            {"id", QStringLiteral("expression-%1").arg(claims.size()+1)},
+            {"sentence_index",index},
             {"type", relation},
             {"text", declaration.value("text").toString(sentence)},
             {"refs", declaration.value("refs")},
             {"core", false}};
         if (!resolve(claim, claims.size())) return {};
+        const auto id=claim["id"].toString();
+        if (ids.contains(id)) return fail("duplicate_action_claim_id");
+        ids.insert(id);
         claims.append(claim);
     }
     return claims;
@@ -474,7 +478,8 @@ void registerActionEvidence(QJsonObject &evidence, const QJsonObject &row,
 {
     const auto ref = row.value(refKey).toString();
     if (!ref.isEmpty() && !row.value(textKey).toString().trimmed().isEmpty())
-        evidence.insert(ref, QJsonObject{});
+        if (!evidence.contains(ref))
+            evidence.insert(ref, QJsonObject{{"speaker_role",row.value("speaker_role")}});
 }
 
 // 认知快照消息：服务端事实分层，只读。前台与回顾共用同一条构造路径，
@@ -2162,7 +2167,7 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
         }
         if (!matters.isEmpty())
             messages.append(QJsonObject{{"role","system"},{"content",QStringLiteral("【CURRENT_UNDERSTANDING】\n")
-                + QString::fromUtf8(QJsonDocument(matters).toJson(QJsonDocument::Compact))}});
+                + QString::fromUtf8(QJsonDocument(withReportClock(matters).toArray()).toJson(QJsonDocument::Compact))}});
         const auto concerns = m_memoryManager->matchedConcerns(meta, {}, topic, 0, 2);
         if (shadowEnabled || actualEnabled) shadowConcerns = concerns;
         if (!concerns.isEmpty())
@@ -2347,7 +2352,23 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
         entry.insert("state_ref", QStringLiteral("activity_state/%1/%2").arg(ref.mid(9)).arg(version));
         evidence.insert(ref, entry);
     }
-    registerActionEvidence(evidence, intent.value("evidence").toObject(), "activity_ref", "draft");
+    // A draft alone carries no authority. Bind it to the current completed artifact
+    // even when it has aged out of the short recent-results list.
+    const auto supplied=intent["evidence"].toObject();
+    const auto ref=supplied["activity_ref"].toString();
+    if (privateMemory && intent["source_kind"]=="activity_share" && ref.startsWith("activity/")
+        && !supplied["draft"].toString().trimmed().isEmpty()) {
+        const auto current=m_memoryManager->activityForModel(ref,meta.channel,meta.sessionId,meta.subject,meta.longTermMemoryEnabled);
+        if (current["status"]=="completed" && current["artifact_version"].toInt()>0
+            && current["artifact_version"]==supplied["artifact_version"]
+            && !current["artifact_hash"].toString().isEmpty()
+            && current["artifact_hash"]==supplied["artifact_hash"] && current["draft"]==supplied["draft"]) {
+            auto entry=evidence.value(ref).toObject();
+            entry["artifact_version"]=current["artifact_version"];
+            entry["artifact_hash"]=current["artifact_hash"];
+            evidence[ref]=entry;
+        }
+    }
     // Only server-projected completed results may provide an artifact binding.
     for (const auto &v : capabilities["recent_activity_results"].toArray()) {
         if (!privateMemory) break;
@@ -2375,6 +2396,18 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
         }
         expressionIntent["evidence_claims"]=hints;
     }
+    expressionIntent["available_refs"]=QJsonArray::fromStringList(evidence.keys());
+    QJsonObject roles;
+    for (auto it=evidence.constBegin();it!=evidence.constEnd();++it) {
+        const auto entry=it.value().toObject();
+        QStringList uses;
+        if (entry["speaker_role"]=="user") uses<<"historical_fact";
+        if (entry["speaker_role"]=="assistant") uses<<"assistant_expression";
+        if (entry.contains("artifact_version")) uses<<"artifact_result";
+        if (entry.contains("state_ref")) uses<<"current_state";
+        if (!uses.isEmpty()) roles[it.key()]=QJsonArray::fromStringList(uses);
+    }
+    expressionIntent["reference_examples_by_handle"]=roles;
     expressionIntent.insert(QStringLiteral("request_id"), requestId);
     expressionIntent.insert(
         QStringLiteral("now_local"),
@@ -2644,7 +2677,7 @@ void LLMService::handleProactiveExpressionReply(QNetworkReply *reply, quint64 ge
         return;
     }
     if ((action == QStringLiteral("close") || action == QStringLiteral("defer"))
-        && parsed.first.isEmpty()) {
+        && decision["sentences"].isArray() && decision["sentences"].toArray().isEmpty()) {
         result.insert(QStringLiteral("state"), QStringLiteral("declined"));
         result.insert(QStringLiteral("message"), QString());
         result.insert(QStringLiteral("claims"), QJsonArray{});
@@ -2694,6 +2727,7 @@ void LLMService::handleProactiveExpressionReply(QNetworkReply *reply, quint64 ge
     }
     result.insert(QStringLiteral("state"), QStringLiteral("expressed"));
     result.insert(QStringLiteral("message"), spoken.join(QString()));
+    result["units"]=QJsonArray::fromStringList(spoken);
     result.insert(QStringLiteral("claims"), claims);
     const QString expressionReason =
         decision.value(QStringLiteral("intent_reason")).toString().trimmed();
@@ -3956,7 +3990,7 @@ QString verifierSystemPrompt()
         "不得要求答案的证据，不得列入 missing_claims。时间范围本身不证明事件发生。"
         "检验隐含前提：若事件未发生，可以直接作否定回答或条件不成立，提问仍成立，则不预设发生。"
         "若必须先纠正提问者才能回答（如无条件追问某次经历的具体细节），则核验其预设。"
-        "未声明的前提列入 missing_claims。除此仍要独立核验句中其他事实。"
+        "未声明的前提列入 missing_claims。“做完某事后最喜欢哪个”预设已做，缺证必须判 incomplete；有明确如果条件才不预设。"
         "若只有开放询问、条件提问或明确未知且无其他事实，输出 complete、missing_claims=[]、entailed，即使 sources 为空。"
         "只输出 JSON：{request_id:\"输入中的原值\",claim_coverage:complete|incomplete,"
         "missing_claims:[{type,text}]（type 取 historical_fact/current_state/user_commitment/execution_result/current_inference/assistant_expression/artifact_result），"
@@ -4374,6 +4408,7 @@ void LLMService::finalizePrivateReview(qlonglong id, int version, const QJsonObj
         const QString state = expression.value(QStringLiteral("state")).toString();
         QJsonObject contact = base.value(QStringLiteral("contact")).toObject();
         if (state == QStringLiteral("expressed")) {
+            contact["units"]=expression["units"];
             contact.insert(QStringLiteral("message"),
                            expression.value(QStringLiteral("message")));
             contact.insert(QStringLiteral("reason"),
@@ -4607,6 +4642,7 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
         return;
     }
     const QJsonObject payload{
+        {"units",contact.value("units")},
         {QStringLiteral("message"), contact.value(QStringLiteral("message"))},
         {QStringLiteral("reason"), contact.value(QStringLiteral("reason"))}};
     const QJsonObject identity = legacyVerifierIdentity(thread, id, version, payload,
@@ -4686,6 +4722,7 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
     registerVerifierRequest(inFlight);
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, requestId, actionKey, id, version, proposal, factual, binding,
+             proof=ActionPolicy::canonicalEvidenceDigest(declaredClaims,sources),
              inputChars, verifierTimer] {
         reply->deleteLater();
         InFlightVerifier info;
@@ -4750,6 +4787,7 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
                 return;
             }
             contact[QStringLiteral("semantic_status")] = semantic;
+            contact["_evidence"]=proof;
             auto updated = proposal;
             updated[QStringLiteral("contact")] = contact;
             // 服务端映射的终态写进 binding（state/semantic_status 由服务端决定）；
@@ -4758,6 +4796,8 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
             verifiedBinding.state = QStringLiteral("verified");
             verifiedBinding.semanticStatus = semantic;
             verifiedBinding.withholdReason.clear();
+            contact["_verified"]=verifiedBinding.toJson();
+            updated["contact"]=contact;
             updated[QStringLiteral("_verification_binding")] = verifiedBinding.toJson();
             emitPrivateReviewResult(id, version, updated, QString());
             return;
@@ -5315,7 +5355,7 @@ void LLMService::verifyOpenWakeContactProposal(qlonglong id, int version,
              QJsonObject{{QStringLiteral("channel"), channel},
                          {QStringLiteral("session_id"), session}}},
             {QStringLiteral("payload"),
-             QJsonObject{{QStringLiteral("message"), message},
+             QJsonObject{{"units",contact.value("units")},{QStringLiteral("message"), message},
                          {QStringLiteral("reason"), contact.value(QStringLiteral("reason"))},
                          {QStringLiteral("motivation"),
                           contact.value(QStringLiteral("motivation"))},

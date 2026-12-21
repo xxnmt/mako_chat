@@ -43,6 +43,7 @@ signals:
     void actionSettled(const QString &actionKey,const QString &outcome,const QJsonObject &payload);
 
 private:
+    void sendUnit(const QString &key,QJsonObject payload,int index);
     QString payloadText(const QJsonObject &payload) const;
     MemoryManager *m_memory = nullptr; // 非所有权
     std::function<bool(const Utterance &)> m_sender;

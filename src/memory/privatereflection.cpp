@@ -194,7 +194,16 @@ NewContractCheck checkNewContractContact(const MemoryManager *memory, const QStr
     auto *mutableMemory = const_cast<MemoryManager *>(memory);
     const ActionPolicy policy(mutableMemory);
     const auto motivation = contact.value(QStringLiteral("motivation")).toObject();
-    check.motivationJson = compactObject(motivation);
+    auto stored=motivation;
+    stored.remove("_verified");
+    if (contact.contains("_verified")) {
+        auto binding=contact["_verified"].toObject();
+        binding["units"]=contact.value("units");
+        binding["reason"]=contact["reason"];
+        binding["proof"]=contact["_evidence"];
+        stored["_verified"]=binding;
+    }
+    check.motivationJson = compactObject(stored);
     const auto claims = contact.value(QStringLiteral("claims")).toArray();
     check.claimsJson = compactArray(claims);
     QString reason = policy.validateMotivation(channel, session, turn, motivation);

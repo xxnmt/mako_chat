@@ -1377,10 +1377,15 @@ void PrivateReview::receiveProactiveExpressionResult(const QJsonObject &result)
             {QStringLiteral("refs"), QJsonArray{ref}},
             {QStringLiteral("core"), true}});
     }
-    const QJsonObject request = buildInternalShareRequest(
+    QJsonObject request = buildInternalShareRequest(
         store, pending.ref, pending.intent, pending.draft,
         result.value(QStringLiteral("message")).toString(),
         claims, pending.target);
+    if (!request.isEmpty() && result.contains("units")) {
+        auto body=request["payload"].toObject();
+        body["units"]=result["units"];
+        request["payload"]=body;
+    }
     if (request.isEmpty()) {
         store.markActivityShareIntentWithheld(
             pending.ref, pending.artifactVersion,

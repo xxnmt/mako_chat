@@ -73,6 +73,11 @@ void ActionOutboxDispatcher::pollOnce()
     Utterance utterance;
     utterance.channel=job.value(QStringLiteral("channel")).toString();
     utterance.sessionId=job.value(QStringLiteral("session")).toString();
+    const auto units=payload["units"].toArray();
+    if (utterance.channel==Channel::kQQPrivate && units.size()>1) {
+        sendUnit(actionKey,payload,0);
+        return;
+    }
     utterance.text=payloadText(payload);
     // 回执归一：一条 action 一个 echo，QQ/Pet 的回执都按 action_key 落库。
     utterance.deliveryEcho=actionKey;
@@ -164,10 +169,39 @@ bool ActionOutboxDispatcher::proactiveHistoryEligible(const QString &outcome,
     return false;
 }
 
+void ActionOutboxDispatcher::sendUnit(const QString &key,QJsonObject payload,int index)
+{
+    Utterance u;
+    u.channel=payload["channel"].toString();
+    u.sessionId=payload["session"].toString();
+    u.deliveryEcho=key+"#unit"+QString::number(index);
+    u.text=payload["units"].toArray().at(index).toString();
+    payload["index"]=index;
+    m_inflight.insert(u.deliveryEcho,payload);
+    if (!m_memory->validateOutboxActionBeforeSend(u.deliveryEcho,true)["ok"].toBool())
+        onSendResult(u.deliveryEcho,"withheld");
+    else if (!m_sender(u))
+        onSendResult(u.deliveryEcho,"rejected");
+}
+
 void ActionOutboxDispatcher::onSendResult(const QString &echo,const QString &outcome)
 {
     if (!m_memory || echo.isEmpty() || outcome.isEmpty()) return;
     const auto payload=m_inflight.take(echo);
+    if (echo.contains("#unit")) {
+        if (payload.isEmpty()) return;
+        const auto key=echo.section("#unit",0,0);
+        const auto status=outcome=="deferred"?QStringLiteral("withheld"):outcome;
+        if (!m_memory->settleOutboxAction(echo,status)) {
+            qWarning()<<"[Outbox] unit receipt not recorded"<<echo;
+            return;
+        }
+        const int next=payload["index"].toInt()+1;
+        if (status=="protocol_accepted" && next<payload["units"].toArray().size())
+            QTimer::singleShot(0,this,[this,key,payload,next]{sendUnit(key,payload,next);});
+        else emit actionSettled(key,status,payload);
+        return;
+    }
     if (outcome == QStringLiteral("deferred")) {
         const auto check = m_memory->validateOutboxActionBeforeSend(echo);
         if (m_memory->deferOutboxAction(echo, check.value(QStringLiteral("reason")).toString()))

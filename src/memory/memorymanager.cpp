@@ -1,3 +1,4 @@
+#include "replyprojection.h"
 #include "evidencetime.h"
 #include "mattersemantics.h"
 #include "memorymanager.h"
@@ -2135,6 +2136,8 @@ QList<HistoryTurn> MemoryManager::getHistoryTurn(int N, const QString &channel, 
         turn.id = query.value("id").toLongLong();
         turn.userInput = query.value("user_input").toString();
         turn.rawReply = query.value("raw_reply").toString();
+        if (channel==Channel::kQQPrivate || channel==Channel::kQQGroup)
+            turn.rawReply=confirmedReply(m_db,turn.id,turn.rawReply);
         turn.timestamp = query.value("timestamp").toDateTime();
         turn.state = query.value("turn_state").toString();
         turn.turnKind = query.value("turn_kind").toString();
@@ -10046,6 +10049,30 @@ struct OutboxSendBlock
 //   私聊渠道；来源版本/runId/scope/target、成果 artifact_ref/version/hash/share_intent、
 //   开关/权限/覆盖范围（ActionPolicy 确定性复核）；安静时段与共享额度。
 // legacy（reminder/reflection/thought）保留既有领域有效期语义，只做状态一致性复验。
+bool validUnits(const QJsonValue &units,const QString &message)
+{
+    if (units.isUndefined()) return true;
+    QString joined;
+    for (const auto &unit: units.toArray()) {
+        auto text=unit.toString();
+        if (text.trimmed().isEmpty() || text!=text.trimmed()) return false;
+        joined+=text;
+    }
+    return !joined.isEmpty() && joined==message;
+}
+
+bool validContactProof(MemoryManager &memory,const QJsonObject &proof,const QString &message,
+                       const QJsonArray &claims,const QString &channel,const QString &session)
+{
+    const QJsonObject body{{"units",proof.value("units")},{"message",message},{"reason",proof["reason"]}};
+    return proof["state"]=="verified" && proof["target_channel"]==channel && proof["target_session"]==session
+        && proof["action_context_epoch"].toInteger(-1)==memory.actionContextEpoch()
+        && validUnits(proof.value("units"),message)
+        && proof["payload_digest"]==ActionPolicy::canonicalProposalPayloadDigest(body,claims)
+        && !proof["proof"].toString().isEmpty()
+        && proof["proof"]==ActionPolicy(&memory).proposalEvidenceDigest(claims);
+}
+
 OutboxSendBlock outboxSendGuard(MemoryManager &memory,const QSqlDatabase &db,
                                 const QString &actionKey, bool atChannel = false)
 {
@@ -10107,7 +10134,20 @@ OutboxSendBlock outboxSendGuard(MemoryManager &memory,const QSqlDatabase &db,
             if (actionPayload.value(QStringLiteral("persona_revision")).toString() != currentPersona)
                 return stop(true, QStringLiteral("stale_persona"));
         }
-        if (!atChannel) return block;
+        const auto saved=QJsonDocument::fromJson(actionPayloadJson.toUtf8()).object();
+        const auto proof=saved["motivation"].toObject()["_verified"].toObject();
+        if (!proof.isEmpty()) {
+            const auto outgoing=QJsonDocument::fromJson(outboxPayloadJson.toUtf8()).object();
+            const auto text=outgoing["sentences"].toArray().first().toObject()["zh_text"].toString();
+            const auto options=ConfigManager::instance().getProactiveConfig();
+            if (!options.enabled || !options.targets.contains(qMakePair(channel,session))
+                || !ConfigManager::instance().getMemoryPolicyConfig().longTermMemoryEnabled
+                || outgoing["channel"]!=channel || outgoing["session"]!=session
+                || saved["sentences"]!=outgoing["sentences"] || proof["units"]!=outgoing["units"]
+                || !validContactProof(memory,proof,text,saved["claims"].toArray(),channel,session))
+                return stop(true,"legacy_binding_changed");
+        }
+        if (!atChannel && proof.isEmpty()) return block;
         if (!actionReminderAllowed(channel, session))
             return stop(true, QStringLiteral("legacy_target_not_allowed"));
         const auto parts = actionKey.split(QLatin1Char(':'));
@@ -10219,6 +10259,12 @@ OutboxSendBlock outboxSendGuard(MemoryManager &memory,const QSqlDatabase &db,
     };
     const QString actionText = payloadText(actionPayload);
     const QString outboxText = payloadText(outboxPayload);
+    const QJsonArray canonical{QJsonObject{{"zh_text",expectedText}}};
+    if (actionPayload["sentences"]!=canonical || outboxPayload["sentences"]!=canonical
+        || outboxPayload["channel"]!=channel || outboxPayload["session"]!=session
+        || outboxPayload["units"]!=payload["units"] || actionPayload["units"]!=payload["units"]
+        || !validUnits(payload.value("units"),expectedText))
+        return stop(true,"payload_mismatch");
     if (expectedText.isEmpty() || actionText != expectedText || outboxText != expectedText)
         return stop(true, QStringLiteral("payload_mismatch"));
     // 6) allow_contact：OpenWake contact 的独立授权撤回（enabled/长期记忆已在上面判过）。
@@ -10451,16 +10497,17 @@ QJsonObject MemoryManager::commitReflectionContactAction(qlonglong turn,int vers
     // 每日"现在联系"投递上限：与 claimReflectionContact 一致，按 delivery_ledger 的 contact 行计数。
     if (opts.contactDailyLimit > 0) {
         QSqlQuery used(m_db);
-        if (used.exec("SELECT count(*) FROM delivery_ledger WHERE kind='contact' "
+        if (!used.exec("SELECT count(*) FROM delivery_ledger WHERE kind='contact' "
                       "AND date(created_at,'localtime')=date('now','localtime') "
                       "AND state<>'withheld'")
-            && used.next() && used.value(0).toInt() >= opts.contactDailyLimit)
+            || !used.next()) return actionError("quota_read_failed");
+        if (used.value(0).toInt() >= opts.contactDailyLimit)
             return actionError(QStringLiteral("daily_limit"));
     }
 
     // 域校验：完全复用 claimReflectionContact 的领取条件（来源轮次/关注状态/版本/重试预算）。
     QSqlQuery q(m_db);
-    q.prepare("SELECT c.message,h.channel,h.session_id,s.input"+kActionContactSourceRows+
+    q.prepare("SELECT c.message,h.channel,h.session_id,s.input,c.motivation_json"+kActionContactSourceRows+
               "JOIN private_reflection r ON r.turn_id=h.id JOIN reflection_contact c ON c.turn_id=r.turn_id "
               "WHERE "+kActionContactEligible+" AND c.turn_id=? AND c.version=? AND r.version=c.version "
               "AND r.state='consider' AND (c.outcome='proposed' "
@@ -10473,6 +10520,7 @@ QJsonObject MemoryManager::commitReflectionContactAction(qlonglong turn,int vers
     const auto sourceChannel=q.value(1).toString();
     const auto sourceSession=q.value(2).toString();
     const auto sourceInput=q.value(3).toString();
+    const auto proof=QJsonDocument::fromJson(q.value(4).toByteArray()).object()["_verified"].toObject();
     q.finish();
 
     // 目标选择 + 可见性/敏感内容校验（与领取时同一套 MemoryReadPolicy 口径）。
@@ -10483,6 +10531,7 @@ QJsonObject MemoryManager::commitReflectionContactAction(qlonglong turn,int vers
         ActionTarget qqFallback;
         for (const auto &pair : opts.targets) {
             const QString channel=pair.first, session=pair.second;
+            if (!proof.isEmpty() && (proof["target_channel"]!=channel || proof["target_session"]!=session)) continue;
             const bool pet=channel==Channel::kPet && session==Channel::kDefaultSession;
             const bool qq=channel==Channel::kQQPrivate && config.isMasterQQ(session);
             if (!pet && !qq) continue;
@@ -10581,7 +10630,11 @@ QJsonObject MemoryManager::commitReflectionContactAction(qlonglong turn,int vers
         return actionError(QStringLiteral("claim_race"));
 
     // outbox 只带发送文本；cognitive_action 另带动机/claims 摘要供审计。
+    if (!proof.isEmpty() && (!ActionPolicy::isValidSemanticStatus(semanticStatus)
+        || !validContactProof(*this,proof,message,QJsonDocument::fromJson(claimsText.toUtf8()).array(),
+                              target.channel,target.session))) return actionError("verification_changed");
     const QString outboxPayloadJson=QString::fromUtf8(QJsonDocument(QJsonObject{
+        {"units",proof.value("units")},
         {QStringLiteral("sentences"),QJsonArray{QJsonObject{{QStringLiteral("zh_text"),message}}}},
         {QStringLiteral("channel"),target.channel},
         {QStringLiteral("session"),target.session}}).toJson(QJsonDocument::Compact));
@@ -10617,9 +10670,10 @@ QJsonObject MemoryManager::commitReflectionContactAction(qlonglong turn,int vers
                                 motivation.value(QStringLiteral("ref")).toString(),
                                 semanticStatus,contextRefsJson,outboxPayloadJson))
         return actionError(QStringLiteral("insert_failed"));
-    actionNoteDelivery(m_db,QStringLiteral("contact"),
+    if (!actionNoteDeliveryChecked(m_db,QStringLiteral("contact"),
                        QStringLiteral("reflection:%1:%2").arg(turn).arg(version),
-                       target.channel,target.session,message,QStringLiteral("claimed"),0);
+                       target.channel,target.session,message,QStringLiteral("claimed"),0))
+        return actionError("quota_write_failed");
     if (!m_db.commit()) return actionError(QStringLiteral("commit_failed"));
     rollback.dismiss();
     qInfo()<<"[Outbox] contact committed turn="<<turn<<"version="<<version
@@ -10861,11 +10915,19 @@ QJsonObject MemoryManager::claimOutbox(const QString &owner,int leaseSeconds)
 
 QJsonObject MemoryManager::validateOutboxActionBeforeSend(const QString &actionKey, bool atChannel)
 {
-    const QString key = actionKey.trimmed();
+    const QString key = actionKey.section("#unit",0,0).trimmed();
     QJsonObject result{{QStringLiteral("ok"),false},
                        {QStringLiteral("permanent"),false},
                        {QStringLiteral("reason"),QStringLiteral("db_error")}};
     if (!m_db.isOpen() || key.isEmpty()) return result;
+    if (actionKey!=key) {
+        QSqlQuery cursor(m_db);
+        cursor.prepare("SELECT json_array_length(payload_json,'$.accepted_units') FROM action_outbox "
+                       "WHERE action_key=? AND state='dispatching'");
+        cursor.addBindValue(key);
+        if (!cursor.exec() || !cursor.next() || actionKey!=key+"#unit"+QString::number(cursor.value(0).toInt()))
+            return result;
+    }
     if (!synchronizePersonaActionContext()) return result;
     const OutboxSendBlock block = outboxSendGuard(*this, m_db, key, atChannel);
     result[QStringLiteral("ok")] = !block.blocked;
@@ -10960,9 +11022,10 @@ bool MemoryManager::cancelOutboxAction(const QString &actionKey,const QString &r
     return true;
 }
 
-bool MemoryManager::settleOutboxAction(const QString &actionKey,const QString &outcome,
+bool MemoryManager::settleOutboxAction(const QString &echo,const QString &outcome,
                                        const QString &detail)
 {
+    const auto actionKey=echo.section("#unit",0,0);
     static const QSet<QString> outcomes{
         QStringLiteral("protocol_accepted"), QStringLiteral("handed_off"),
         QStringLiteral("rejected"), QStringLiteral("unknown"), QStringLiteral("withheld")};
@@ -10972,7 +11035,7 @@ bool MemoryManager::settleOutboxAction(const QString &actionKey,const QString &o
 
     QSqlQuery find(m_db);
     find.prepare("SELECT a.id,a.kind,a.channel,a.session_id,a.state,coalesce(a.last_outcome,''),"
-                 "o.id,o.attempts,o.channel,o.session_id FROM cognitive_action a "
+                 "o.id,o.attempts,o.channel,o.session_id,o.payload_json FROM cognitive_action a "
                  "JOIN action_outbox o ON o.action_id=a.id WHERE a.action_key=?");
     find.addBindValue(actionKey);
     if (!find.exec() || !find.next()) return false;
@@ -10985,6 +11048,9 @@ bool MemoryManager::settleOutboxAction(const QString &actionKey,const QString &o
     const auto outboxAttempts=find.value(7).toInt();
     const auto outboxChannel=find.value(8).toString();
     const auto outboxSession=find.value(9).toString();
+    auto envelope=QJsonDocument::fromJson(find.value(10).toByteArray()).object();
+    auto units=envelope["units"].toArray();
+    const bool multipart=channel==Channel::kQQPrivate && units.size()>1;
     find.finish();
 
     // 终态保护：unknown/withheld 冻结，绝不因迟到的重复回执再变；已协议接受的只允许同结果重复。
@@ -11048,11 +11114,41 @@ bool MemoryManager::settleOutboxAction(const QString &actionKey,const QString &o
     const bool withheld = outcome==QStringLiteral("withheld");
     const bool failed = outcome==QStringLiteral("rejected") || unknown;
 
+    if (multipart) {
+        auto receipts=envelope["accepted_units"].toArray();
+        const int index=receipts.size();
+        if (state!="dispatching" || index>=units.size() || echo!=actionKey+"#unit"+QString::number(index)
+            || outcome=="handed_off") return false;
+        if (accepted) {
+            const auto part=units.at(index).toString();
+            if (!writeProactiveHistoryLocked(channel,session,part,
+                    actionKey.startsWith("activity:")?"share":"contact",echo,nullptr)) return false;
+            receipts.append(echo);
+            envelope["accepted_units"]=receipts;
+            QSqlQuery advance(m_db);
+            advance.prepare("UPDATE action_outbox SET payload_json=?,lease_until=unixepoch()+600 "
+                            "WHERE action_id=? AND state='dispatching'");
+            advance.addBindValue(QString::fromUtf8(QJsonDocument(envelope).toJson(QJsonDocument::Compact)));
+            advance.addBindValue(actionId);
+            if (!advance.exec() || advance.numRowsAffected()!=1) return false;
+            if (receipts.size()<units.size()) {
+                if (!m_db.commit()) return false;
+                rollback.dismiss();
+                return true;
+            }
+        }
+    } else if (echo!=actionKey) return false;
+    if (!multipart && kind=="SpontaneousContact" && (outcome=="protocol_accepted"
+        || (channel==Channel::kPet && outcome=="handed_off"))) {
+        const auto text=envelope["sentences"].toArray().first().toObject()["zh_text"].toString();
+        if (!writeProactiveHistoryLocked(channel,session,text,"contact",actionKey.section(':',0,2),nullptr))
+            return false;
+    }
     QString outboxState;
     if (accepted) outboxState=QStringLiteral("dispatched");
     else if (unknown) outboxState=QStringLiteral("unknown");
     else if (withheld) outboxState=QStringLiteral("failed");
-    else outboxState = outboxAttempts<2 ? QStringLiteral("queued") : QStringLiteral("failed");
+    else outboxState = !multipart && outboxAttempts<2 ? QStringLiteral("queued") : QStringLiteral("failed");
     // action.state 只收敛到四个对外语义：handed_off（含协议接受）/rejected/unknown/withheld。
     const QString actionState = accepted ? QStringLiteral("handed_off") : outcome;
 
@@ -11066,15 +11162,22 @@ bool MemoryManager::settleOutboxAction(const QString &actionKey,const QString &o
 
     QSqlQuery outbox(m_db);
     outbox.prepare("UPDATE action_outbox SET state=?,last_error=?,lease_owner=NULL,lease_until=NULL,"
-                   "completed_at=CASE WHEN ? IN ('dispatched','unknown','failed') "
+                   "attempts=CASE WHEN ? THEN max(attempts,2) ELSE attempts END,completed_at=CASE WHEN ? IN ('dispatched','unknown','failed') "
                    "THEN unixepoch() ELSE completed_at END WHERE action_id=?");
     outbox.addBindValue(outboxState);
     outbox.addBindValue(detail.isEmpty() ? QVariant() : QVariant(detail));
+    outbox.addBindValue(multipart && !accepted);
     outbox.addBindValue(outboxState);
     outbox.addBindValue(actionId);
     if (!outbox.exec()) return false;
 
     if (!settleOutboxDomain(m_db,actionKey,kind,channel,session,outcome)) return false;
+    if (multipart && !accepted && !envelope["accepted_units"].toArray().isEmpty()) {
+        const bool legacy=kind=="SpontaneousContact";
+        if (!actionNoteDeliveryChecked(m_db,kind==kActionKindInternalShare?"share":"contact",
+                legacy?actionKey.section(':',0,2):actionKey,channel,session,QString(),
+                "partial_"+outcome,0)) return false;
+    }
     if (!m_db.commit()) return false;
     rollback.dismiss();
     qInfo()<<"[Outbox] settled key="<<actionKey<<"outcome="<<outcome
@@ -12140,6 +12243,11 @@ QJsonObject MemoryManager::commitVerifiedActionProposal(const QString &actionKey
             {QStringLiteral("draft"), draft}};
     }
 
+    if (payloadIn.contains("units")) {
+        if (!validUnits(payloadIn["units"],text)) return fail("invalid_units","payload_mismatch");
+        payload["units"]=payloadIn["units"];
+        outboxPayload["units"]=payloadIn["units"];
+    }
     // R12-2c-2/R12-2c-final-1：即将提交的 payload/claims 必须与"核验时的内容指纹"完全一致。
     // 两列分别保存 payloadDigest 和 evidenceDigest。内容在核验后
     // 被改写（含 claims 集合变化）就拒绝，绝不发送"核验的是 A、发送的是 B"。
@@ -12724,7 +12832,8 @@ bool MemoryManager::recordActionReceipt(const QString &actionKey, const QString 
     const bool eligibleNow = receiptHistoryEligible(dbOutcome, row.channel);
     if (row.historyProjected == 0 || (row.historyProjected == 2 && eligibleNow)) {
         if (eligibleNow) {
-            const QString text = receiptHistoryText(payload);
+            projectedNow = row.channel==Channel::kQQPrivate && payload["units"].toArray().size()>1;
+            const QString text = projectedNow ? QString() : receiptHistoryText(payload);
             if (!text.isEmpty()) {
                 bool created = false;
                 historyTurn = writeProactiveHistoryLocked(row.channel, row.session, text,

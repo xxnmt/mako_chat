@@ -1,3 +1,4 @@
+#include "../memory/replyprojection.h"
 #include <limits>
 #include "actionpolicy.h"
 #include "memoryreadpolicy.h"
@@ -201,7 +202,7 @@ public:
         const bool sensitive = row.value(4).toBool();
         const QString turnKind = row.value(5).toString();
         const QString userInput = row.value(6).toString();
-        const QString rawReply = row.value(7).toString();
+        const QString rawReply = confirmedReply(m_db,turn,row.value(7).toString());
         const QString turnState = row.value(8).toString();
         const QString subject = row.value(3).toString();
         // 注意：QSqlQuery::finish() 之后 value() 已失效，必须读完全部列再 finish。
@@ -705,7 +706,8 @@ RefEvidence readPurposeRef(const MemoryManager *memory, const QSqlDatabase &db, 
         }
         const auto sourceChannel = row.value(0).toString();
         const auto sourceSession = row.value(1).toString();
-        out.text = replyText(row.value(2).toString());
+        out.text = replyText(confirmedReply(db,turn,row.value(2).toString()));
+        if (out.text.isEmpty()) { out.reason="assistant_expression_not_found"; return out; }
         if (!visibleSession(sourceChannel, sourceSession, channel, session)
             || !MemoryReadPolicy{}.allows(sourceChannel, sourceSession, out.text)) {
             out.reason = QStringLiteral("invisible_ref");
@@ -1194,7 +1196,7 @@ QString ActionPolicy::refExcerpt(const QString &ref, int maxChars, QString &repo
         QSqlQuery row(m_memory->m_db);
         row.prepare("SELECT raw_reply FROM chat_history WHERE id=? AND sensitive=0 AND turn_state='handed_off'");
         row.addBindValue(ref.mid(6).toLongLong());
-        return row.exec() && row.next() ? truncate(replyText(row.value(0).toString())) : QString();
+        return row.exec() && row.next() ? truncate(replyText(confirmedReply(m_memory->m_db,ref.mid(6).toLongLong(),row.value(0).toString()))) : QString();
     }
     if (ref.startsWith(QStringLiteral("chat/"))) {
         const auto turn = ref.mid(5).section(':', 0, 0).toLongLong();
@@ -1915,6 +1917,14 @@ VerifierVerdict ActionPolicy::parseVerifierVerdict(const QJsonObject &response)
         if (!normalized.isEmpty()) verdict.coverageComplete = false;
     }
 
+    if (verdict.result == VerifierVerdict::Entailed) {
+        for (const auto &item : response["claim_checks"].toArray()) {
+            auto check=item.toObject();
+            if (check["result"]=="contradicted" || check["result"]=="insufficient"
+                || check["reason"]=="conflict" || check["reason"]=="unsupported")
+                return fail("schema_invalid");
+        }
+    }
     const QJsonValue reasonValue = response.value(QStringLiteral("reason_code"));
     if (!reasonValue.isUndefined() && !reasonValue.isNull()) {
         if (!reasonValue.isString()) return fail(QStringLiteral("schema_invalid"));
@@ -1958,6 +1968,7 @@ QString ActionPolicy::canonicalProposalPayloadDigest(const QJsonObject &payload,
         {QStringLiteral("reason"), payload.value(QStringLiteral("reason"))}};
     if (payload.contains(QStringLiteral("draft")))
         normalized.insert(QStringLiteral("draft"), payload.value(QStringLiteral("draft")));
+    if (payload.contains("units")) normalized["units"]=payload["units"];
     normalized.insert(QStringLiteral("claims"), claims);
     const QByteArray canonical = QJsonDocument(normalized).toJson(QJsonDocument::Compact);
     return QString::fromLatin1(

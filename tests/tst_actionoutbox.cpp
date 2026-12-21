@@ -142,7 +142,7 @@ public:
     // 安静时段缺省 00:00-00:00（不设），可传覆盖值验证 quiet 拦截；目标始终主人桌宠域。
     bool enableOpenWakeContact(bool allowContact, int contactDailyLimit = -1,
                                const QString &quietStart = QStringLiteral("00:00"),
-                               const QString &quietEnd = QStringLiteral("00:00"))
+                               const QString &quietEnd = QStringLiteral("00:00"), bool qq=false)
     {
         QJsonObject target{{"channel", Channel::kPet},
                            {"session_id", Channel::kDefaultSession}};
@@ -164,8 +164,13 @@ public:
                                    {"max_model_steps_per_wake", 3},
                                    {"max_per_day", 12},
                                    {"shared_budget_percent", 30}};
-        const QJsonObject root{{"proactive", proactive},
+        QJsonObject root{{"proactive", proactive},
                                {"cognition", QJsonObject{{"open_wake", openWake}}}};
+        if (qq) {
+            root["identity"]=QJsonObject{{"master",QJsonObject{{"qq",QJsonArray{"10001"}}}}};
+            proactive["targets"]=QJsonArray{QJsonObject{{"channel",Channel::kQQPrivate},{"session_id","10001"}}};
+            root["proactive"]=proactive;
+        }
         return ConfigManager::instance().writeConfigDocument(
             QStringLiteral("identity.json"),
             QJsonDocument(root).toJson(QJsonDocument::Compact), nullptr);
@@ -630,6 +635,128 @@ private slots:
 
     // 1. contact 合法提交后同时存在 cognitive_action/action_outbox/reflection_contact=dispatching；
     //    失败提交（无 basis / 无提醒）不产生任何行。
+    void contactQuotaRollback()
+    {
+        QTemporaryDir dir;
+        ProactiveIdentityGuard identity;
+        QVERIFY(identity.enableProactive());
+        const auto path = dir.filePath("rollback.db");
+        MemoryManager db(path);
+        const auto evidence = insertOwnerEvidenceTurn(db, QStringLiteral("明天想去看海"));
+        const auto turn = seedOpenConcern(db, actionMeta("atomic-a"), "想去看海", "看海",
+            contactNow("有新消息", "在吗", ownerEvidenceBasis(evidence)));
+        QVERIFY(turn > 0);
+        RawDb raw(path, "ledger-block");
+        QVERIFY(raw.open());
+        QVERIFY(raw.execPrepared("CREATE TRIGGER stop_quota BEFORE INSERT ON delivery_ledger "
+                                 "BEGIN SELECT RAISE(IGNORE); END", {}));
+        QVERIFY(ActionCommitter(&db).commitReflectionContact(turn,1).contains("error"));
+        QCOMPARE(raw.scalar("SELECT count(*) FROM action_outbox").toInt(),0);
+        QCOMPARE(raw.scalar("SELECT outcome FROM reflection_contact").toString(),QString("proposed"));
+    }
+
+    void unitReceipts_data()
+    {
+        QTest::addColumn<int>("n");
+        QTest::addColumn<QString>("last");
+        QTest::newRow("restart")<<3<<QString("restart");
+        QTest::newRow("two")<<2<<QString("protocol_accepted");
+        QTest::newRow("five")<<5<<QString("protocol_accepted");
+        QTest::newRow("partial")<<3<<QString("rejected");
+        QTest::newRow("lost")<<2<<QString("unknown");
+    }
+
+    void unitReceipts()
+    {
+        QFETCH(int,n);
+        QFETCH(QString,last);
+        QTemporaryDir dir;
+        ProactiveIdentityGuard identity;
+        QVERIFY(identity.enableOpenWakeContact(true,1,"00:00","00:00",true));
+        auto &config=ConfigManager::instance();
+        QFile settings(QDir(config.getConfigDirPath()).filePath("setting.json"));
+        const bool existed=settings.open(QIODevice::ReadOnly);
+        const auto original=existed?settings.readAll():QByteArray("{}");
+        settings.close();
+        const auto restore=qScopeGuard([&]{
+            config.writeConfigDocument("setting.json",original,nullptr);
+            if (!existed) settings.remove();
+        });
+        QVERIFY(config.writeConfigDocument("setting.json",
+            R"({"memory":{"owner_cross_channel_private":true}})",nullptr));
+        const auto path=dir.filePath("units.db");
+        QString key;
+        {
+        MemoryManager db(path);
+        const auto run=QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto wake=seedOpenWakeRow(path,"unit",run);
+        QStringList parts;
+        for(int i=0;i<n;++i) parts<<QString("嗨%1。").arg(i);
+        auto proposal=wakeContactProposal(wake,1,run,parts.join(""),0,Channel::kQQPrivate,"10001");
+        auto body=proposal["payload"].toObject();
+        body["units"]=QJsonArray::fromStringList(parts);
+        proposal["payload"]=body;
+        key=persistVerifiedProposal(db,proposal);
+        QVERIFY(!key.isEmpty());
+        auto result=ActionCommitter(&db).commitOpenWakeContact(key);
+        QVERIFY2(!result.contains("error"),qPrintable(result["error"].toString()));
+        RawDb raw(path,"unit-results");
+        QVERIFY(raw.open());
+        ActionOutboxDispatcher dispatch(&db);
+        QList<Utterance> sent;
+        dispatch.setSender([&](const Utterance &u){sent.append(u);return true;});
+        dispatch.pollOnce();
+        dispatch.onSendResult(key+"#unit1","protocol_accepted");
+        for(int i=0;i<n;++i) {
+            QTRY_COMPARE_WITH_TIMEOUT(sent.size(),i+1,1000);
+            if (last=="restart" && i==1) break;
+            QCOMPARE(sent.last().text,parts[i]);
+            const auto echo=sent.last().deliveryEcho;
+            QCOMPARE(echo,key+"#unit"+QString::number(i));
+            dispatch.onSendResult(echo,i==n-1?last:QString("protocol_accepted"));
+            dispatch.onSendResult(echo,"protocol_accepted");
+        }
+        dispatch.pollOnce();
+        QCOMPARE(sent.size(),last=="restart"?2:n);
+        }
+        MemoryManager reopened(path);
+        RawDb raw(path,"unit-reopen");
+        QVERIFY(raw.open());
+        if (last=="restart") {
+            QVERIFY(raw.execPrepared("UPDATE action_outbox SET lease_until=1",{}));
+            QCOMPARE(reopened.recoverStaleOutbox(0),1);
+            QCOMPARE(reopened.recoverStaleOutbox(0),0);
+            QCOMPARE(raw.scalar("SELECT count(*) FROM chat_history WHERE turn_kind='proactive'").toInt(),1);
+            QCOMPARE(raw.scalar("SELECT state FROM action_outbox").toString(),QString("unknown"));
+            QVERIFY(reopened.claimOutbox("restart",60).isEmpty());
+            return;
+        }
+        reopened.reconcileActionReceipts();
+        reopened.reconcileActionReceipts();
+        QVERIFY(reopened.claimOutbox("restart",60).isEmpty());
+        QCOMPARE(raw.scalar("SELECT count(*) FROM delivery_ledger WHERE kind='contact'").toInt(),1);
+        QCOMPARE(raw.scalar("SELECT count(*) FROM chat_history WHERE turn_kind='proactive'").toInt(),
+                 last=="protocol_accepted"?n:n-1);
+        QCOMPARE(raw.scalar("SELECT last_outcome FROM cognitive_action").toString(),last);
+    }
+
+    void sentenceTamper()
+    {
+        QTemporaryDir dir;
+        ProactiveIdentityGuard identity;
+        QVERIFY(identity.enableOpenWakeContact(true));
+        const auto path = dir.filePath("tamper.db");
+        MemoryManager db(path);
+        const auto key = seedCommittedWakeContact(db,path,"tamper","在忙吗？");
+        QVERIFY(!key.isEmpty());
+        RawDb raw(path,"tamper-check");
+        QVERIFY(raw.open());
+        QVERIFY(raw.execPrepared("UPDATE action_outbox SET payload_json=json_set(payload_json,"
+                                 "'$.sentences[0].zh_text','tampered') WHERE action_key=?", {key}));
+        QVERIFY(!db.validateOutboxActionBeforeSend(key,true)["ok"].toBool());
+        QVERIFY(db.claimOutbox("test",60).isEmpty());
+    }
+
     void commitIsAtomicWithOutbox()
     {
         QTemporaryDir dir;
