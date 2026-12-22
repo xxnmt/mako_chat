@@ -39,6 +39,7 @@
 #include "memorysourcepolicy.h"
 #include "memoryagent.h"
 #include "memoryrecalltool.h"
+#include "privatethinkinglog.h"
 #include "debuglog.h"
 
 namespace {
@@ -66,8 +67,33 @@ void traceModelRequest(QNetworkReply *reply,const char *entry,const QJsonObject 
     });
 }
 
+QString thinkingChannelLabel(const QString &channel)
+{
+    if (channel == Channel::kPet) return QStringLiteral("桌宠");
+    if (channel == Channel::kQQPrivate) return QStringLiteral("QQ私聊");
+    if (channel == Channel::kQQGroup) return QStringLiteral("QQ群聊");
+    if (channel == Channel::kQZone) return QStringLiteral("QQ空间");
+    return channel;
+}
+
+void recordThinkingRequest(QNetworkReply *reply,
+                           const PrivateThinkingLog::CallMeta &meta,
+                           const QJsonObject &body)
+{
+    const QString token = PrivateThinkingLog::beginCall(reply, meta, body);
+    if (token.isEmpty()) return;
+    QObject::connect(reply, &QNetworkReply::finished, reply, [reply, token] {
+        PrivateThinkingLog::recordTransport(
+            token,
+            reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(),
+            int(reply->error()),
+            reply->errorString());
+    });
+}
+
 void traceModelResponse(QNetworkReply *reply,const QJsonObject &envelope)
 {
+    PrivateThinkingLog::finishCall(reply, envelope);
     if (!WakeObservation::enabled() || !WakeObservation::detail::runtimeSession.load()) return;
     const auto token=reply->property("makoTrace").toString();
     if (token.isEmpty()) return;
@@ -1922,6 +1948,20 @@ void LLMService::sendChatRequest(const QJsonArray &messages,
     emit chatRequestPrepared(rootObj);
     auto *reply = m_networkManager->post(request, QJsonDocument(rootObj).toJson());
     traceModelRequest(reply,"reply",rootObj,{},m_run.meta.runId);
+    if (PrivateThinkingLog::enabled()) {
+        PrivateThinkingLog::CallMeta meta;
+        meta.entry = QStringLiteral("reply");
+        const QString who = m_run.meta.speaker.trimmed().isEmpty()
+            ? QStringLiteral("用户")
+            : QStringLiteral("用户（%1）").arg(m_run.meta.speaker.trimmed());
+        const QString ch = thinkingChannelLabel(m_run.meta.channel);
+        meta.trigger = ch.isEmpty() ? who : QStringLiteral("%1 · %2").arg(who, ch);
+        meta.inputSummary = m_run.input;
+        meta.channel = m_run.meta.channel;
+        meta.round = m_toolRound;
+        meta.background = false;
+        recordThinkingRequest(reply, meta, rootObj);
+    }
     ++m_modelRequestCount;
     if (!m_run.consultedKeys.isEmpty()) m_consultationReply = reply;
     reply->setProperty("runId", m_run.meta.runId);
@@ -2467,6 +2507,21 @@ void LLMService::sendProactiveExpressionRequest()
     auto *reply = m_extractManager->post(
         request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     traceModelRequest(reply,"expression",body,{},m_proactiveExpression->requestId);
+    if (PrivateThinkingLog::enabled()) {
+        PrivateThinkingLog::CallMeta meta;
+        meta.entry = QStringLiteral("expression");
+        const QString originRef = m_proactiveExpression->intent.value(QStringLiteral("origin")).toObject()
+            .value(QStringLiteral("ref")).toString();
+        const QString targetCh = thinkingChannelLabel(
+            m_proactiveExpression->intent.value(QStringLiteral("target")).toObject()
+                .value(QStringLiteral("channel")).toString());
+        QString detail = originRef.isEmpty() ? QStringLiteral("主动会话") : originRef;
+        if (!targetCh.isEmpty()) detail += QStringLiteral(" · ") + targetCh;
+        meta.trigger = QStringLiteral("主动表达（%1）").arg(detail);
+        meta.round = m_proactiveExpression->round;
+        meta.background = false;
+        recordThinkingRequest(reply, meta, body);
+    }
     ++m_modelRequestCount;
     m_proactiveExpressionReply = reply;
     connect(reply, &QNetworkReply::finished, this,
@@ -3759,6 +3814,19 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     }
     auto *reply = m_extractManager->post(req,payload);
     traceModelRequest(reply,"review",body,observationId,thread["origin"].toObject()["run_id"].toString(),kind,id,version);
+    if (PrivateThinkingLog::enabled()) {
+        PrivateThinkingLog::CallMeta meta;
+        meta.entry = QStringLiteral("review");
+        const QString label = kind == QStringLiteral("open_wake") ? QStringLiteral("OpenWake（wake/%1 v%2）").arg(id).arg(version)
+            : kind == QStringLiteral("activity") ? QStringLiteral("私下活动（activity/%1 v%2）").arg(id).arg(version)
+            : kind == QStringLiteral("concern") ? QStringLiteral("关注回顾（concern/%1 v%2）").arg(id).arg(version)
+            : kind == QStringLiteral("reflection") ? QStringLiteral("私下反思（reflection/%1 v%2）").arg(id).arg(version)
+            : QStringLiteral("内部回顾（%1/%2 v%3）").arg(kind).arg(id).arg(version);
+        meta.trigger = label;
+        meta.traceId = QStringLiteral("%1:%2:%3").arg(kind == QStringLiteral("open_wake") ? QStringLiteral("wake") : kind).arg(id).arg(version);
+        meta.background = false;
+        recordThinkingRequest(reply, meta, body);
+    }
     ++m_modelRequestCount;
     m_privateReviewReply = reply;
     connect(reply,&QNetworkReply::finished,this,
@@ -4712,6 +4780,13 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
     const auto traceBody=verifierRequestBody(inputText);
     auto *reply = m_extractManager->post(request,QJsonDocument(traceBody).toJson(QJsonDocument::Compact));
     traceModelRequest(reply,"verifier",traceBody,{},requestId);
+    if (PrivateThinkingLog::enabledFor(true)) {
+        PrivateThinkingLog::CallMeta meta;
+        meta.entry = QStringLiteral("verifier");
+        meta.trigger = QStringLiteral("后台语义核验（%1）").arg(actionKey);
+        meta.background = true;
+        recordThinkingRequest(reply, meta, traceBody);
+    }
     ++m_modelRequestCount;
     InFlightVerifier inFlight;
     inFlight.reply = reply;
@@ -5203,6 +5278,13 @@ void LLMService::verifyActionProposalSemantics(const QJsonObject &request,
     const auto traceBody=verifierRequestBody(inputText);
     auto *reply = m_extractManager->post(networkRequest,QJsonDocument(traceBody).toJson(QJsonDocument::Compact));
     traceModelRequest(reply,"verifier",traceBody,{},requestId);
+    if (PrivateThinkingLog::enabledFor(true)) {
+        PrivateThinkingLog::CallMeta meta;
+        meta.entry = QStringLiteral("verifier");
+        meta.trigger = QStringLiteral("后台语义核验（%1）").arg(actionKey);
+        meta.background = true;
+        recordThinkingRequest(reply, meta, traceBody);
+    }
     ++m_modelRequestCount;
     InFlightVerifier inFlight;
     inFlight.reply = reply;
@@ -5489,6 +5571,13 @@ void LLMService::proposeObservation(const QJsonObject &job, const QJsonArray &hi
     m_observationActive = true;
     auto *reply = m_extractManager->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     traceModelRequest(reply,"cognition",body);
+    if (PrivateThinkingLog::enabledFor(true)) {
+        PrivateThinkingLog::CallMeta meta;
+        meta.entry = QStringLiteral("cognition");
+        meta.trigger = QStringLiteral("后台认知抽取（source/%1）").arg(source);
+        meta.background = true;
+        recordThinkingRequest(reply, meta, body);
+    }
     ++m_modelRequestCount;
     QPointer<MemoryManager> store(m_memoryManager);
     connect(reply, &QNetworkReply::finished, this, [this, reply, store, run, source, timer, channel, session, job, history, searchTerms, candidates, recovery] {
@@ -5848,6 +5937,16 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
 
     QNetworkReply *reply = m_extractManager->post(request, postData);
     traceModelRequest(reply,"extract",rootObj);
+    if (PrivateThinkingLog::enabledFor(true)) {
+        PrivateThinkingLog::CallMeta thinkingMeta;
+        thinkingMeta.entry = QStringLiteral("extract");
+        const QString ch = thinkingChannelLabel(meta.channel);
+        thinkingMeta.trigger = ch.isEmpty()
+            ? QStringLiteral("后台长期记忆抽取")
+            : QStringLiteral("后台长期记忆抽取（%1）").arg(ch);
+        thinkingMeta.background = true;
+        recordThinkingRequest(reply, thinkingMeta, rootObj);
+    }
     ++m_modelRequestCount;
 
     QPointer<LLMService> self(this);
@@ -6011,6 +6110,13 @@ void LLMService::summarizeInteractionAsync(qlonglong interactionId,
     QNetworkReply *reply = m_interactionManager->post(
         request, QJsonDocument(rootObj).toJson());
     traceModelRequest(reply,"interaction",rootObj);
+    if (PrivateThinkingLog::enabledFor(true)) {
+        PrivateThinkingLog::CallMeta meta;
+        meta.entry = QStringLiteral("interaction");
+        meta.trigger = QStringLiteral("后台群聊摘要（interaction/%1）").arg(interactionId);
+        meta.background = true;
+        recordThinkingRequest(reply, meta, rootObj);
+    }
     QPointer<LLMService> self(this);
     connect(reply, &QNetworkReply::finished, this,
             [this, self, reply, interactionId, labelToPerson, labelToDisplay,

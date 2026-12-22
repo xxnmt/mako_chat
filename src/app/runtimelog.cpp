@@ -19,6 +19,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include "wakeobservation.h"
+#include "privatethinkinglog.h"
 #include <QUuid>
 #include <cstdio>
 #include <memory>
@@ -67,6 +68,7 @@ bool openFile(Sink &s, const QString &directory, bool separate, QDate date, QStr
     s.file = std::move(file);
     s.directory = directory;
     WakeObservation::detail::recorder().configureRun(directory,s.sessionName,s.salt);
+    PrivateThinkingLog::detail::recorder().configureRun(directory,s.sessionName,separate);
     s.date = date;
     s.separate = separate;
     return true;
@@ -333,9 +335,12 @@ bool RuntimeLog::configure(const QString &directory, bool separateRuns, QString 
 bool RuntimeLog::applySettings(const QString &directory, const QJsonObject &settings, QString *error)
 {
     auto &s=sink();
-    WakeObservation::configured.store((!settings["logging"].toObject().contains("wake_observation") || settings["logging"].toObject().value("wake_observation").toBool()));
+    const auto loggingObj=settings["logging"].toObject();
+    WakeObservation::configured.store((!loggingObj.contains("wake_observation") || loggingObj.value("wake_observation").toBool()));
     const bool full=settings["memory"].toObject()["debug_full_logs"].toBool(false);
-    const bool separate=settings["logging"].toObject()["separate_runs"].toBool(true);
+    const bool separate=loggingObj["separate_runs"].toBool(true);
+    const bool thinkingOn=loggingObj.value("private_thinking").toBool(false);
+    const bool thinkingBg=loggingObj.value("private_thinking_background").toBool(false);
     const auto api=settings["api"].toObject();
     const auto envName=settings["memory"].toObject()["retrieval"].toObject()["embedding_api_key_env"]
         .toString("DASHSCOPE_API_KEY").toLocal8Bit();
@@ -347,11 +352,14 @@ bool RuntimeLog::applySettings(const QString &directory, const QJsonObject &sett
             if (!secret.isEmpty() && !s.secrets.contains(secret)) s.secrets.append(secret);
         }
         WakeObservation::detail::recorder().configurePrivate(
-            (!settings["logging"].toObject().contains("private_trace") || settings["logging"].toObject().value("private_trace").toBool())
+            (!loggingObj.contains("private_trace") || loggingObj.value("private_trace").toBool())
             && qEnvironmentVariableIsEmpty("MAKO_WAKE_OBSERVE_PATH"),s.secrets);
+        const QString cleanDir=QDir::cleanPath(QDir(directory).absolutePath());
+        PrivateThinkingLog::detail::recorder().configureRun(cleanDir,s.sessionName,separate);
+        PrivateThinkingLog::detail::recorder().configure(thinkingOn,thinkingBg,s.secrets);
         s.privateEnabled=full;
         if (!full) s.raw.reset();
-        if (s.file && QDir::cleanPath(QDir(directory).absolutePath())==s.directory
+        if (s.file && cleanDir==s.directory
             && s.separate==separate && bool(s.raw)==full) return true;
         if (!openFile(s,QDir(directory).absolutePath(),separate,QDate::currentDate(),error)) {
             s.raw.reset();
@@ -427,16 +435,23 @@ QString RuntimeLog::overview()
     auto &s=sink();
     QMutexLocker lock(&s.mutex);
     const auto stats=WakeObservation::stats();
+    const auto thinking=PrivateThinkingLog::stats();
     const auto brief=[](const QJsonObject &v) {
         return QStringLiteral("写入 %1 行，丢弃 %2，写入失败 %3，序列化失败 %4，启动失败 %5")
             .arg(v["written"].toInteger()).arg(v["dropped"].toInteger()).arg(v["write_failed"].toInteger())
             .arg(v["serialize_failed"].toInteger()).arg(v["thread_start_failed"].toInteger());
     };
-    return QStringLiteral("版本 %1 · %2 · Qt %3\n文本日志   脱敏 %4   私人 %5\n运行追踪   %6    %7\n私人追踪   %8    %9")
+    const QString thinkingBrief = QStringLiteral("写入 %1 条，丢弃 %2，写入失败 %3，启动失败 %4")
+        .arg(thinking["written"].toInteger()).arg(thinking["dropped"].toInteger())
+        .arg(thinking["write_failed"].toInteger()).arg(thinking["thread_start_failed"].toInteger());
+    const QString thinkingState = PrivateThinkingLog::enabled()
+        ? (PrivateThinkingLog::includeBackground() ? QStringLiteral("开（含后台）") : QStringLiteral("开"))
+        : QStringLiteral("关");
+    return QStringLiteral("版本 %1 · %2 · Qt %3\n文本日志   脱敏 %4   私人 %5\n运行追踪   %6    %7\n私人追踪   %8    %9\n思考日志   %10    %11")
         .arg(QStringLiteral(MAKO_BUILD_GIT_SHA).left(12),QStringLiteral(MAKO_BUILD_WORKTREE),qVersion(),
              s.file ? "开" : "关",s.raw ? "开" : "关",WakeObservation::enabled() ? "开" : "关",
              brief(stats),WakeObservation::enabled() && WakeObservation::detail::privateEnabled.load() ? "开" : "关",
-             brief(stats["private"].toObject()));
+             brief(stats["private"].toObject()),thinkingState,thinkingBrief);
 }
 
 void RuntimeLog::stop()
@@ -446,6 +461,7 @@ void RuntimeLog::stop()
     qInstallMessageHandler(s.previous);
     WakeObservation::detail::recorder().configurePrivate(false,{});
     WakeObservation::detail::recorder().stop();
+    PrivateThinkingLog::detail::recorder().stop();
     s.file.reset();
     s.raw.reset();
     s.secrets.clear();

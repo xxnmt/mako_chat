@@ -238,6 +238,15 @@ private slots:
         QVERIFY(copy->isEnabled());
         trace->setChecked(false);
         QVERIFY(!copy->isEnabled());
+        auto *thinking = root->findChild<QCheckBox *>("logging.private_thinking");
+        auto *thinkingBg = root->findChild<QCheckBox *>("logging.private_thinking_background");
+        QVERIFY(thinking && thinkingBg && !thinking->isChecked() && !thinkingBg->isChecked());
+        QVERIFY(thinking->isEnabled());
+        QVERIFY(!thinkingBg->isEnabled());
+        thinking->setChecked(true);
+        QVERIFY(thinkingBg->isEnabled());
+        thinking->setChecked(false);
+        QVERIFY(!thinkingBg->isEnabled());
         root->findChild<QCheckBox *>("memory.retrieval.rerank_enabled")->setChecked(false);
         QVERIFY(!root->findChild<QWidget *>("memory.retrieval.rerank_model")->isEnabled());
         QVERIFY(root->findChild<QWidget *>("memory.retrieval.rerank_limit")->isEnabled());
@@ -378,6 +387,20 @@ private slots:
         const auto privatePlan=MakoSettings::plan(wakeOnly,privateOnly);
         QVERIFY(privatePlan.logging && !privatePlan.permissions && !privatePlan.indexReconfigure
             && !privatePlan.qqReconnect && !privatePlan.ttsReload);
+        logging["private_thinking"]=true;
+        wakeSetting["logging"]=logging;
+        auto thinkingOnly=privateOnly;
+        thinkingOnly["setting"]=wakeSetting;
+        const auto thinkingPlan=MakoSettings::plan(privateOnly,thinkingOnly);
+        QVERIFY(thinkingPlan.logging && !thinkingPlan.permissions && !thinkingPlan.indexReconfigure
+            && !thinkingPlan.qqReconnect && !thinkingPlan.ttsReload);
+        logging["private_thinking_background"]=true;
+        wakeSetting["logging"]=logging;
+        auto thinkingBgOnly=thinkingOnly;
+        thinkingBgOnly["setting"]=wakeSetting;
+        const auto thinkingBgPlan=MakoSettings::plan(thinkingOnly,thinkingBgOnly);
+        QVERIFY(thinkingBgPlan.logging && !thinkingBgPlan.permissions && !thinkingBgPlan.indexReconfigure
+            && !thinkingBgPlan.qqReconnect && !thinkingBgPlan.ttsReload);
         // 普通检索参数不打断索引；向量模型变化才 reconfigure。
         changed = base;
         setting = changed.value(QStringLiteral("setting")).toObject();

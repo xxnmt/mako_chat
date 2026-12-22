@@ -450,6 +450,15 @@ private slots:
         QVERIFY(WakeObservation::configured.load());
         QVERIFY(cfg.writeConfigDocument("setting.json",R"({"logging":{"wake_observation":false,"private_trace":false}})",nullptr));
         QVERIFY(!WakeObservation::configured.load());
+        QVERIFY(!cfg.privateThinkingEnabled());
+        QVERIFY(!cfg.privateThinkingBackgroundEnabled());
+        QVERIFY(cfg.writeConfigDocument("setting.json",R"({"logging":{"private_thinking":true,"private_thinking_background":true}})",nullptr));
+        QVERIFY(cfg.privateThinkingEnabled());
+        QVERIFY(cfg.privateThinkingBackgroundEnabled());
+        QVERIFY(cfg.effectiveSettings()["logging"].toObject()["private_thinking"].toBool());
+        QVERIFY(cfg.effectiveSettings()["logging"].toObject()["private_thinking_background"].toBool());
+        QVERIFY(!cfg.writeConfigDocument("setting.json",R"({"logging":{"private_thinking":1}})",nullptr));
+        QVERIFY(!cfg.writeConfigDocument("setting.json",R"({"logging":{"private_thinking_background":"yes"}})",nullptr));
     }
 
     void corruptSettingIsPreserved()

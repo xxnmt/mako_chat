@@ -95,7 +95,9 @@ QString settingHelp(const Field &field)
         {"proactive.cooldown_seconds", "两次后台创作回顾之间的间隔，单位为秒。运行时至少等待 60 秒。"},
         {"cognition.thought_sessions.enabled", "允许主人域自主唤醒读取并追加私人短记。需 v34、长期记忆、内部唤醒、可用额度和桌宠会话授权。关闭停止后续读取与提交，已有记录保留，已发请求无法撤回。开关不升级数据库。MAKO_THOUGHT_SESSIONS=0/1 优先。"},
         {"logging.private_trace", "需同时开启运行追踪。私人 JSONL 含模型输入与公开输出、记忆和活动正文。与原始文本独立，默认开启。单文件路径覆盖时禁用私人副本。"},
-        {"logging.directory", "默认根目录为 app_data/logs。diagnostic 保存脱敏事件，private 可选保存原始输出。更换目录只影响后续记录，不移动旧文件。"},
+        {"logging.private_thinking", "独立保存易读的 Markdown（.md）私人思考日志至日志目录的 private_thinking 子目录。包含触发者、输入、剥离固定模板后的动态上下文（折叠块）、DeepSeek 思考过程与易读正式输出。默认关闭，不依赖运行追踪，不影响任何现有链路。"},
+        {"logging.private_thinking_background", "开启后将后台任务（群聊摘要、认知抽取、长期记忆抽取与语义核验器）一并写入同一个思考日志 .md 文件；关闭时仅记录前台对话、主动表达与自主思考/回顾/活动。"},
+        {"logging.directory", "默认根目录为 app_data/logs。diagnostic 保存脱敏事件，private 可选保存原始输出，private_thinking 可选保存可读思考日志。更换目录只影响后续记录，不移动旧文件。"},
         {"api.vision_enabled","开启后，回复带图的消息时，会把所选桌宠图片或 QQ 图片地址交给配置的百炼视觉模型分析。每轮最多分析四张。"},
         {"api.vision_model","填写百炼服务支持的图文对话模型标识；使用上方 API 密钥和服务地址。"},
         {"conversation.input_pause_ms", "同一会话、发送者和引用目标的连续输入可一起回答。每条新输入重新计时，从第一条起最多等待 6 秒。0 表示逐条处理。"},
@@ -917,6 +919,8 @@ QList<Page> pages()
                 field("memory.debug_full_logs", "另存私人原始日志（含对话与模型请求）", false, "bool"),
                 field("logging.wake_observation", "记录运行追踪与 OpenWake 观测", true, "bool"),
                 field("logging.private_trace", "另存私人追踪（含对话、思考与模型正文）", true, "bool"),
+                field("logging.private_thinking", "另存可读思考日志（private_thinking/*.md，含 DeepSeek 思考过程）", false, "bool"),
+                field("logging.private_thinking_background", "思考日志同时记录后台任务（群聊摘要、认知抽取与核验器）", false, "bool"),
             }},
         }},
     };
@@ -1118,6 +1122,7 @@ PageView buildPage(const Page &page, const std::function<void()> &applied, QWidg
         QObject::connect(box,&QCheckBox::toggled,panel,update);
         update(box->isChecked());
     };
+    depends("logging.private_thinking",{"logging.private_thinking_background"});
     depends("memory.agent_enabled",{"memory.agent_protocol","memory.agent_timeout_ms","memory.agent_max_rounds","memory.agent_max_results"});
     depends("memory.retrieval.rerank_enabled",{"memory.retrieval.rerank_endpoint","memory.retrieval.rerank_model"});
     depends("api.vision_enabled",{"api.vision_model"});

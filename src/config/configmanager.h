@@ -156,6 +156,8 @@ public:
     QString logDirectory() const;
     int inputPauseMs() const { return m_inputPauseMs; }
     bool separateLogRuns() const { return m_separateLogRuns; }
+    bool privateThinkingEnabled() const { return m_privateThinking; }
+    bool privateThinkingBackgroundEnabled() const { return m_privateThinkingBackground; }
     QString getMemoryPath()const;
 
     // ===== 多渠道扩展配置（identity.json，Phase 0 只读解析，缺失时用默认值）=====
@@ -243,6 +245,8 @@ private:
     int m_inputPauseMs = 1600;
     bool m_separateLogRuns = true;
     bool m_privateTrace = true;
+    bool m_privateThinking = false;
+    bool m_privateThinkingBackground = false;
     mutable bool m_thoughtSessions = false;
     bool m_observeWake = true;
     QString m_configDirPath;

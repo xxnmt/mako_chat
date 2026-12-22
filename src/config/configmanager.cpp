@@ -56,6 +56,8 @@ bool ConfigManager::loadSetting()
     m_inputPauseMs = qBound(0,rootObj["conversation"].toObject()["input_pause_ms"].toInt(1600),6000);
     const auto logging = rootObj["logging"].toObject();
     m_privateTrace = (!logging.contains("private_trace") || logging.value("private_trace").toBool());
+    m_privateThinking = logging.value("private_thinking").toBool(false);
+    m_privateThinkingBackground = logging.value("private_thinking_background").toBool(false);
     m_observeWake = (!logging.contains("wake_observation") || logging.value("wake_observation").toBool());
     WakeObservation::configured.store(m_observeWake, std::memory_order_relaxed);
     m_logDirectory = logging["directory"].toString().trimmed();
@@ -468,7 +470,7 @@ QJsonObject ConfigManager::effectiveSettings() const
     qqObj.insert("group_sender_allowlist", senderAllowMap);
 
     QJsonObject rootObj;
-    rootObj.insert("logging", QJsonObject{{"directory",m_logDirectory},{"separate_runs",m_separateLogRuns},{"wake_observation",m_observeWake},{"private_trace",m_privateTrace}});
+    rootObj.insert("logging", QJsonObject{{"directory",m_logDirectory},{"separate_runs",m_separateLogRuns},{"wake_observation",m_observeWake},{"private_trace",m_privateTrace},{"private_thinking",m_privateThinking},{"private_thinking_background",m_privateThinkingBackground}});
     rootObj.insert("conversation", QJsonObject{{"input_pause_ms",m_inputPauseMs}});
     rootObj.insert("api", apiObj);
     rootObj.insert("memory", memoryObj);
@@ -558,6 +560,8 @@ bool ConfigManager::writeConfigDocument(const QString &name, const QByteArray &c
                 || !checkType("logging","directory",QJsonValue::String)
                 || !checkType("logging","separate_runs",QJsonValue::Bool)
                 || !checkType("logging","private_trace",QJsonValue::Bool)
+                || !checkType("logging","private_thinking",QJsonValue::Bool)
+                || !checkType("logging","private_thinking_background",QJsonValue::Bool)
                 || !checkType("logging","wake_observation",QJsonValue::Bool)
                 || !checkType("memory","debug_full_logs",QJsonValue::Bool))
                 return fail(QStringLiteral("日志设置格式无效"));

@@ -1,5 +1,6 @@
 #include "runtimelog.h"
 #include "wakeobservation.h"
+#include "privatethinkinglog.h"
 #include <QtTest>
 #include <QCryptographicHash>
 #include <QTemporaryDir>
@@ -378,6 +379,145 @@ private slots:
             QFile file(logs.filePath(name));
             QVERIFY(file.open(QIODevice::ReadOnly));
             QVERIFY(file.readAll().contains("[INFO] last-before-termination"));
+        }
+    }
+
+    void privateThinkingMarkdownAndBackgroundToggle()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        RuntimeLog::start(root.path());
+        const QString base = root.filePath("logs");
+
+        // 默认关闭：不创建 private_thinking 目录
+        QVERIFY(!PrivateThinkingLog::enabled());
+        QVERIFY(!QDir(base + "/private_thinking").exists());
+
+        // 即使关闭 wake_observation 与 private_trace，单独开启 private_thinking 也能正常工作
+        QJsonObject cfg{
+            {"api", QJsonObject{{"deepseek_api_key", "TOP-SECRET-KEY-999"}}},
+            {"logging", QJsonObject{
+                {"wake_observation", false},
+                {"private_trace", false},
+                {"private_thinking", true},
+                {"private_thinking_background", false}
+            }}
+        };
+        QVERIFY(RuntimeLog::applySettings(base, cfg));
+        QVERIFY(PrivateThinkingLog::enabled());
+        QVERIFY(!PrivateThinkingLog::includeBackground());
+
+        // 1) 前台对话：应剥离固定人设与协议模板，保留动态上下文于 <details>，完整记录思考过程与易读正文
+        PrivateThinkingLog::CallMeta replyMeta;
+        replyMeta.entry = QStringLiteral("reply");
+        replyMeta.trigger = QStringLiteral("用户（欧尼酱） · QQ私聊");
+        replyMeta.inputSummary = QStringLiteral("晚饭吃啥好呀 TOP-SECRET-KEY-999");
+        replyMeta.background = false;
+        const QJsonObject replyBody{
+            {"model", "deepseek-reasoner"},
+            {"messages", QJsonArray{
+                QJsonObject{{"role", "system"}, {"content", "STATIC_PERSONA_TEMPLATE_SHOULD_BE_STRIPPED"}},
+                QJsonObject{{"role", "system"}, {"content", "【服务端交谈输出契约 v1】STATIC_CONTRACT_SHOULD_BE_STRIPPED"}},
+                QJsonObject{{"role", "system"}, {"content", "【CURRENT_UNDERSTANDING】\n[{\"topic\":\"晚饭偏好\",\"understanding\":\"喜欢胡萝卜炖牛肉\",\"quote\":\"胡萝卜炖牛肉最好吃\"}]"}},
+                QJsonObject{{"role", "user"}, {"content", "刚才发了图 data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}},
+                QJsonObject{{"role", "assistant"}, {"content", "{\"sentences\":[{\"zh_text\":\"刚才那张图真好看呀。\",\"ja_text\":\"さっきの絵きれい\"}]}"}},
+                QJsonObject{{"role", "user"}, {"content", "晚饭吃啥好呀 TOP-SECRET-KEY-999"}}
+            }}
+        };
+        const QJsonObject replyEnvelope{
+            {"choices", QJsonArray{QJsonObject{
+                {"finish_reason", "stop"},
+                {"message", QJsonObject{
+                    {"reasoning_content", "先回忆欧尼酱平时喜欢吃胡萝卜炖牛肉，语气轻柔一点。Bearer leaked-token-123"},
+                    {"content", "{\"conversation_action\":\"reply\",\"evidence_decision\":{\"basis\":\"结合已知口味偏好建议\"},\"sentences\":[{\"zh_text\":\"今晚要不要吃胡萝卜炖牛肉呀？\",\"ja_text\":\"今夜はシチューにする？\",\"tags\":{\"emotion\":\"caring\"}}]}"}
+                }}
+            }}},
+            {"usage", QJsonObject{
+                {"prompt_tokens", 1200},
+                {"completion_tokens", 150},
+                {"completion_tokens_details", QJsonObject{{"reasoning_tokens", 90}}}
+            }}
+        };
+        PrivateThinkingLog::recordDirect(replyMeta, replyBody, replyEnvelope, 1450);
+
+        // 2) 后台任务在子开关关闭时不得写入
+        PrivateThinkingLog::CallMeta bgOffMeta;
+        bgOffMeta.entry = QStringLiteral("interaction");
+        bgOffMeta.trigger = QStringLiteral("后台群聊摘要（interaction/999）");
+        bgOffMeta.background = true;
+        PrivateThinkingLog::recordDirect(
+            bgOffMeta,
+            QJsonObject{{"model", "deepseek-v4-flash"}, {"messages", QJsonArray{QJsonObject{{"role", "user"}, {"content", "BG_SKIPPED_PAYLOAD"}}}}},
+            QJsonObject{{"choices", QJsonArray{QJsonObject{{"finish_reason", "stop"}, {"message", QJsonObject{{"content", "{\"summary\":\"BG_SKIPPED_SUMMARY\"}"}}}}}}});
+
+        // 3) 开启后台子开关后，后台任务写入同一个 .md 文件
+        auto logging = cfg["logging"].toObject();
+        logging["private_thinking_background"] = true;
+        cfg["logging"] = logging;
+        QVERIFY(RuntimeLog::applySettings(base, cfg));
+        QVERIFY(PrivateThinkingLog::includeBackground());
+
+        PrivateThinkingLog::CallMeta bgOnMeta;
+        bgOnMeta.entry = QStringLiteral("interaction");
+        bgOnMeta.trigger = QStringLiteral("后台群聊摘要（interaction/1001）");
+        bgOnMeta.background = true;
+        PrivateThinkingLog::recordDirect(
+            bgOnMeta,
+            QJsonObject{{"model", "deepseek-v4-flash"}, {"messages", QJsonArray{
+                QJsonObject{{"role", "system"}, {"content", "你是群聊记忆整理器。STATIC_BG_RULE"}},
+                QJsonObject{{"role", "user"}, {"content", "P1: 晚饭吃拉面"}}
+            }}},
+            QJsonObject{{"choices", QJsonArray{QJsonObject{{"finish_reason", "stop"}, {"message", QJsonObject{
+                {"reasoning_content", "客观总结群友提到的晚饭拉面。"},
+                {"content", "{\"summary\":\"P1 提到晚饭吃拉面\",\"segments\":[],\"claims\":[]}"}
+            }}}}}});
+
+        // 4) 关闭主开关后停止写入
+        logging["private_thinking"] = false;
+        cfg["logging"] = logging;
+        QVERIFY(RuntimeLog::applySettings(base, cfg));
+        PrivateThinkingLog::recordDirect(
+            replyMeta,
+            QJsonObject{{"model", "deepseek-reasoner"}, {"messages", QJsonArray{QJsonObject{{"role", "user"}, {"content", "AFTER_DISABLE_SHOULD_NOT_WRITE"}}}}},
+            replyEnvelope);
+
+        RuntimeLog::stop();
+
+        QDir thinkingDir(base + "/private_thinking");
+        const auto mdFiles = thinkingDir.entryList({"thinking_*.md"}, QDir::Files);
+        QCOMPARE(mdFiles.size(), 1);
+        QFile mdFile(thinkingDir.filePath(mdFiles.first()));
+        QVERIFY(mdFile.open(QIODevice::ReadOnly));
+        const QString md = QString::fromUtf8(mdFile.readAll());
+
+        // 断言易读内容、折叠块、思考正文与脱敏
+        QVERIFY(md.contains(QStringLiteral("用户（欧尼酱） · QQ私聊")));
+        QVERIFY(md.contains(QStringLiteral("<details>")));
+        QVERIFY(md.contains(QStringLiteral("晚饭偏好")));
+        QVERIFY(md.contains(QStringLiteral("先回忆欧尼酱平时喜欢吃胡萝卜炖牛肉")));
+        QVERIFY(md.contains(QStringLiteral("今晚要不要吃胡萝卜炖牛肉呀？")));
+        QVERIFY(md.contains(QStringLiteral("后台群聊摘要（interaction/1001）")));
+        QVERIFY(md.contains(QStringLiteral("P1 提到晚饭吃拉面")));
+
+        // 断言静态模板、日文噪声、凭据、Base64、关闭状态记录均未泄露
+        QVERIFY(!md.contains(QStringLiteral("STATIC_PERSONA_TEMPLATE_SHOULD_BE_STRIPPED")));
+        QVERIFY(!md.contains(QStringLiteral("STATIC_CONTRACT_SHOULD_BE_STRIPPED")));
+        QVERIFY(!md.contains(QStringLiteral("STATIC_BG_RULE")));
+        QVERIFY(!md.contains(QStringLiteral("今夜はシチューにする？")));
+        QVERIFY(!md.contains(QStringLiteral("TOP-SECRET-KEY-999")));
+        QVERIFY(!md.contains(QStringLiteral("leaked-token-123")));
+        QVERIFY(!md.contains(QStringLiteral("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")));
+        QVERIFY(!md.contains(QStringLiteral("BG_SKIPPED_PAYLOAD")));
+        QVERIFY(!md.contains(QStringLiteral("BG_SKIPPED_SUMMARY")));
+        QVERIFY(!md.contains(QStringLiteral("AFTER_DISABLE_SHOULD_NOT_WRITE")));
+
+        // 确认未污染 diagnostic 日志
+        QDir diagDir(base + "/diagnostic");
+        for (const auto &name : diagDir.entryList(QDir::Files)) {
+            QFile f(diagDir.filePath(name));
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const QByteArray bytes = f.readAll();
+            QVERIFY(!bytes.contains("胡萝卜炖牛肉"));
         }
     }
 };
