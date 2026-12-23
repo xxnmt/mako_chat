@@ -34,8 +34,12 @@ QJsonObject memoryAgentResultToJson(const MemoryAgentResult &result,
         if (text.isEmpty()) {
             continue;
         }
-        if (text.size() > itemBudget) {
-            text = text.left(itemBudget) + QStringLiteral("…");
+        const bool clipped = text.size() > itemBudget;
+        if (clipped) {
+            // Preserve late corrections without splicing two fragments into one quotation.
+            const QString gap = QStringLiteral("…〔中段省略〕…");
+            const int left = (itemBudget-gap.size())/2;
+            text = text.left(left) + gap + text.right(itemBudget-gap.size()-left);
             truncated = true;
         }
         if (used + text.size() > charBudget) {
@@ -51,6 +55,7 @@ QJsonObject memoryAgentResultToJson(const MemoryAgentResult &result,
                         ? item.time.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
                         : QString());
         json.insert(QStringLiteral("text"), text);
+        if (clipped) json.insert(QStringLiteral("text_truncated"), true);
         json.insert(QStringLiteral("source"), item.source);
         if (!item.personId.isEmpty())
             json.insert(QStringLiteral("person_id"), item.personId);
@@ -125,7 +130,7 @@ QJsonObject memoryAgentResultToJson(const MemoryAgentResult &result,
         if (!need.resolvedTo.isEmpty()) {
             needJson.insert(QStringLiteral("resolved_to"), need.resolvedTo);
         }
-        needJson.insert(QStringLiteral("scanned_count"), need.scannedCount);
+        if (need.scannedCount >= 0) needJson.insert(QStringLiteral("scanned_count"), need.scannedCount);
         needJson.insert(QStringLiteral("result_count"), need.resultCount);
         needJson.insert(QStringLiteral("latency_ms"), need.latencyMs);
         if (!need.error.isEmpty()) {
@@ -143,7 +148,7 @@ QJsonObject memoryAgentResultToJson(const MemoryAgentResult &result,
                                ? (items.isEmpty() ? QStringLiteral("empty")
                                                   : QStringLiteral("complete"))
                                : result.status;
-    const bool partial = status == QStringLiteral("partial")
+    const bool partial = truncated || status == QStringLiteral("partial")
                          || status == QStringLiteral("failed")
                          || status == QStringLiteral("timeout")
                          || (sawFailure && status != QStringLiteral("complete"));
@@ -158,7 +163,8 @@ QJsonObject memoryAgentResultToJson(const MemoryAgentResult &result,
     } else if (status == QStringLiteral("failed")) {
         evidenceState = QStringLiteral("denied");
     }
-    payload.insert(QStringLiteral("status"), status);
+    payload.insert(QStringLiteral("status"), truncated && status == "complete" ? QStringLiteral("partial") : status);
+    payload.insert(QStringLiteral("visible_count"), items.size());
     payload.insert(QStringLiteral("evidence_state"), evidenceState);
     payload.insert(QStringLiteral("partial"), partial);
     payload.insert(QStringLiteral("truncated"), truncated);
@@ -166,8 +172,8 @@ QJsonObject memoryAgentResultToJson(const MemoryAgentResult &result,
     payload.insert(QStringLiteral("execution_status"),
                    (status == QStringLiteral("failed") || status == QStringLiteral("timeout"))
                        ? QStringLiteral("failed")
-                       : (partial ? QStringLiteral("degraded") : QStringLiteral("complete")));
-    payload.insert(QStringLiteral("coverage_status"), QStringLiteral("unknown"));
+                       : (status == "partial" || sawFailure ? QStringLiteral("degraded") : QStringLiteral("complete")));
+    payload.insert(QStringLiteral("coverage_status"), truncated ? QStringLiteral("partial") : QStringLiteral("unknown"));
     payload.insert(QStringLiteral("has_empty"), hasEmptyNeed(result));
     payload.insert(QStringLiteral("untrusted"), true);
     if (!result.accessScope.isEmpty()) {

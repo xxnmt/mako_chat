@@ -5,8 +5,59 @@
 #include <QJsonValue>
 
 #include "memorymanager.h"
+#include "replyprojection.h"
 #include "memorysourcepolicy.h"
 #include "timeframeresolver.h"
+
+#include "memoryreadpolicy.h"
+#include <QSqlQuery>
+#include <QSqlError>
+
+QList<HistoryTurn> MemoryManager::privateConversation(const MemoryAgentScope &scope,
+        const QString &channel, const QString &session, QDateTime from, QDateTime until,
+        int limit, bool &partial) const
+{
+    partial = true;
+    const MemoryReadPolicy policy;
+    if (!MemorySourcePolicy::isOwnerPrivate(scope)
+        || !MemorySourcePolicy::canReadChatHistory(scope, channel, session)
+        || !ConfigManager::instance().getMemoryPolicyConfig().longTermMemoryEnabled
+        || !policy.allowsSession(scope.channel, scope.sessionId) || !policy.allowsSession(channel, session)
+        || !from.isValid() || !until.isValid() || from >= until || limit <= 0) return {};
+    QSqlQuery q(m_db);
+    q.prepare(R"(
+        SELECT id,timestamp,turn_kind,user_input,raw_reply FROM chat_history
+        WHERE subject='user' AND sensitive=0 AND channel=? AND session_id=?
+          AND turn_kind IN ('reply','proactive') AND timestamp>=? AND timestamp<?
+        ORDER BY timestamp,id LIMIT ?
+    )");
+    q.addBindValue(channel);
+    q.addBindValue(session);
+    q.addBindValue(from.toLocalTime().toString("yyyy-MM-dd HH:mm:ss"));
+    q.addBindValue(until.toLocalTime().toString("yyyy-MM-dd HH:mm:ss"));
+    q.addBindValue(limit+1);
+    if (!q.exec()) return {};
+    QList<HistoryTurn> turns;
+    int scanned = 0;
+    partial = false;
+    while (q.next()) {
+        if (++scanned > limit) { partial = true; break; }
+        HistoryTurn turn;
+        turn.id = q.value(0).toLongLong();
+        turn.timestamp = q.value(1).toDateTime();
+        turn.turnKind = q.value(2).toString();
+        turn.userInput = q.value(3).toString();
+        if (!policy.allows(channel,session,turn.userInput)) { partial = true; continue; }
+        turn.rawReply = confirmedReply(m_db,turn.id,q.value(4).toString());
+        if (!policy.allows(channel,session,expressionText(turn.rawReply))) {
+            turn.rawReply.clear();
+            partial = true;
+        }
+        if (!turn.userInput.isEmpty() || !expressionText(turn.rawReply).isEmpty()) turns.append(turn);
+    }
+    if (q.lastError().isValid()) partial = true;
+    return turns;
+}
 
 namespace {
 
@@ -86,6 +137,80 @@ MemoryOverviewResult buildMemoryOverview(MemoryManager *manager,
         plan.overview.value(QStringLiteral("bucket_minutes")), 180, 30, 360);
     const int maxBuckets = boundedInt(
         plan.overview.value(QStringLiteral("max_buckets")), 8, 2, 12);
+
+    if (need.kinds == QStringList{"chat_history"} && MemorySourcePolicy::isOwnerPrivate(scope)) {
+        if (need.timeTarget != MemoryTimeTarget::MessageTime) {
+            if (error) *error = "unsupported_time_target";
+            result.payload = errorPayload("unsupported_time_target","Private overview uses message_time.");
+            return result;
+        }
+        // Keep channels separate, even when their timestamps overlap. Handles point
+        // to consecutive pages; each page fits a single memory_read response.
+        const auto sources = MemorySourcePolicy::chatSources(scope);
+        QJsonArray buckets;
+        int scanned = 0, indexed = 0;
+        bool partial = false, clipped = false;
+        const auto seconds = qMax<qint64>(60*bucketMinutes,
+            (time.from.secsTo(time.to)+maxBuckets-1)/maxBuckets);
+        for (const auto &[ch,session] : sources) {
+            if (scanned>=256) { partial=true; break; }
+            bool limited = false;
+            const auto turns = manager->privateConversation(scope,ch,session,time.from,time.to,256-scanned,limited);
+            partial |= limited;
+            scanned += turns.size();
+            qint64 bucket = -1;
+            QJsonArray pages;
+            QJsonArray page;
+            int chars=0, count=0;
+            const auto flushPage = [&] {
+                if (page.isEmpty()) return;
+                const auto handle = QString("bucket:%1").arg(result.handles.size()+1);
+                result.handles.insert(handle,page);
+                pages.append(handle);
+                page = {};
+                chars = 0;
+            };
+            const auto flushBucket = [&] {
+                flushPage();
+                if (pages.isEmpty()) return;
+                const auto start=time.from.addSecs(bucket*seconds);
+                buckets.append(QJsonObject{{"from",start.toString(Qt::ISODate)},
+                    {"to",qMin(start.addSecs(seconds),time.to).toString(Qt::ISODate)},
+                    {"source",ch==scope.channel && session==scope.sessionId ? "current_private":"allowed_private"},
+                    {"messages",count},{"handles",pages}});
+                pages = {};
+                count = 0;
+            };
+            for (const auto &turn : turns) {
+                const qint64 pos=time.from.secsTo(turn.timestamp)/seconds;
+                if (bucket != pos) { flushBucket(); bucket = pos; }
+                const auto append = [&](QString text, const QString &role) {
+                    if (text.isEmpty()) return;
+                    const bool shortened = text.size()>1000;
+                    if (shortened) {
+                        text=text.left(490)+"…〔中段省略〕…"+text.right(490);
+                        clipped=true;
+                    }
+                    if (page.size()>=16 || chars+text.size()>2000) flushPage();
+                    page.append(QJsonObject{{"_turn",turn.id},{"kind","chat_history"},{"speaker_role",role},
+                        {"text",text},{"text_truncated",shortened},{"time",turn.timestamp.toString(Qt::ISODate)}});
+                    chars+=text.size();
+                    ++count;
+                    ++indexed;
+                };
+                append(turn.userInput,"user");
+                append(expressionText(turn.rawReply),"assistant");
+            }
+            flushBucket();
+        }
+        const QJsonObject coverage{{"basis","authorized_private_turns"},{"scanned",scanned},{"indexed_messages",indexed},
+            {"exposed",0},{"scan_complete",!partial},{"truncated",partial || clipped},{"historical_completeness","unknown"}};
+        result.payload = {{"mode","overview"},{"status",partial || clipped ? "partial":indexed ? "complete":"empty"},
+            {"execution_status","complete"},{"coverage_status",partial || clipped ? "partial":"unknown"},
+            {"coverage",coverage},{"buckets",buckets},{"untrusted",true},
+            {"instruction","按时间读各桶 handles。每个句柄是一页，未展开部分不代表已经看到。"}};
+        return result;
+    }
 
     QString channel = scope.channel;
     QString sessionId = scope.sessionId;

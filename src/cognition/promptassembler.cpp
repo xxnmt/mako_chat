@@ -96,6 +96,9 @@ QJsonArray buildMemoryItems(const RequestMeta &meta,
 {
     QJsonArray items;
 
+    if (meta.subject == "user" && !meta.sensitive && meta.longTermMemoryEnabled
+        && (meta.channel == Channel::kPet || meta.channel == Channel::kQQPrivate))
+        items = context.pastConversation;
     for (const CharacterProfile &profile : context.userProfiles) {
         if (!PromptAssembler::isUserProfileVisible(profile, meta)) {
             continue;
@@ -241,11 +244,20 @@ QJsonObject PromptAssembler::buildMemoryDataMessage(const RequestMeta &meta,
 
     QJsonObject payload;
     payload["items"] = items;
+    if (isMasterMeta(meta) && !isGroupChannel(meta)
+        && (!context.userProfiles.isEmpty() || !context.relationships.isEmpty()))
+        payload["familiar_context"] = "这是你们相处中慢慢熟悉的偏好和关系。顺着眼下的话，想起时可以自然用到，也可以只陪着。以他现在的说法为准，不念档案或分数。";
+    if (!context.pastConversation.isEmpty())
+        payload["past_conversation"] = "相似的旧片段，可能无关，也可能后来有更正。可不提起。留意当时谁说了什么。";
     if (evidence) {
         for (const auto &value : items) {
             const auto item = value.toObject();
             const auto ref = item["evidence_ref"].toString();
-            if (!ref.isEmpty()) evidence->insert(ref,QJsonObject{{"scope","derived_memory"},{"kind",item["kind"]}});
+            if (ref.isEmpty()) continue;
+            if (item["kind"] == "past_conversation")
+                evidence->insert(ref,QJsonObject{{"scope","past_conversation"},{"speaker_role",item["speaker_role"]},
+                    {"reported_at",item["time"]}});
+            else evidence->insert(ref,QJsonObject{{"scope","derived_memory"},{"kind",item["kind"]}});
         }
     }
     const QString json = QString::fromUtf8(

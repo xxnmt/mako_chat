@@ -22,6 +22,7 @@ class PromptAssembler
 public:
     struct MemoryContext {
         QList<CharacterProfile> userProfiles;
+        QJsonArray pastConversation;
         QList<EpisodicMemory> memories;
         QList<InteractionSummary> interactionSummaries;
         QList<MemoryClaim> claims;

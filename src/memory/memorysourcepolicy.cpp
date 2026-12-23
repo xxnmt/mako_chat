@@ -108,3 +108,18 @@ bool MemorySourcePolicy::canReadChatHistory(const MemoryAgentScope &scope,
     }
     return false;
 }
+
+QList<QPair<QString,QString>> MemorySourcePolicy::chatSources(const MemoryAgentScope &scope)
+{
+    QList<QPair<QString,QString>> sources;
+    const auto add = [&](const QString &ch, const QString &session) {
+        if (!session.isEmpty() && canReadChatHistory(scope,ch,session)
+            && !sources.contains({ch,session})) sources.append({ch,session});
+    };
+    add(scope.channel,scope.sessionId);
+    if (isOwnerPrivate(scope) && scope.ownerCrossChannelPrivate) {
+        add(Channel::kPet,Channel::kDefaultSession);
+        for (const auto &id : scope.recentQueryTemplate.viewerIds) add(Channel::kQQPrivate,id);
+    }
+    return sources;
+}

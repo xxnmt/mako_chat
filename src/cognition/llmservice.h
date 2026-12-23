@@ -173,6 +173,7 @@ private:
                          bool withMemoryTool = false,
                          bool jsonResponse = true);
     bool refreshConsultation();
+    bool conversationAccessCurrent() const;
     QPointer<QNetworkReply> m_consultationReply;
     void auditToolTime(const QJsonObject &payload, const QJsonObject &arguments);
     bool consultMatters(const QJsonObject &decision);
@@ -240,6 +241,8 @@ private:
     QHash<QString, InFlightVerifier> m_verifierRequests;     // request_id -> 在途请求
     QHash<QString, QString> m_latestVerifierRequestByAction;  // action_key -> 最新 request_id
     struct ConversationLookups {
+        quint64 settingsRevision = 0;
+        quint64 forgetRevision = 0;
         QJsonObject evidence;
         QSet<QByteArray> lookups;
         QSet<QByteArray> retrievedItems;
@@ -322,11 +325,9 @@ private:
         qint64 retrievalLatencyMs = 0;
         bool retrievalTruncated = false;
         QStringList retrievalTerms;
-        QJsonObject beforeConsultation;
         QStringList catalogKeys;
         QStringList consultedKeys;
         QJsonObject consultedRecords;
-        QJsonArray consultationMessages;
         bool refreshed = false;
         QList<HistoryTurn> history;
         QJsonObject expressionBases;

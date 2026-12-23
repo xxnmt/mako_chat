@@ -30,6 +30,10 @@ private:
     MemoryManager *m_memoryManager = nullptr;
     MemoryAgentScope m_scope;
     MemoryAgentResult m_result;
+    quint64 m_settingsRevision = 0;
+    quint64 m_forgetRevision = 0;
+    int m_nextBucket = 0;
+    int m_nextItem = 0;  // Stable for the whole conversation run, including parallel calls.
     QHash<QString, QJsonArray> m_handles;
 };
 

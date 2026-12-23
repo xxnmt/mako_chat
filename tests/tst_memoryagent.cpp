@@ -27,6 +27,7 @@
 #include "memoryagent.h"
 #include "memoryexecutor.h"
 #include "memorymanager.h"
+#include <QTimeZone>
 #include "wakeexposure.h"
 #include "runtimelog.h"
 
@@ -705,6 +706,263 @@ class TestMemoryAgent : public QObject
     Q_OBJECT
 
 private slots:
+    void memoryRevisionKeepsLookup_data()
+    {
+        QTest::addColumn<QString>("change");
+        for (const auto *name : {"revision","delete","reload"})
+            QTest::newRow(name) << QString(name);
+    }
+
+    void memoryRevisionKeepsLookup()
+    {
+        QFETCH(QString,change);
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        auto &config = ConfigManager::instance();
+        QVERIFY(config.writeConfigDocument("setting.json",R"({"memory":{"agent_protocol":"native"}})",nullptr));
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("requery.db"));
+        RequestMeta meta;
+        meta.eventId = meta.runId = "past";
+        QVERIFY(db.saveQATurn("野餐集合点叫蓝桥。","{}",{},meta));
+        auto revise = [&](const QString &text) {
+            RequestMeta m;
+            m.eventId=text;
+            const auto prev=db.matterHeads("user");
+            const auto head=prev.isEmpty()?QJsonObject{}:prev.first().toObject();
+            if (!db.enqueueObservation(m,text)) return false;
+            QJsonObject row{{"matter",head["matter"].toString()},{"version",head["version"].toInteger()},
+                {"topic","盆栽"},{"quote",text},{"status","confirmed"},{"kind","self_report"},{"understanding",text}};
+            return db.commitObservation(db.pendingObservation()["source"].toInteger(),
+                {{"outcome","updated"},{"changes",QJsonArray{row}}});
+        };
+        QVERIFY(revise("盆栽在南窗"));
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        bool changed=false;
+        serveCompletions(server,bodies,[&](int n)->QString{
+            if (n==1) return R"({"needs":[{"id":"test","query":"野餐集合点","kinds":["chat_history"]}]})";
+            if (n==2) {
+                if (change=="revision") changed=revise("盆栽搬到西窗");
+                if (change=="delete") changed=db.deleteTurnByID(1);
+                if (change=="reload") { config.reloadIdentity(); changed=true; }
+            }
+            return R"({"sentences":[{"zh_text":"好呀","ja_text":"いいよ","tags":{"emotion":"happy"}}]})";
+        },[](int n){return QString(n==1?"tool_calls":"stop");},[](int){return QJsonObject{};},true);
+        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setCognitiveContextActualEnabled(true);
+        model.setMemoryManager(&db);
+        QSignalSpy spoken(&model,&LLMService::sentencesReady), failed(&model,&LLMService::replyAbnormal);
+        meta.runId=meta.eventId="now";
+        model.askDeepSeek("盆栽呢？",{},meta);
+        QTRY_COMPARE_WITH_TIMEOUT(spoken.size()+failed.size(),1,8000);
+        QVERIFY(changed);
+        if (change!="revision") {
+            QCOMPARE(bodies.size(),2);
+            QCOMPARE(failed.size(),1);
+            QCOMPARE(failed.first().first().toString(),QString("memory_access_changed"));
+            return;
+        }
+        QCOMPARE(spoken.size(),1);
+        QCOMPARE(bodies.size(),3);
+        QVERIFY(bodies.last().contains("盆栽搬到西窗"));
+        auto preserved=[](QByteArray body) {
+            QJsonArray out;
+            for (const auto &v : QJsonDocument::fromJson(body).object()["messages"].toArray()) {
+                const auto msg=v.toObject();
+                if (msg["role"]=="tool" || msg.contains("tool_calls") ||
+                    msg["content"].toString().contains("统一时间与权限")) out.append(msg);
+            }
+            return out;
+        };
+        QCOMPARE(preserved(bodies[1]).size(),3);
+        QCOMPARE(preserved(bodies.last()),preserved(bodies[1]));
+        QVERIFY(bodies.last().contains("蓝桥"));
+        QCOMPARE(model.lastEvidenceDirectory()["item:1"].toObject()["action_ref"].toString(),QString("chat/1"));
+    }
+
+    void privateAssociationWindow_data()
+    {
+        QTest::addColumn<QByteArray>("mode");
+        QTest::newRow("off") << QByteArray("0");
+        QTest::newRow("anchor") << QByteArray("anchor");
+        QTest::newRow("context") << QByteArray("1");
+    }
+
+    void privateAssociationWindow()
+    {
+        QFETCH(QByteArray,mode);
+        const auto previous=qgetenv("MAKO_MEMORY_ASSOCIATION");
+        auto restore=qScopeGuard([&]{
+            if (previous.isNull()) qunsetenv("MAKO_MEMORY_ASSOCIATION");
+            else qputenv("MAKO_MEMORY_ASSOCIATION",previous);
+        });
+        qputenv("MAKO_MEMORY_ASSOCIATION",mode);
+        SemanticReviewConfigGuard guard;
+        QVERIFY(guard.enable());
+        QVERIFY(ConfigManager::instance().writeConfigDocument("setting.json",
+            R"({"memory":{"agent_enabled":true,"agent_protocol":"native","agent_mode":"tool","owner_cross_channel_private":false}})",nullptr));
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("association.db"));
+        RequestMeta meta;
+        const auto then=QDateTime::currentDateTimeUtc().addDays(-24);
+        int n=0;
+        const auto save=[&](const QString &message){
+            meta.receivedAtUtc=then.addSecs(50*(++n));
+            meta.eventId=QString::number(n);
+            return db.saveQATurn(message,"{}",{},meta);
+        };
+        QVERIFY(save("港口模型的纪念品我先放在红盒里。"));
+        QVERIFY(save("盖子坏了。"));
+        QVERIFY(save("后来换成木匣了。"));
+        meta.sensitive=true;
+        QVERIFY(save("港口模型不能透露的编号。"));
+        meta.sensitive=false;
+        meta.channel=Channel::kQQPrivate;
+        meta.sessionId=meta.actorId="333444555";
+        QVERIFY(save("港口模型只在别处提过的暗号。"));
+        QVERIFY(db.rebuildSearchIndex());
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> bodies;
+        serveCompletions(server,bodies,[](int){
+            return QString(R"({"sentences":[{"zh_text":"嗯","ja_text":"うん","tags":{"emotion":"happy"}}]})");
+        });
+        LLMService model("test",nullptr,QUrl(QString("http://127.0.0.1:%1/").arg(server.serverPort())));
+        model.setMemoryManager(&db);
+        QSignalSpy spoken(&model,&LLMService::sentencesReady);
+        RequestMeta now;
+        now.runId=now.eventId="association";
+        model.askDeepSeek("港口模型呢？",{},now);
+        QTRY_COMPARE_WITH_TIMEOUT(spoken.size(),1,8000);
+        QCOMPARE(bodies.size(),1);
+        const auto messages=QJsonDocument::fromJson(bodies.first()).object()["messages"].toArray();
+        QByteArray memory;
+        for (const auto &msg : messages) {
+            const auto content=msg.toObject()["content"].toString();
+            if (content.contains("past_conversation")) memory=content.toUtf8();
+        }
+        QCOMPARE(memory.contains("红盒"),mode!="0");
+        QCOMPARE(memory.contains("盖子坏了"),mode=="1");
+        QCOMPARE(memory.contains("木匣"),mode=="1");
+        QVERIFY(!memory.contains("编号") && !memory.contains("暗号"));
+    }
+
+    void deliveryIsConsistentAcrossMemoryReaders()
+    {
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("delivery.db"));
+        RequestMeta m;
+        m.eventId="multi";
+        m.channel=Channel::kQQPrivate;
+        m.actorId=m.sessionId="10101";
+        m.receivedAtUtc=QDateTime::currentDateTimeUtc();
+        const QString raw=R"({"sentences":[{"zh_text":"已收到的蓝鲸"},{"zh_text":"拒收的雪豹"},{"zh_text":"未知的山羊"}]})";
+        QList<SentenceText> sentences;
+        for (const auto &value : QJsonDocument::fromJson(raw.toUtf8()).object()["sentences"].toArray()) {
+            SentenceText sentence;
+            sentence.zhText=value.toObject()["zh_text"].toString();
+            sentences.append(sentence);
+        }
+        QVERIFY(db.saveQATurn("用户的雪花",raw,sentences,m));
+        int i=0;
+        for (auto entry : QJsonDocument::fromJson(raw.toUtf8()).object()["sentences"].toArray()) {
+            const auto ref=QString("reply:1:%1").arg(i);
+            QVERIFY(db.recordDelivery("reply",ref,m.channel,m.sessionId,entry.toObject()["zh_text"].toString()));
+            QVERIFY(db.recordDeliveryAttempt("reply",ref));
+            QVERIFY(db.recordDeliveryOutcome("reply",ref,QStringList{"protocol_accepted","rejected","unknown"}.at(i++)));
+        }
+        m.eventId="sensitive";
+        m.sensitive=true;
+        QVERIFY(db.saveQATurn("不收录的燕子",raw,sentences,m));
+        for (int rebuild=0;rebuild<2;++rebuild) {
+            if (rebuild) QVERIFY(db.rebuildSearchIndex());
+            const auto chunks=QJsonDocument(db.searchMemoryChunks({},10)).toJson();
+            QVERIFY(chunks.contains("用户的雪花") && chunks.contains("蓝鲸"));
+            QVERIFY(!chunks.contains("雪豹") && !chunks.contains("山羊") && !chunks.contains("燕子"));
+            qlonglong last=0;
+            QList<qlonglong> ids;
+            const auto turns=db.getUnsummarizedTurns(last,ids,m.channel,m.sessionId);
+            QCOMPARE(turns.size(),1);
+            QCOMPARE(turns.first().userInput,QString("用户的雪花"));
+            QVERIFY(turns.first().rawReply.contains("蓝鲸"));
+            QVERIFY(!turns.first().rawReply.contains("山羊") && !turns.first().rawReply.contains("雪豹"));
+        }
+        QVERIFY(db.deleteTurnByID(1));
+        QVERIFY(db.searchMemoryChunks({},8).isEmpty());
+    }
+
+    void shortProfileCorrectionAndLongQuotation()
+    {
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("profile.db"));
+        QVERIFY(db.upsertCharacterProfile("user","茶杯","以前喜欢带蓝色边框的奶白杯子"));
+        QVERIFY(db.upsertCharacterProfile("user","茶壶","白色"));
+        QVERIFY(db.upsertCharacterProfile("user","茶杯","青瓷"));
+        const auto profiles=db.getCharacterProfiles("user");
+        QCOMPARE(profiles.size(),2);
+        for (const auto &p : profiles) QCOMPARE(p.value,p.key=="茶杯"?QString("青瓷"):QString("白色"));
+        MemoryAgentResult result;
+        result.status="complete";
+        MemoryAgentItem item;
+        item.text="原来在东边"+QString(1200,'x')+"后来搬去了西边";
+        result.items.append(item);
+        const auto json=memoryAgentResultToJson(result);
+        QVERIFY(json["truncated"].toBool());
+        const auto text=json["items"].toArray().first().toObject()["text"].toString();
+        QVERIFY(text.contains("原来") && text.contains("中段省略") && text.contains("西边"));
+    }
+
+    void privateTimePagesAreScoped()
+    {
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("window.db"));
+        RequestMeta m;
+        const auto now=QDateTime::currentDateTime();
+        for (int i=0;i<22;++i) {
+            m.eventId=QString::number(i);
+            m.receivedAtUtc=QDateTime(now.date().addDays(-1),QTime(11,0,i)).toUTC();
+            m.sensitive=i==21;
+            QVERIFY(db.saveQATurn(QString("原话%1").arg(i),"{}",{},m));
+        }
+        auto scope=ownerGroupScope("30001",now);
+        scope.channel=Channel::kPet;
+        scope.sessionId=Channel::kDefaultSession;
+        scope.ownerCrossChannelPrivate=false;
+        scope.referenceTime=now;
+        scope.timezone=QString::fromUtf8(QTimeZone::systemTimeZoneId());
+        const auto plan=QJsonDocument::fromJson(R"({"mode":"overview","needs":[{"id":"p","kinds":["chat_history"],"query":"聊天","time":{"expression":"昨天","target":"message_time","frame":{"anchor":{"type":"relative_day","offset":-1}}}}]})").object();
+        MemoryRecallTool tool(&db,scope);
+        QString error;
+        const auto overview=tool.execute(plan,&error);
+        QVERIFY2(error.isEmpty(),qPrintable(error));
+        QCOMPARE(overview["coverage"].toObject()["scanned"].toInt(),21);
+        const auto pages=overview["buckets"].toArray().first().toObject()["handles"].toArray();
+        QCOMPARE(pages.size(),2);
+        const auto second=tool.execute(plan,&error);
+        QVERIFY(second["buckets"].toArray().first().toObject()["handles"].toArray()!=pages);
+        auto three=pages;
+        const auto later=second["buckets"].toArray().first().toObject()["handles"].toArray().first();
+        three.append(later);
+        const auto limited=tool.read({{"handles",three}},&error);
+        QCOMPARE(limited["remaining_handles"].toArray(),QJsonArray{later});
+        QVERIFY(limited["truncated"].toBool());
+        const auto both=tool.read({{"handles",pages}},&error);
+        QCOMPARE(both["items"].toArray().size(),21);
+        QVERIFY(!both["truncated"].toBool());
+        auto read=[&](int i){return tool.read({{"handles",QJsonArray{pages[i]}}},&error);};
+        const auto first=read(0);
+        QCOMPARE(first["items"].toArray().size(),16);
+        QVERIFY(!QJsonDocument(first).toJson().contains("_turn"));
+        const auto tail=read(1);
+        QCOMPARE(tail["items"].toArray().size(),5);
+        QCOMPARE(tail["items"].toArray().last().toObject()["text"].toString(),QString("原话20"));
+        QCOMPARE(tool.result().items.last().historyTurnId,21);
+        QVERIFY(db.deleteTurnByID(1));
+        QCOMPARE(read(0)["status"].toString(),QString("denied"));
+    }
+
     void conversationDecision_data()
     {
         QTest::addColumn<QString>("scenario");
@@ -797,7 +1055,10 @@ private slots:
         QTemporaryDir dir;
         MemoryManager db(dir.filePath("snapshot.db"));
         RequestMeta report;
-        report.eventId = "private-report";
+        report.channel = Channel::kQQGroup;
+        report.sessionId = "group";
+        report.actorId = "owner";
+        report.eventId = "group-report";
         QVERIFY(db.enqueueObservation(report, "预约延期"));
         const auto source = db.pendingObservation()["source"].toInteger();
 
@@ -2417,7 +2678,7 @@ private slots:
         QVERIFY2(answer.contains(proactive ? code : fact), qPrintable(answer));
     }
 
-    void privateBackgroundIsAvailableButReplyStaysPublic_data()
+    void privateReportStaysPrivateAndAvailableToOwner_data()
     {
         QTest::addColumn<QString>("secret");
         QTest::addColumn<QString>("status");
@@ -2433,7 +2694,7 @@ private slots:
         }
     }
 
-    void privateBackgroundIsAvailableButReplyStaysPublic()
+    void privateReportStaysPrivateAndAvailableToOwner()
     {
         SemanticReviewConfigGuard configGuard;
         QVERIFY(configGuard.enable());
@@ -2506,14 +2767,14 @@ private slots:
         QCOMPARE(replies.at(0).at(2).toString(), followup);
         QCOMPARE(replies.at(0).at(3).value<RequestMeta>().runId, meta.runId);
         QCOMPARE(replies.at(0).at(3).value<RequestMeta>().sessionId, meta.sessionId);
-        QVERIFY(bodies.last().contains(secret.toUtf8()));
+        QVERIFY(!bodies.last().contains(secret.toUtf8()));
         const auto requestMessages=QJsonDocument::fromJson(bodies.last()).object()["messages"].toArray();
         QCOMPARE(requestMessages.last().toObject()["content"].toString(),expressionOutputContract());
         int contracts=0;
         for(const auto &message:requestMessages)
             contracts+=message.toObject()["content"].toString()==expressionOutputContract();
         QCOMPARE(contracts,1);
-        QVERIFY(bodies.last().contains(QString("按听众决定如何表达").toUtf8()));
+        QVERIFY(!bodies.last().contains("revision/"));
         QVERIFY(ConfigManager::instance().writeConfigDocument(
             QStringLiteral("setting.json"),
             QJsonDocument(QJsonObject{
@@ -2628,7 +2889,10 @@ private slots:
         QTemporaryDir dir;
         MemoryManager db(dir.filePath("projection.db"));
         RequestMeta seed;
-        seed.eventId = "private";
+        seed.channel = Channel::kQQGroup;
+        seed.sessionId = "group";
+        seed.actorId = "owner";
+        seed.eventId = "public-class";
         const QString original = "我的陶艺课取消了，细节以后再讲";
         QVERIFY(db.recordInput(original,seed,true)>0);
         const QJsonObject change{{"matter",""},{"version",0},{"topic","兴趣课"},{"quote","陶艺课取消了"},
@@ -6263,7 +6527,9 @@ private slots:
                 thought["formation_mode"]="derived";
                 thought["relation"]=step==4?"correct":"close";
                 thought["reason"]="new interpretation";
-                thought["disposition"]=step==4?"continue":"closed";
+                if (observe) thought["disposition"]=step==4?"continue":"closed";
+                else thought.remove("disposition"); // derive it from correct / close
+
                 reply["note"]=step==4?"revised-731":"closed-731";
                 reply["thought"]=thought;
             }
@@ -7171,6 +7437,8 @@ private slots:
         QTest::newRow("mock-this-morning") << true << false;
         QTest::newRow("provider-last-night") << false << true;
         QTest::newRow("provider-this-morning") << true << true;
+        QTest::newRow("mock-after-midnight") << false << false;
+        QTest::newRow("provider-after-midnight") << false << true;
     }
 
     void contactQuestionTimePremise()
@@ -7188,7 +7456,10 @@ private slots:
         MemoryManager db(path);
         const auto now = QDateTime::currentDateTime();
         const auto day = now.date();
-        const auto reported = (morning ? QDateTime(day, qMin(QTime(7, 43), QTime(now.time().hour(), now.time().minute())))
+        const bool late = QByteArray(QTest::currentDataTag()).endsWith("-after-midnight");
+        if (late && now.time().hour()<5) QSKIP("Late-night wording applies after 05:00 local time");
+        const auto reported = (late ? QDateTime(day,QTime(2,40))
+                                  : morning ? QDateTime(day, qMin(QTime(7, 43), QTime(now.time().hour(), now.time().minute())))
                                        : QDateTime(day.addDays(-1), QTime(21, 30))).toUTC();
         int version = 0;
         const QString statement = QStringLiteral("我每天睡前听音乐。");
@@ -7214,7 +7485,8 @@ private slots:
                 const auto input = verifierUserInput(bodies.last());
                 const auto evidence = input["sources"].toArray().first().toObject();
                 const auto time = QDateTime::fromString(evidence["reported_at"].toString(), Qt::ISODateWithMs);
-                const bool supported = time.isValid() && time.toLocalTime().date() == day.addDays(-1);
+                const bool supported = time.isValid() &&
+                    input["report_calendar"].toArray().first().toObject()["previous_night"].toBool();
                 return verifierAnswer(bodies.last(), "complete", supported ? "entailed" : "contradicted",
                                       supported ? "supported" : "time_mismatch");
             });
@@ -7241,10 +7513,11 @@ private slots:
             QCOMPARE(calendar.size(),1);
             const auto local=calendar.first().toObject();
             QCOMPARE(local["ref"].toString(),ref);
-            QCOMPARE(local["day_offset"].toInt(999),morning?0:-1);
+            QCOMPARE(local["day_offset"].toInt(999),(morning||late)?0:-1);
+            QCOMPARE(local["previous_night"].toBool(),!morning);
             QCOMPARE(local["local_date"].toString(),reported.toLocalTime().date().toString(Qt::ISODate));
             QCOMPARE(verifierUserInput(bodies.first())["today_local"].toString(),day.toString(Qt::ISODate));
-            QCOMPARE(local["relative_day"].toString(),morning?QString("今天"):QString("昨天"));
+            QCOMPARE(local["relative_day"].toString(),(morning||late)?QString("今天"):QString("昨天"));
             QCOMPARE(QDateTime::fromString(local["reported_local"].toString(),Qt::ISODate).toUTC(),reported);
             QCOMPARE(evidence["text"].toString(), statement);
         }
@@ -9302,7 +9575,7 @@ private slots:
         QVERIFY(found);
     }
 
-    void ownerGroupToolCanSeeCrossChannelPrivateChat()
+    void ownerGroupToolCannotSeeCrossChannelPrivateChat()
     {
         QTemporaryDir dir;
         MemoryManager mm(dir.filePath("tool-cross.db"));
@@ -9338,8 +9611,8 @@ private slots:
             if (value.toObject().value(QStringLiteral("text")).toString()
                 == QStringLiteral("私聊秘密"))
                 found = true;
-        QVERIFY(found);
-        QVERIFY(!QJsonDocument(result).toJson().contains(QString("其他人的私聊秘密").toUtf8()));
+        QVERIFY(!found);
+        QVERIFY(!QJsonDocument(result).toJson().contains(QString("私聊秘密").toUtf8()));
 
         MemoryAgentScope localOnly =
             ownerGroupScope(QStringLiteral("30001"), QDateTime::currentDateTime());
@@ -9524,6 +9797,7 @@ private slots:
         const auto first = QJsonDocument::fromJson(bodies.first()).object();
         if (native) QCOMPARE(first["tool_choice"].toString(),QString("auto"));
         for (int n=1; n<=2; ++n) {
+            QSet<QString> ids;
             int results = 0;
             for (const auto &value : QJsonDocument::fromJson(bodies.at(n)).object()["messages"].toArray()) {
                 const auto msg = value.toObject();
@@ -9535,8 +9809,12 @@ private slots:
                     const auto payload = QJsonDocument::fromJson(json.toUtf8()).object();
                     QVERIFY(!payload.contains("error"));
                     QStringList texts;
-                    for (const auto &item : payload["items"].toArray())
+                    for (const auto &item : payload["items"].toArray()) {
+                        const auto id = item.toObject()["id"].toString();
+                        QVERIFY(!id.isEmpty() && !ids.contains(id));
+                        ids.insert(id);
                         texts.append(item.toObject()["text"].toString());
+                    }
                     QVERIFY2(texts.contains(results == 0 ? meeting : backup),qPrintable(content));
                     if (results == 0) QVERIFY(!texts.contains(backup));
                     ++results;
@@ -10636,9 +10914,9 @@ private slots:
         result.truncated = true;
         auto json = memoryAgentResultToJson(result);
         QCOMPARE(json["execution_status"].toString(), QString("complete"));
-        QCOMPARE(json["coverage_status"].toString(), QString("unknown"));
+        QCOMPARE(json["coverage_status"].toString(), QString("partial"));
         QVERIFY(json["truncated_by_limit"].toBool());
-        QVERIFY(!json["partial"].toBool());
+        QVERIFY(json["partial"].toBool());
         result.status = "partial";
         QCOMPARE(memoryAgentResultToJson(result)["execution_status"].toString(), QString("degraded"));
         result.status = "failed";

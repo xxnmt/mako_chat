@@ -22,6 +22,7 @@
 
 class MemoryEmbeddingProvider;
 class MemoryReadPolicy;
+struct MemoryAgentScope;
 
 struct RawEventWrite
 {
@@ -73,6 +74,7 @@ public:
     explicit MemoryManager(const QString &dbFilePath,QObject *parent = nullptr,
                            const QString &connectionName = QString());    ~MemoryManager();
     QString databasePath() const { return m_databasePath; }
+    quint64 forgetRevision() const { return m_forgetRevision; }
     bool saveQATurn(const QString &userInput,
                           const QString &rawReply,
                           const QList<SentenceText> &sentences,
@@ -87,6 +89,9 @@ public:
     QJsonArray matterHeads(const QString &subject, const QStringList &terms = {}) const;
     bool commitObservation(qint64 source, const QJsonObject &proposal, QString *failure = nullptr,
                            const QJsonArray &historyEvidence = {}, QJsonObject *conflict = nullptr);
+    // Owner-private, half-open time range. A capped/filtered scan never implies full coverage.
+    QList<HistoryTurn> privateConversation(const MemoryAgentScope &scope, const QString &channel,
+        const QString &session, QDateTime from, QDateTime until, int limit, bool &partial) const;
     QJsonArray historicalReports(const QString &subject, const QString &channel, const QString &session,
                                  const QString &before, const QStringList &terms, bool forRevision) const;
     void deferObservation(qint64 source, const QString &reason, bool rejected = false);
@@ -155,7 +160,8 @@ public:
     QJsonObject searchIndexStatus() const;
     int memoryChunkCount() const;
     QJsonArray searchMemoryChunks(const QStringList &terms, int limit = 40,
-                                  const QString &exactQuery = {}) const;
+                                  const QString &exactQuery = {},
+                                  const QList<QPair<QString,QString>> &userChatSources = {}) const;
     QJsonArray memoryChunksForEmbedding(int limit = 2000, QString *error = nullptr) const;
     QJsonArray memoryChunksMissingEmbedding(int limit, const QString &model,
                                            qlonglong afterId = 0, QString *error = nullptr) const;
@@ -815,11 +821,6 @@ public:
     bool updateEpisodicMemoryStatus(qlonglong id, const QString &status);
     int decayEpisodicMemory();
 
-    QString normalizeProfileKey(const QString &subject, const QString &rawKey);
-    QString mergeProfileValue(const QString &key, const QString &oldVal, const QString &newVal);
-    int levenshteinDistance(const QString &s1, const QString &s2);
-    int getEditDistanceThreshold(const QString &value);
-
 //记忆摘要crud
     bool addLongTermSummary(const QString &summaryText, qlonglong coveredEndId, const QString &sourceIdsJson,
                             const QString &channel = Channel::kPet, const QString &sessionId = Channel::kDefaultSession);
@@ -838,6 +839,7 @@ signals:
     void searchChunksChanged();
 
 private:
+    quint64 m_forgetRevision = 0;
     bool m_thoughtSchema = false;
     bool migrateThoughtSessions();
     bool appendWakeThought(qlonglong wake, int version, const QString &choice,

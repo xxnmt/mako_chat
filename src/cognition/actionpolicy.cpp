@@ -1218,7 +1218,7 @@ QString ActionPolicy::refExcerpt(const QString &ref, int maxChars, QString &repo
                 if (stamp.isValid()) reportedAt=stamp.toUTC().toString(Qt::ISODateWithMs);
             }
         }
-        return truncate(input.isEmpty() ? replyText(row.value(1).toString()) : input);
+        return truncate(input.isEmpty() ? replyText(confirmedReply(m_memory->m_db, turn, row.value(1).toString())) : input);
     }
     if (ref.startsWith(QStringLiteral("source/"))) {
         const auto id = ref.mid(QStringLiteral("source/").size()).section(':', 0, 0).toLongLong();
@@ -1319,7 +1319,7 @@ bool ActionPolicy::proposalEvidence(const QJsonArray &claims, QJsonArray *source
             row.prepare("SELECT raw_reply FROM chat_history WHERE id=? AND turn_state='handed_off'");
             row.addBindValue(ref.key().mid(5).section(':', 0, 0).toLongLong());
             if (!row.exec() || !row.next()) return false;
-            excerpt = replyText(row.value(0).toString());
+            excerpt = replyText(confirmedReply(m_memory->m_db, ref.key().mid(5).section(':',0,0).toLongLong(), row.value(0).toString()));
         } else {
             excerpt = refExcerpt(ref.key(), std::numeric_limits<int>::max(), reportedAt, &speaker);
         }

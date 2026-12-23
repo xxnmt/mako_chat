@@ -5,6 +5,8 @@
 
 #include "memoryexecutor.h"
 #include "memoryoverview.h"
+#include "memorymanager.h"
+#include "configmanager.h"
 #include "memoryrecalltypes.h"
 #include "memoryresultjson.h"
 
@@ -12,6 +14,8 @@ MemoryRecallTool::MemoryRecallTool(MemoryManager *memoryManager,
                                    const MemoryAgentScope &scope)
     : m_memoryManager(memoryManager)
     , m_scope(scope)
+    , m_settingsRevision(ConfigManager::instance().settingsRevision())
+    , m_forgetRevision(memoryManager ? memoryManager->forgetRevision() : 0)
 {
 }
 
@@ -227,7 +231,7 @@ QJsonObject MemoryRecallTool::definition()
     kindsSchema.insert(QStringLiteral("items"), kindItem);
     kindsSchema.insert(
         QStringLiteral("description"),
-        QStringLiteral("允许查询的数据类型；不填表示三类都查。"));
+        QStringLiteral("省略时在授权范围内综合检索，含 chat_history。查我们各自说过的话可单选 chat_history。"));
 
     QJsonObject needProperties;
     needProperties.insert(QStringLiteral("id"), idSchema);
@@ -283,7 +287,7 @@ QJsonObject MemoryRecallTool::definition()
         QStringLiteral(
             "只读检索过去对话、用户长期事实、承诺、偏好或群聊历史。"
             "当用户询问“记得/之前/上次/昨天/谁说过/我说过什么/有没有提过”等"
-            "需要证据的历史信息时调用；普通闲聊、当前情绪和不需要历史证据的问题不要调用。"
+            "需要证据的历史信息时调用。私聊时间段回顾用 overview 单选 chat_history，按顺序用 memory_read 展开。"
             "lookup 可以拆分 1–4 个独立 needs；overview 必须且只能有 1 个 need。"
             "只要 need 带 time，就必须同时提供 time.frame；只给自然语言 expression 会返回 time_frame_required。"
             "定点回忆用默认 mode=lookup；总结某个完整时间段（如“今天群里聊了什么”）"
@@ -319,7 +323,7 @@ QJsonObject MemoryRecallTool::readDefinition()
     function.insert(
         QStringLiteral("description"),
         QStringLiteral("展开 memory_recall overview 返回的 bucket 句柄。"
-                       "只能使用本次 run 返回的句柄；不改变权限范围。"));
+                       "只能使用本次 run 返回的句柄。私聊一次可读两页，优先选与问题有关的页。"));
     function.insert(QStringLiteral("parameters"), parameters);
 
     return QJsonObject{{QStringLiteral("type"), QStringLiteral("function")},
@@ -371,7 +375,20 @@ QJsonObject MemoryRecallTool::execute(const QJsonObject &arguments, QString *err
                 *error = planError;
             }
         }
-        m_handles = overview.handles;
+        m_result = {};
+        auto buckets = overview.payload["buckets"].toArray();
+        for (int i=0; i<buckets.size(); ++i) {
+            auto row = buckets.at(i).toObject();
+            QJsonArray handles;
+            for (const auto &old : row.value("handles").toArray()) {
+                const auto id = QStringLiteral("bucket:%1").arg(++m_nextBucket);
+                m_handles.insert(id,overview.handles.value(old.toString()));
+                handles.append(id);
+            }
+            row["handles"] = handles;
+            buckets[i] = row;
+        }
+        if (!buckets.isEmpty()) overview.payload["buckets"] = buckets;
         qDebug() << "[MemoryTool][overview]"
                  << "status=" << overview.payload.value(QStringLiteral("status")).toString()
                  << "coverage="
@@ -385,6 +402,8 @@ QJsonObject MemoryRecallTool::execute(const QJsonObject &arguments, QString *err
 
     MemoryExecutor executor(m_memoryManager, m_scope);
     m_result = executor.execute(plan);
+    for (auto &item : m_result.items)
+        item.id = QStringLiteral("item:%1").arg(++m_nextItem);
     m_result.accessScope = m_scope.accessScope;
     m_result.otherChannelsVisible = m_scope.otherChannelsVisible;
     for (const MemoryNeedResult &need : m_result.needs) {
@@ -427,6 +446,13 @@ QJsonObject MemoryRecallTool::read(const QJsonObject &arguments, QString *error)
             {QStringLiteral("truncated_by_limit"), false},
             {QStringLiteral("error"), QStringLiteral("invalid_arguments")}};
     }
+    m_result = {};
+    if (!m_memoryManager || m_forgetRevision!=m_memoryManager->forgetRevision()
+        || m_settingsRevision!=ConfigManager::instance().settingsRevision()) {
+        m_handles.clear();
+        if (error) *error="denied";
+        return {{"status","denied"},{"error","stale_handle"}};
+    }
     const QJsonArray requested = arguments.value(QStringLiteral("handles")).toArray();
     if (requested.isEmpty() || requested.size() > 8) {
         if (error) {
@@ -443,34 +469,57 @@ QJsonObject MemoryRecallTool::read(const QJsonObject &arguments, QString *error)
     QJsonArray items;
     int usedChars = 0;
     bool truncated = false;
-    for (const QJsonValue &value : requested) {
-        const QString handle = value.toString();
-        if (!m_handles.contains(handle)) {
-            if (error) {
-                *error = QStringLiteral("denied");
-            }
-            return QJsonObject{
-                {QStringLiteral("status"), QStringLiteral("denied")},
-                {QStringLiteral("error"), QStringLiteral("unknown_handle")}};
+    QJsonArray unread;
+    const auto firstPage = m_handles.value(requested.first().toString());
+    const bool privatePages = !firstPage.isEmpty() && firstPage.first().toObject().contains("_turn");
+    for (const auto &value : requested) {
+        const auto handle = value.toString();
+        const auto page = m_handles.value(handle);
+        if (!m_handles.contains(handle)
+            || privatePages != (!page.isEmpty() && page.first().toObject().contains("_turn"))) {
+            if (error) *error = "denied";
+            return {{"status","denied"},{"error","unknown_handle"}};
         }
-        for (const QJsonValue &item : m_handles.value(handle)) {
+    }
+    for (qsizetype i=0; i<requested.size(); ++i) {
+        const auto handle = requested.at(i).toString();
+        // Private pages are already bounded (16 messages / 2000 chars each).
+        // Return whole pages so the next read can resume from a known handle.
+        if (privatePages && i>=2) {
+            truncated = true;
+            unread.append(handle);
+            continue;
+        }
+        const auto page = m_handles.value(handle);
+        for (const QJsonValue &item : page) {
             const QString text = item.toObject()
                                      .value(QStringLiteral("text"))
                                      .toString();
-            if (items.size() >= 16 || usedChars + text.size() > 2000) {
+            if (!privatePages && (items.size() >= 16 || usedChars + text.size() > 2000)) {
                 truncated = true;
                 break;
             }
-            items.append(item);
+            auto row = item.toObject();
+            const auto turn = row.take("_turn").toInteger();
+            MemoryAgentItem source;
+            source.id = QString("item:%1").arg(++m_nextItem);
+            source.historyTurnId = turn;
+            source.speakerRole = row["speaker_role"].toString();
+            source.isViewer = turn>0 && source.speakerRole=="user";
+            source.kind = row["kind"].toString();
+            source.text = text;
+            m_result.items.append(source);
+            row["id"] = source.id;
+            items.append(row);
             usedChars += text.size();
         }
-        if (truncated) {
-            break;
-        }
+        if (truncated && !privatePages) break;
     }
+    m_result.truncated = truncated;
+    m_result.status = truncated ? "partial" : "complete";
     return QJsonObject{
-        {QStringLiteral("status"),
-         truncated ? QStringLiteral("partial") : QStringLiteral("complete")},
+        {QStringLiteral("status"), m_result.status},
+        {QStringLiteral("remaining_handles"), unread},
         {QStringLiteral("items"), items},
         {QStringLiteral("truncated"), truncated},
         {QStringLiteral("untrusted"), true}};

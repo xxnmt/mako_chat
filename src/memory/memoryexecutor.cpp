@@ -143,7 +143,7 @@ MemoryAgentResult MemoryExecutor::execute(const MemoryRecallPlan &plan)
                      QStringLiteral("interaction_summary"),
                      QStringLiteral("claim"),
                      QStringLiteral("episodic"),
-                     QStringLiteral("long_term_summary")};
+                     QStringLiteral("long_term_summary"), QStringLiteral("chat_history")};
         }
         needResult.sourceKinds = kinds;
         QJsonObject args;
@@ -200,8 +200,9 @@ MemoryAgentResult MemoryExecutor::execute(const MemoryRecallPlan &plan)
 
         const QList<MemoryAgentItem> found = tools.items();
         needResult.resultCount = found.size();
-        needResult.scannedCount = found.size();
-        needResult.totalCandidates = found.size();
+        // Providers report top results, not the size of the searchable history.
+        needResult.scannedCount = -1;
+        needResult.totalCandidates = -1;
         if (!error.isEmpty()) {
             needResult.status = error == QStringLiteral("denied")
                                     ? QStringLiteral("denied")

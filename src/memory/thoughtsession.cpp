@@ -296,8 +296,14 @@ bool MemoryManager::appendWakeThought(qlonglong wake,int version,const QString &
     q.finish();
     const auto question=spec["open_question"].toString().trimmed();
     const auto process=spec["process_kind"].toString(), mode=spec["formation_mode"].toString();
-    const auto disposition=spec["disposition"].toString(), prior=spec["previous"].toString();
+    auto disposition=spec["disposition"].toString();
+    const auto prior=spec["previous"].toString();
     const auto relation=spec["relation"].toString(), reason=spec["reason"].toString().trimmed();
+    if (!prior.isEmpty() && !spec.contains("disposition")) {
+        if (relation=="pause") disposition="paused";
+        else if (relation=="close") disposition="closed";
+        else if (relation=="correct" || relation=="continue" || relation=="refine") disposition="continue";
+    }
     const auto refs=spec["refs"].toArray();
     const auto visible=draft["visible"].toObject();
     for (const auto &field : {"open_question","previous","relation","reason"})

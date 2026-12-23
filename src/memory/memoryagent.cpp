@@ -69,8 +69,11 @@ bool hasOnlyKeys(const QJsonObject &args, const QStringList &allowed)
 }
 
 QString sourceLabelForSession(const MemoryAgentScope &scope,
-                              const QString &sourceSessionId)
+                              const QString &sourceSessionId, const QString &channel = Channel::kQQGroup)
 {
+    if (channel == Channel::kPet || channel == Channel::kQQPrivate)
+        return scope.channel == channel && scope.sessionId == sourceSessionId
+            ? QStringLiteral("current_private") : QStringLiteral("allowed_private");
     if (!sourceSessionId.isEmpty() && sourceSessionId == scope.sessionId) {
         return QStringLiteral("current_group");
     }
@@ -314,7 +317,7 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
                  QStringLiteral("interaction_summary"),
                  QStringLiteral("claim"),
                  QStringLiteral("episodic"),
-                 QStringLiteral("long_term_summary")};
+                 QStringLiteral("long_term_summary"), QStringLiteral("chat_history")};
     }
     const bool wantsRecent = kinds.contains(QStringLiteral("recent"))
                              || kinds.contains(QStringLiteral("group_recent"));
@@ -364,12 +367,87 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
     base.candidateLimit = config.candidateLimit;
     base.rerankLimit = config.rerankLimit;
 
+    // chat_history：用户发言与助手表达分角色提供；两者都可以被检索，
+    // 但助手只证明“她曾经这样说过”，不证明用户答应或事实已发生。
+    // Reserve part of a mixed request for first-hand words, leave room for summaries.
+    const int chatLimit = kinds.size() == 1 ? limit : (limit+1)/2;
+    if (kinds.contains(QStringLiteral("chat_history"))
+        && resultItems.size() < limit && m_memoryManager) {
+        const auto sources = MemorySourcePolicy::chatSources(m_scope);
+        if (!sources.isEmpty()) {
+            auto request = base;
+
+            request.sourceKinds = {"chat"};
+            request.purpose = QStringLiteral("tool.chat_history");
+            if (timeRange.valid) {
+                request.from = timeRange.from;
+                request.until = timeRange.to;
+            }
+
+            request.limit = chatLimit;
+            request.includeAuxiliarySources = false;
+            request.accept = [&](const MemoryEvidence &entry) {
+                return MemorySourcePolicy::canReadChatHistory(m_scope, entry.channel, entry.session);
+            };
+
+            QStringList allowed;
+            for (const auto &source : sources)
+                allowed.append(source.first + QLatin1Char('|') + source.second);
+            allowed.removeDuplicates();
+            request.allowedSources = allowed;
+
+            const auto unified = service.retrieve(request);
+            auto retrievalReport = unified.toJson();
+            retrievalReport.remove("evidence");
+            retrievalReport.insert("purpose", request.purpose);
+            retrievals.append(retrievalReport);
+            for (const auto &evidence : unified.evidence) {
+                if (resultItems.size() >= chatLimit)
+                    break;
+                if (evidence.sourceType != QStringLiteral("chat"))
+                    continue;
+                if (timeRange.valid && evidence.speechAt.isValid()
+                    && (evidence.speechAt < timeRange.from
+                        || evidence.speechAt >= timeRange.to))
+                    continue;
+                const QString text = MemoryTextUtils::sanitizePromptText(evidence.text);
+                if (text.isEmpty())
+                    continue;
+                const QString ref = evidence.sourceRef;
+                const bool assistant = evidence.speakerRole == QStringLiteral("assistant");
+                const QString idPart = ref.section(QLatin1Char(':'), 0, 0);
+                const qlonglong turnId = idPart.section(QLatin1Char('/'), 1, 1).toLongLong();
+                MemoryAgentItem item;
+                item.id = assistant
+                    ? QStringLiteral("reply:%1").arg(turnId)
+                    : QStringLiteral("chat:%1:user").arg(turnId);
+                item.kind = QStringLiteral("chat_history");
+                item.text = text;
+                item.time = evidence.speechAt;
+                item.source = sourceLabelForSession(m_scope, evidence.session, evidence.channel);
+                item.personId = evidence.speakerId;
+                item.speaker = evidence.speakerName;
+                item.speakerRole = evidence.speakerRole;
+                item.derived = evidence.derived;
+                item.historyTurnId = turnId;
+                item.sourceSessionId = evidence.session;
+                item.isViewer = evidence.own && !assistant;
+                const int before = m_ordered.size();
+                remember(item);
+                if (m_ordered.size() > before) {
+                    resultItems.append(itemToJson(item));
+                }
+            }
+        }
+
+    }
+
     // 1) recent raw messages：复用只读时间窗检索，服务端 scope 固定。
-    const bool includeSummaries = wantsInteractionSummary || timeRange.valid;
+    const bool includeSummaries = wantsInteractionSummary || (wantsRecent && timeRange.valid);
     const int recentLimit = (timeRange.valid && includeSummaries)
                                 ? qMin(limit, 2)
                                 : limit;
-    if (wantsRecent && !m_scope.allowedGroupIds.isEmpty()) {
+    if (wantsRecent && !m_scope.allowedGroupIds.isEmpty() && resultItems.size() < limit) {
         auto request = base;
 
         request.purpose = QStringLiteral("tool.recent");
@@ -412,7 +490,7 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
             item.kind = QStringLiteral("recent");
             item.text = text;
             item.time = evidence.speechAt;
-            item.source = sourceLabelForSession(m_scope, evidence.session);
+            item.source = sourceLabelForSession(m_scope, evidence.session, evidence.channel);
             item.groupLabel = groupLabelFor(evidence.session);
             item.personId = evidence.speakerId;
             item.rawEventId = evidence.sourceRef.mid(
@@ -478,7 +556,7 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
             item.kind = QStringLiteral("summary");
             item.text = text;
             item.time = evidence.speechAt;
-            item.source = sourceLabelForSession(m_scope, evidence.session);
+            item.source = sourceLabelForSession(m_scope, evidence.session, evidence.channel);
             item.groupLabel = groupLabelFor(evidence.session);
             item.interactionId = evidence.sourceRef.mid(
                 QStringLiteral("interaction/").size()).toLongLong();
@@ -617,7 +695,7 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
             item.time = memory.eventTime;
             item.source = memory.origin == QStringLiteral("pet")
                               ? QStringLiteral("internal")
-                              : sourceLabelForSession(m_scope, memory.sessionId);
+                              : sourceLabelForSession(m_scope, memory.sessionId, memory.origin);
             item.personId = memory.subject;
             item.episodicId = memory.id;
             item.sourceSessionId = memory.sessionId;
@@ -680,7 +758,7 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
             item.text = text;
             item.source = evidence.session == Channel::kDefaultSession
                 ? QStringLiteral("internal")
-                : sourceLabelForSession(m_scope, evidence.session);
+                : sourceLabelForSession(m_scope, evidence.session, evidence.channel);
             item.longTermSummaryId = evidence.sourceRef.mid(
                 QStringLiteral("summary/").size()).toLongLong();
             item.sourceSessionId = evidence.session;
@@ -689,88 +767,6 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
             if (m_ordered.size() > before)
                 resultItems.append(itemToJson(item));
         }
-    }
-
-    // 6) chat_history：用户发言与助手表达分角色提供；两者都可以被检索，
-    // 但助手只证明“她曾经这样说过”，不证明用户答应或事实已发生。
-    if (kinds.contains(QStringLiteral("chat_history"))
-        && resultItems.size() < limit && m_memoryManager) {
-        QList<QPair<QString, QString>> sources;
-        if (MemorySourcePolicy::canReadChatHistory(
-                m_scope, Channel::kPet, Channel::kDefaultSession)) {
-            sources.append({Channel::kPet, Channel::kDefaultSession});
-        }
-        if (MemorySourcePolicy::canReadChatHistory(
-                m_scope, m_scope.channel, m_scope.sessionId)
-            && !sources.contains({m_scope.channel, m_scope.sessionId})) {
-            sources.append({m_scope.channel, m_scope.sessionId});
-        }
-        if (m_scope.viewerIsOwner && m_scope.ownerCrossChannelPrivate) {
-            sources.append({Channel::kPet, Channel::kDefaultSession});
-            for (const auto &account : m_scope.recentQueryTemplate.viewerIds)
-                sources.append({Channel::kQQPrivate, account});
-        }
-        if (!sources.isEmpty()) {
-            auto request = base;
-
-            request.sourceKinds = {"chat"};
-            request.purpose = QStringLiteral("tool.chat_history");
-            if (timeRange.valid) {
-                request.from = timeRange.from;
-                request.until = timeRange.to;
-            }
-
-            request.limit = limit;
-
-            QStringList allowed;
-            for (const auto &source : sources)
-                allowed.append(source.first + QLatin1Char('|') + source.second);
-            request.allowedSources = allowed;
-
-            const auto unified = service.retrieve(request);
-            auto retrievalReport = unified.toJson();
-            retrievalReport.remove("evidence");
-            retrievalReport.insert("purpose", request.purpose);
-            retrievals.append(retrievalReport);
-            for (const auto &evidence : unified.evidence) {
-                if (resultItems.size() >= limit)
-                    break;
-                if (evidence.sourceType != QStringLiteral("chat"))
-                    continue;
-                if (timeRange.valid && evidence.speechAt.isValid()
-                    && (evidence.speechAt < timeRange.from
-                        || evidence.speechAt >= timeRange.to))
-                    continue;
-                const QString text = MemoryTextUtils::sanitizePromptText(evidence.text);
-                if (text.isEmpty())
-                    continue;
-                const QString ref = evidence.sourceRef;
-                const bool assistant = evidence.speakerRole == QStringLiteral("assistant");
-                const QString idPart = ref.section(QLatin1Char(':'), 0, 0);
-                const qlonglong turnId = idPart.section(QLatin1Char('/'), 1, 1).toLongLong();
-                MemoryAgentItem item;
-                item.id = assistant
-                    ? QStringLiteral("reply:%1").arg(turnId)
-                    : QStringLiteral("chat:%1:user").arg(turnId);
-                item.kind = QStringLiteral("chat_history");
-                item.text = text;
-                item.time = evidence.speechAt;
-                item.source = sourceLabelForSession(m_scope, evidence.session);
-                item.personId = evidence.speakerId;
-                item.speaker = evidence.speakerName;
-                item.speakerRole = evidence.speakerRole;
-                item.derived = evidence.derived;
-                item.historyTurnId = turnId;
-                item.sourceSessionId = evidence.session;
-                item.isViewer = evidence.own && !assistant;
-                const int before = m_ordered.size();
-                remember(item);
-                if (m_ordered.size() > before) {
-                    resultItems.append(itemToJson(item));
-                }
-            }
-        }
-
     }
 
     QJsonObject result;

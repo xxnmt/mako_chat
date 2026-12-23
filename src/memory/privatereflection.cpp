@@ -1,3 +1,4 @@
+#include "replyprojection.h"
 #include "memorymanager.h"
 #include "reviewtransaction.h"
 #include "memoryreadpolicy.h"
@@ -294,10 +295,7 @@ QJsonObject MemoryManager::claimPrivateReflection(int dailyLimit, int cooldownSe
         const int version = q.value(5).toInt()+1;
         const auto reported = q.value(4).toString();
         const auto channel=q.value(1).toString(), session=q.value(2).toString();
-        QStringList words;
-        for (const auto &sentence : QJsonDocument::fromJson(q.value(6).toByteArray()).object()["sentences"].toArray())
-            words.append(sentence.toObject()["zh_text"].toString());
-        QString ownReply=words.join('\n');
+        QString ownReply=expressionText(confirmedReply(m_db,id,q.value(6).toString()));
         if (!policy.allows(q.value(1).toString(),q.value(2).toString(),ownReply)) ownReply.clear();
         const auto handoff=q.value(7).toString();
         q.finish();

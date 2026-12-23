@@ -8,9 +8,10 @@
 inline QString confirmedReply(QSqlDatabase db, qlonglong turn, const QString &raw)
 {
     QSqlQuery q(db);
-    q.prepare("SELECT ref,state,text FROM delivery_ledger WHERE kind='reply' AND ref LIKE ?");
+    q.prepare("SELECT ref,state,text FROM delivery_ledger WHERE kind='reply' AND ref>=? AND ref<?");
     const QString prefix=QString("reply:%1:").arg(turn);
-    q.addBindValue(prefix+"%");
+    q.addBindValue(prefix);
+    q.addBindValue(QString("reply:%1;").arg(turn));
     if (!q.exec()) return {};
     bool tracked=false;
     QMap<int,QString> accepted;
@@ -28,4 +29,21 @@ inline QString confirmedReply(QSqlDatabase db, qlonglong turn, const QString &ra
             visible.append(sentences[i]);
     if (visible.isEmpty()) return {};
     return QString::fromUtf8(QJsonDocument(QJsonObject{{"sentences",visible}}).toJson(QJsonDocument::Compact));
+}
+
+// 她说过的话：raw_reply 是 {sentences:[{zh_text,...}]}；老数据可能是纯文本。
+inline QString expressionText(const QString &rawReply)
+{
+    const QString raw = rawReply.trimmed();
+    if (raw.isEmpty()) return {};
+    const QJsonDocument document = QJsonDocument::fromJson(raw.toUtf8());
+    if (document.isObject()) {
+        QStringList parts;
+        for (const auto &value : document.object().value(QStringLiteral("sentences")).toArray()) {
+            const auto text = value.toObject().value(QStringLiteral("zh_text")).toString().trimmed();
+            if (!text.isEmpty()) parts.append(text);
+        }
+        if (!parts.isEmpty()) return parts.join(QLatin1Char('\n'));
+    }
+    return raw.startsWith(QLatin1Char('{')) ? QString{} : raw;
 }

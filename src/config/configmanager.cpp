@@ -83,6 +83,7 @@ bool ConfigManager::loadSetting()
         m_ttsUrl = "http://127.0.0.1:9880";
     }
 
+    ++m_settingsRevision;
     m_memoryPolicy = MemoryPolicyConfig{};
     m_debugFullLogs = false;
     m_shortMemoryLength = 15;
@@ -1078,6 +1079,7 @@ QQGroupMemoryConfig ConfigManager::getQQGroupMemoryConfig() const
 
 void ConfigManager::reloadIdentity()
 {
+    ++m_settingsRevision;
     m_identityLoaded = false;
     m_selfQQ.clear();
     m_masterQQ.clear();

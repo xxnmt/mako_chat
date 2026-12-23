@@ -188,6 +188,7 @@ public:
     bool contextActualEnabled() const;
     QQConfig getQQConfig() const;
     MemoryPolicyConfig getMemoryPolicyConfig() const;
+    quint64 settingsRevision() const { return m_settingsRevision; }
     QQGroupMemoryConfig getQQGroupMemoryConfig() const;
     void reloadIdentity();                // 重新读取 identity.json（配置热更新/测试用）
     void loadIdentityConfig();            // 启动时显式加载 identity.json（触发校验与日志）
@@ -218,6 +219,7 @@ private:
     QString m_qqAccessToken;
     QQReplyPolicy m_qqReply;
     QQGroupMemoryConfig m_qqGroupMemory;
+    quint64 m_settingsRevision = 0;
     MemoryPolicyConfig m_memoryPolicy;
     bool m_debugFullLogs = false;
     int m_summaryMemoryLength=15;          // 长期记忆自动摘轮数（未摘要轮次阈值）

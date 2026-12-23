@@ -26,6 +26,7 @@ public:
     static bool canReadLongTermSummary(const MemoryAgentScope &scope,
                                        const QString &channel,
                                        const QString &sessionId);
+    static QList<QPair<QString,QString>> chatSources(const MemoryAgentScope &scope);
     static bool canReadChatHistory(const MemoryAgentScope &scope,
                                    const QString &channel,
                                    const QString &sessionId);

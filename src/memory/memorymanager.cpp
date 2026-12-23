@@ -193,7 +193,7 @@ bool MemoryManager::saveQATurn(const QString &userInput, const QString &rawReply
 
     if (query.numRowsAffected() != 1) return false;
     const qlonglong indexedTurn = receivedTurn > 0 ? receivedTurn : query.lastInsertId().toLongLong();
-    if (indexedTurn > 0 && !indexChatTurn(indexedTurn))
+    if (indexedTurn > 0 && !meta.sensitive && !indexChatTurn(indexedTurn))
         qWarning() << "[MemoryIndex] incremental chat index failed:" << indexedTurn;
     else if (indexedTurn > 0 && !meta.sensitive)
         emit searchChunksChanged();
@@ -813,6 +813,11 @@ bool MemoryManager::recordDeliveryOutcome(const QString &kind, const QString &re
         qWarning() << "[Delivery] outcome 写入失败" << kind << ref << outcome << q.lastError();
         return false;
     }
+    // Acknowledgements arrive after saveQATurn. Never let index maintenance undo a receipt.
+    if (kind == "reply" && ref.startsWith("reply:")) {
+        const auto id = ref.section(':',1,1).toLongLong();
+        if (id > 0 && indexChatTurn(id)) emit searchChunksChanged();
+    }
     return true;
 }
 
@@ -1325,16 +1330,9 @@ bool MemoryManager::rebuildSearchIndex(QString *error)
                       QStringLiteral("user"), timestamp, QStringLiteral("original"),
                       privacy, QStringLiteral("chat_history"), QString::number(id)))
             return fail(error ? *error : QStringLiteral("chat user chunk"));
-        const auto root = QJsonDocument::fromJson(rawReply.toUtf8()).object();
-        QStringList replyParts;
-        for (const auto &value : root.value(QStringLiteral("sentences")).toArray()) {
-            const auto zh = value.toObject().value(QStringLiteral("zh_text")).toString().trimmed();
-            if (!zh.isEmpty()) replyParts.append(zh);
-        }
-        if (replyParts.isEmpty() && !rawReply.trimmed().startsWith(QLatin1Char('{')))
-            replyParts.append(rawReply.trimmed());
+        const auto delivered = expressionText(confirmedReply(m_db,id,rawReply));
         if (!addChunk(QStringLiteral("chat"), QStringLiteral("chat/%1:assistant").arg(id),
-                      QStringLiteral("turn_assistant"), replyParts.join(QLatin1Char('\n')),
+                      QStringLiteral("turn_assistant"), delivered,
                       channel, session, QStringLiteral("mako"), QStringLiteral("茉子"),
                       QStringLiteral("assistant"), timestamp, QStringLiteral("assistant_expression"),
                       privacy, QStringLiteral("chat_history"), QString::number(id)))
@@ -1439,21 +1437,53 @@ QJsonObject MemoryManager::searchIndexStatus() const
     return status;
 }
 
+namespace {
+// A database upgraded in place can still have pre-receipt assistant chunks.
+// Match by indexed turn id and (kind,ref) range; do not scan the ledger per row.
+// A mixed old chunk is unavailable until refreshed, never paired with its stale vector.
+QString readableChunk()
+{
+    return QStringLiteral(R"SQL(
+     AND (c.source_type <> 'chat' OR EXISTS (
+        SELECT 1 FROM chat_history h
+        WHERE h.id=CAST(substr(c.source_ref,6) AS INTEGER) AND h.sensitive=0
+          AND h.channel=c.channel AND h.session_id=c.session_id AND (
+            c.chunk_kind <> 'turn_assistant'
+            OR NOT EXISTS (SELECT 1 FROM delivery_ledger d WHERE d.kind='reply'
+                 AND d.ref>='reply:'||h.id||':' AND d.ref<'reply:'||h.id||';')
+            OR c.text=(SELECT group_concat(part,char(10)) FROM (
+                 SELECT trim(d.text) AS part FROM delivery_ledger d WHERE d.kind='reply'
+                  AND d.ref>='reply:'||h.id||':' AND d.ref<'reply:'||h.id||';'
+                  AND d.state='protocol_accepted' AND trim(d.text)<>''
+                 ORDER BY CAST(substr(d.ref,length('reply:'||h.id||':')+1) AS INTEGER)))
+          )))
+    )SQL");
+}
+}
+
 QJsonArray MemoryManager::searchMemoryChunks(const QStringList &terms, int limit,
-                                             const QString &exactQuery) const
+                                             const QString &exactQuery,
+                                             const QList<QPair<QString,QString>> &userChatSources) const
 {
     QJsonArray result;
     QString sql = QStringLiteral(
         "SELECT id,source_type,source_ref,chunk_kind,derived,text,content_hash,channel,session_id,"
         "speaker_id,speaker_name,speaker_role,speech_at,event_time,recorded_at,privacy,status "
-        "FROM memory_chunks WHERE status='active' AND index_generation=1");
+        "FROM memory_chunks c WHERE status='active' AND index_generation=1");
+    if (!userChatSources.isEmpty()) {
+        QStringList sources;
+        for (qsizetype i=0; i<userChatSources.size(); ++i)
+            sources.append("(c.channel=? AND c.session_id=?)");
+        sql += " AND c.source_type='chat' AND c.chunk_kind='turn_user' AND ("
+            + sources.join(" OR ") + ")";
+    }
     QStringList safe;
     for (const auto &term : terms) {
         const auto trimmed = term.trimmed();
         if (trimmed.isEmpty() || safe.contains(trimmed))
             continue;
         safe.append(trimmed);
-        if (safe.size() >= 8)
+        if (safe.size() >= 32)
             break;
     }
     const QString exact = exactQuery.trimmed();
@@ -1465,12 +1495,17 @@ QJsonArray MemoryManager::searchMemoryChunks(const QStringList &terms, int limit
             clauses.append(QStringLiteral("text LIKE ?"));
         sql += QStringLiteral(" AND (") + clauses.join(QStringLiteral(" OR ")) + QStringLiteral(")");
     }
+    sql += readableChunk();
     if (!exact.isEmpty())
         sql += QStringLiteral(" ORDER BY CASE WHEN text LIKE ? THEN 0 ELSE 1 END,datetime(speech_at) DESC,id DESC LIMIT ?");
     else
         sql += QStringLiteral(" ORDER BY datetime(speech_at) DESC,id DESC LIMIT ?");
     QSqlQuery q(m_db);
     q.prepare(sql);
+    for (const auto &[channel,session] : userChatSources) {
+        q.addBindValue(channel);
+        q.addBindValue(session);
+    }
     for (const auto &term : safe)
         q.addBindValue(QStringLiteral("%") + term + QStringLiteral("%"));
     if (!exact.isEmpty())
@@ -1502,8 +1537,7 @@ QJsonArray MemoryManager::memoryChunksForEmbedding(int limit, QString *error) co
         "SELECT id,source_type,source_ref,chunk_kind,derived,text,content_hash,"
         "channel,session_id,speaker_id,speaker_name,speaker_role,"
         "speech_at,event_time,recorded_at,privacy,status "
-        "FROM memory_chunks WHERE status='active' AND index_generation=1 "
-        "ORDER BY id");
+        "FROM memory_chunks c WHERE status='active' AND index_generation=1 ") + readableChunk() + " ORDER BY id";
     if (limit > 0)
         sql += QStringLiteral(" LIMIT ?");
     q.prepare(sql);
@@ -1541,7 +1575,7 @@ QJsonArray MemoryManager::memoryChunksMissingEmbedding(int limit, const QString 
               "FROM memory_chunks c WHERE c.status='active' AND c.index_generation=1 "
               "AND c.id>? AND NOT EXISTS (SELECT 1 FROM memory_embeddings e WHERE e.chunk_id=c.id "
               "AND e.model_config=? AND e.content_hash=c.content_hash) "
-              "ORDER BY c.id LIMIT ?");
+              + readableChunk() + " ORDER BY c.id LIMIT ?");
     q.addBindValue(afterId);
     q.addBindValue(model);
     q.addBindValue(qMax(1, limit));
@@ -1869,20 +1903,12 @@ bool MemoryManager::indexChatTurn(qlonglong id)
             return false;
     }
 
-    const auto root = QJsonDocument::fromJson(rawReply.toUtf8()).object();
-    QStringList replyParts;
-    for (const auto &value : root.value(QStringLiteral("sentences")).toArray()) {
-        const auto zh = value.toObject().value(QStringLiteral("zh_text")).toString().trimmed();
-        if (!zh.isEmpty()) replyParts.append(zh);
-    }
-    if (replyParts.isEmpty() && !rawReply.trimmed().startsWith(QLatin1Char('{')))
-        replyParts.append(rawReply.trimmed());
     MemoryChunkWrite assistant;
     assistant.sourceType = QStringLiteral("chat");
     assistant.sourceRef = QStringLiteral("chat/%1:assistant").arg(id);
     assistant.chunkKind = QStringLiteral("turn_assistant");
     assistant.derived = QStringLiteral("assistant_expression");
-    assistant.text = replyParts.join(QLatin1Char('\n'));
+    assistant.text = expressionText(confirmedReply(m_db,id,rawReply));
     assistant.channel = channel;
     assistant.session = session;
     assistant.speakerId = QStringLiteral("mako");
@@ -1897,8 +1923,8 @@ bool MemoryManager::indexChatTurn(qlonglong id)
 
 bool MemoryManager::localMatterScope(const RequestMeta &audience) const
 {
-    return (audience.channel == Channel::kPet || audience.channel == Channel::kQQPrivate)
-        && !ConfigManager::instance().getMemoryPolicyConfig().agent.ownerCrossChannelPrivate;
+    return audience.channel == Channel::kQQGroup || audience.subject != "user"
+        || !ConfigManager::instance().getMemoryPolicyConfig().agent.ownerCrossChannelPrivate;
 }
 
 QJsonArray MemoryManager::matterEvidence(const RequestMeta &audience, const QString &matter) const{
@@ -1917,7 +1943,7 @@ QJsonArray MemoryManager::matterEvidence(const RequestMeta &audience, const QStr
 QString MemoryManager::conversationPhase(const RequestMeta &audience) const
 {
     QSqlQuery q(m_db);
-    q.prepare("SELECT raw_reply,turn_state,turn_detail FROM chat_history WHERE channel=? AND session_id=? AND subject=? "
+    q.prepare("SELECT raw_reply,turn_state,turn_detail,id FROM chat_history WHERE channel=? AND session_id=? AND subject=? "
               "AND sensitive=0 AND turn_kind='reply' AND turn_state IN ('quiet','handed_off','legacy') ORDER BY id DESC LIMIT 1");
     q.addBindValue(audience.channel);
     q.addBindValue(audience.sessionId);
@@ -1925,6 +1951,7 @@ QString MemoryManager::conversationPhase(const RequestMeta &audience) const
     if (!q.exec() || !q.next()) return {};
     if (q.value(1).toString() == "quiet") return q.value(2).toString();
     const auto reply = QJsonDocument::fromJson(q.value(0).toByteArray()).object();
+    if (confirmedReply(m_db,q.value(3).toLongLong(),q.value(0).toString()).isEmpty()) return {};
     if (reply["sentences"].toArray().isEmpty()) return {};
     return reply["conversation_action"].toString();
 }
@@ -2217,6 +2244,7 @@ bool MemoryManager::deleteTurnByID(int id)
         qDebug()<<"[MemoryManager]删除id:"<<id<<"的记录失败:"<<query.lastError();
         return false;
     }
+    ++m_forgetRevision;
     emit understandingChanged();
     qDebug()<<"[MemoryManager]删除id:"<<id<<"的记录成功";
     return true;
@@ -2237,6 +2265,7 @@ bool MemoryManager::clearAllHistory()
         return false;
     }
     qDebug()<<"[MemoryManager]清空记录成功";
+    ++m_forgetRevision;
     emit understandingChanged();
     return true;
 }
@@ -2338,6 +2367,7 @@ QList<HistoryTurn> MemoryManager::getUnsummarizedTurns(qlonglong &outLastEndId, 
     QList<HistoryTurn> turns;
     outSourceIds.clear();
     outLastEndId = -1;
+    const MemoryReadPolicy policy;
     if(!m_db.open()){
         qDebug()<<"[MemoryManager]数据库打开失败:"<<m_db.lastError();
         return turns;
@@ -2348,7 +2378,7 @@ QList<HistoryTurn> MemoryManager::getUnsummarizedTurns(qlonglong &outLastEndId, 
         SELECT id, user_input, raw_reply, turn_kind, subject, speaker, timestamp
         FROM chat_history
         WHERE channel = :channel AND session_id = :session_id
-          AND (:through=0 OR id<=:through)
+          AND sensitive=0 AND (:through=0 OR id<=:through)
           AND id > (SELECT COALESCE(MAX(covered_turn_end_id), 0) FROM long_term_summary
                     WHERE channel = :channel2 AND session_id = :session_id2)
         ORDER BY id ASC;
@@ -2366,7 +2396,9 @@ QList<HistoryTurn> MemoryManager::getUnsummarizedTurns(qlonglong &outLastEndId, 
             turn.id = id;
             turn.timestamp = query.value("timestamp").toDateTime();
             turn.userInput = query.value("user_input").toString();
-            turn.rawReply = query.value("raw_reply").toString();
+            if (!policy.allows(channel,sessionId,turn.userInput)) continue;
+            turn.rawReply = confirmedReply(m_db,id,query.value("raw_reply").toString());
+            if (!policy.allows(channel,sessionId,turn.rawReply)) turn.rawReply.clear();
             turn.turnKind = query.value("turn_kind").toString();
             turn.subject = query.value("subject").toString();
             turn.speaker = query.value("speaker").toString();
@@ -2393,43 +2425,18 @@ bool MemoryManager::upsertCharacterProfile(const QString &subject, const QString
         qDebug() << "[MemoryManager]数据库打开失败:" << m_db.lastError();
         return false;
     }
+    const auto dimension = key.trimmed();
+    const auto updated = value.trimmed();
+    if (subject.trimmed().isEmpty() || dimension.isEmpty() || updated.isEmpty()) return false;
+    // The extractor returns the complete revised value, not an additive fragment.
     QSqlQuery query(m_db);
-    // key 归一化：同 subject 内用编辑距离匹配已有 key，避免语义重复
-    QString normalizedKey = normalizeProfileKey(subject, key);
-    // 先尝试查询已有记录（同 subject + normalizedKey）
-    query.prepare("SELECT id, value FROM character_profile WHERE subject=? AND key=?");
+    query.prepare("INSERT INTO character_profile(subject,key,value) VALUES(?,?,?) "
+                  "ON CONFLICT(subject,key) DO UPDATE SET value=excluded.value,"
+                  "updated_at=datetime('now','localtime') WHERE character_profile.value<>excluded.value");
     query.addBindValue(subject);
-    query.addBindValue(normalizedKey);
-    if (query.exec() && query.next()) {
-        int existingId = query.value(0).toInt();
-        QString existingValue = query.value(1).toString();
-        // 合并 value：去重合并
-        QString mergedValue = mergeProfileValue(normalizedKey, existingValue, value);
-        query.prepare("UPDATE character_profile SET value=?, updated_at=? WHERE id=?");
-        query.addBindValue(mergedValue);
-        query.addBindValue(QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss"));
-        query.addBindValue(existingId);
-        if (!query.exec()) {
-            qDebug() << "[MemoryManager]更新角色档案失败:" << query.lastError();
-            return false;
-        }
-        qDebug() << "[MemoryManager]角色档案已更新:" << subject << normalizedKey << mergedValue;
-        return true;
-    } else {
-        // 新增
-        query.prepare("INSERT OR REPLACE INTO character_profile (subject, key, value, updated_at) VALUES (?, ?, ?, ?)");
-        query.addBindValue(subject);
-        query.addBindValue(normalizedKey);
-        query.addBindValue(value);
-        query.addBindValue(QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss"));
-        if (!query.exec()) {
-            qDebug() << "[MemoryManager]新增角色档案失败:" << query.lastError();
-            return false;
-        }
-        qDebug() << "[MemoryManager]角色档案已新增:" << subject << normalizedKey
-                 << "valueLen=" << value.size();
-        return true;
-    }
+    query.addBindValue(dimension);
+    query.addBindValue(updated);
+    return query.exec();
 }
 
 QList<CharacterProfile> MemoryManager::getCharacterProfiles(const QString &subject)
@@ -2477,6 +2484,7 @@ bool MemoryManager::deleteCharacterProfile(qlonglong id)
         return false;
     }
     qDebug() << "[MemoryManager]角色档案已删除 id=" << id;
+    ++m_forgetRevision;
     return true;
 }
 
@@ -2606,6 +2614,7 @@ bool MemoryManager::deleteEpisodicMemory(qlonglong id)
         return false;
     }
     qDebug() << "[MemoryManager]情景记忆已删除 id=" << id;
+    ++m_forgetRevision;
     return true;
 }
 
@@ -2667,81 +2676,6 @@ int MemoryManager::decayEpisodicMemory()
         qDebug()<<"[MemoryManager]情景记忆衰减失败:"<<err.text();
         return -1;
     }
-}
-
-QString MemoryManager::normalizeProfileKey(const QString &subject, const QString &rawKey)
-{
-    QSqlQuery query(m_db);
-    query.prepare("SELECT DISTINCT key FROM character_profile WHERE subject=?");
-    query.addBindValue(subject);
-    if(!query.exec()){
-        qDebug()<<"[MemoryManager]归一化查询失败，保留原key:"<<rawKey;
-        return rawKey;
-    }
-    QStringList existingKeys;
-    while(query.next()){
-        existingKeys<<query.value(0).toString();
-    }
-    //全匹配
-    if(existingKeys.contains(rawKey)){
-        return rawKey;
-    }
-    //编辑距离模糊匹配（同 subject 内）
-    int threshold=getEditDistanceThreshold(rawKey);
-    QString bestMatch;
-    int minDist=threshold+1;
-    for (const QString &existingKey : existingKeys) {
-        int dist =levenshteinDistance(rawKey, existingKey);
-        if (dist <= threshold && dist < minDist) {
-            minDist = dist;
-            bestMatch = existingKey;
-        }
-    }
-    if (!bestMatch.isEmpty()) {
-        qDebug()<<"[MemoryManager]key归一化["<<subject<<"]:"<<rawKey<<"->"<<bestMatch<<"编辑距离="<<minDist;
-        return bestMatch;
-    }
-    qDebug()<<"[MemoryManager]新key维度["<<subject<<"]:"<<rawKey;
-    return rawKey;
-}
-
-QString MemoryManager::mergeProfileValue(const QString &key, const QString &oldVal, const QString &newVal)
-{
-    //同key的值value的合并逻辑
-
-    if (newVal.isEmpty()) return oldVal;
-    if (newVal.length() >= oldVal.length()) return newVal;
-    return oldVal;
-}
-
-int MemoryManager::levenshteinDistance(const QString &s1, const QString &s2)
-{
-    int n=s1.length();
-    int m=s2.length();
-    if(m==0)return m;
-    if(n==0)return n;
-
-    QVector<QVector<int>>dp(n+1,QVector<int>(m+1));
-
-    for (int i = 0; i <= n; i++) dp[i][0] = i;
-    for (int j = 0; j <= m; j++) dp[0][j] = j;
-
-    for(int i=1;i<=n;i++){
-        for(int j =1;j<=m;j++) {
-            int cost=(s1[i-1]==s2[j-1]?0:1);
-            dp[i][j]=qMin(qMin(dp[i-1][j]+1,dp[i][j-1]+1),dp[i-1][j-1]+cost);
-        }
-    }
-    return dp[n][m];
-}
-
-int MemoryManager::getEditDistanceThreshold(const QString &value)
-{
-    int len = value.length();
-    if (len <= 4) return 1;
-    if (len <= 8) return 2;
-    if (len <= 12) return 3;
-    return 4;
 }
 
 bool MemoryManager::addLongTermSummary(const QString &summaryText, qlonglong coveredEndId, const QString &sourceIdsJson, const QString &channel, const QString &sessionId)
@@ -2834,6 +2768,7 @@ bool MemoryManager::deleteLongTermSummary(qlonglong id)
         return false;
     }
     qDebug()<<"[MemoryManager]删除记忆摘要成功";
+    ++m_forgetRevision;
     return true;
 }
 
@@ -9108,23 +9043,6 @@ QString snapshotIsoText(const QString &stored)
     return value.isValid() ? value.toUTC().toString(Qt::ISODateWithMs) : stored.trimmed();
 }
 
-// 她说过的话：raw_reply 是 {sentences:[{zh_text,...}]}；老数据可能是纯文本。
-QString snapshotExpressionText(const QString &rawReply)
-{
-    const QString raw = rawReply.trimmed();
-    if (raw.isEmpty()) return {};
-    const QJsonDocument document = QJsonDocument::fromJson(raw.toUtf8());
-    if (document.isObject()) {
-        QStringList parts;
-        for (const auto &value : document.object().value(QStringLiteral("sentences")).toArray()) {
-            const auto text = value.toObject().value(QStringLiteral("zh_text")).toString().trimmed();
-            if (!text.isEmpty()) parts.append(text);
-        }
-        if (!parts.isEmpty()) return parts.join(QLatin1Char('\n'));
-    }
-    return raw.startsWith(QLatin1Char('{')) ? QString{} : raw;
-}
-
 } // namespace
 
 QJsonArray MemoryManager::recentOwnerObservations(const QString &subject,const QString &channel,
@@ -9212,7 +9130,7 @@ QJsonArray MemoryManager::recentSelfExpressions(const QString &subject,const QSt
         if (queried) ++*queried;
         const auto rowChannel=q.value(4).toString();
         const auto rowSession=q.value(5).toString();
-        const auto text=snapshotExpressionText(q.value(2).toString());
+        const auto text=expressionText(confirmedReply(m_db,q.value(0).toLongLong(),q.value(2).toString()));
         if (text.isEmpty() || !policy.allows(rowChannel,rowSession,text)) continue;
         rows.append(QJsonObject{{QStringLiteral("ref"),QStringLiteral("chat/%1").arg(q.value(0).toLongLong())},
                                 {QStringLiteral("kind"),q.value(1).toString()},
@@ -9550,7 +9468,11 @@ QJsonObject MemoryManager::reviewInteractionTimes(const QString &channel,const Q
         "AND s.session=h.session_id AND s.subject=h.subject AND s.input=h.user_input "
         "WHERE h.subject=? AND h.sensitive=0 AND h.turn_state='handed_off' "
         "AND h.turn_kind IN ('reply','proactive') "
-        "AND h.raw_reply IS NOT NULL AND h.raw_reply<>''");
+        "AND h.raw_reply IS NOT NULL AND h.raw_reply<>'' "
+        "AND (NOT EXISTS (SELECT 1 FROM delivery_ledger d WHERE kind='reply' "
+        "AND d.ref>='reply:'||h.id||':' AND d.ref<'reply:'||h.id||';') "
+        "OR EXISTS (SELECT 1 FROM delivery_ledger d WHERE kind='reply' AND state='protocol_accepted' "
+        "AND d.ref>='reply:'||h.id||':' AND d.ref<'reply:'||h.id||';'))");
     const QString sessionOutbound = firstTime(
         outboundSql + sessionScopeSuffix + QStringLiteral(" ORDER BY h.id DESC LIMIT 1"),
         sessionBinds);
