@@ -922,7 +922,7 @@ void AppController::initConnections()
                 continue;
             }
             if (!subject.isEmpty() && !key.isEmpty() && !value.isEmpty()) {
-                m_memoryManager->upsertCharacterProfile(subject, key, value);
+                m_memoryManager->applyProfileUpdate(obj, meta);
             }
         }
 

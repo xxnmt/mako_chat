@@ -69,6 +69,7 @@ MemoryAgentResult MemoryExecutor::execute(const MemoryRecallPlan &plan)
 {
     MemoryAgentResult result;
     result.accessScope = m_scope.accessScope;
+    const int perNeedLimit = qBound(1, m_scope.maxResults, 8);
     result.otherChannelsVisible = m_scope.otherChannelsVisible;
     result.needs.reserve(plan.needs.size());
     QHash<QString, int> itemIndexByToolId;
@@ -149,7 +150,7 @@ MemoryAgentResult MemoryExecutor::execute(const MemoryRecallPlan &plan)
         QJsonObject args;
         args.insert(QStringLiteral("query"), need.query);
         args.insert(QStringLiteral("kinds"), QJsonArray::fromStringList(kinds));
-        args.insert(QStringLiteral("limit"), qMin(8, qMax(1, m_scope.maxResults)));
+        args.insert(QStringLiteral("limit"), perNeedLimit);
         args.insert(QStringLiteral("time_target"),
                     memoryTimeTargetToString(need.timeTarget));
 
@@ -192,7 +193,7 @@ MemoryAgentResult MemoryExecutor::execute(const MemoryRecallPlan &plan)
         }
 
         MemoryAgentScope needScope = m_scope;
-        needScope.maxResults = qMin(8, qMax(1, m_scope.maxResults));
+        needScope.maxResults = perNeedLimit;
         MemoryAgentTools tools(m_memoryManager, needScope, false);
         QString error;
         const QJsonObject toolResult = tools.execute(

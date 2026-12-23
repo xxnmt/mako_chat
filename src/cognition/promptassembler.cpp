@@ -248,7 +248,7 @@ QJsonObject PromptAssembler::buildMemoryDataMessage(const RequestMeta &meta,
         && (!context.userProfiles.isEmpty() || !context.relationships.isEmpty()))
         payload["familiar_context"] = "这是你们相处中慢慢熟悉的偏好和关系。顺着眼下的话，想起时可以自然用到，也可以只陪着。以他现在的说法为准，不念档案或分数。";
     if (!context.pastConversation.isEmpty())
-        payload["past_conversation"] = "相似的旧片段，可能无关，也可能后来有更正。可不提起。留意当时谁说了什么。";
+        payload["past_conversation"] = "这些是当时的片段，可能只是相邻闲聊。往事可以一起怀念，旧计划未必发生，今天也可以改主意。想知道后来怎样，可以翻原话。";
     if (evidence) {
         for (const auto &value : items) {
             const auto item = value.toObject();

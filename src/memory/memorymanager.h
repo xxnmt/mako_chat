@@ -802,6 +802,7 @@ public:
                                             const QString &channel = Channel::kPet, const QString &sessionId = Channel::kDefaultSession, qint64 throughTurn = 0);
 
 //角色档案crud (v4)
+    bool applyProfileUpdate(const QJsonObject &update, const RequestMeta &meta);
     bool upsertCharacterProfile(const QString &subject, const QString &key, const QString &value);
     QList<CharacterProfile> getCharacterProfiles(const QString &subject);
     bool deleteCharacterProfile(qlonglong id);

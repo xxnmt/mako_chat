@@ -66,7 +66,7 @@ QString settingHelp(const Field &field)
         {"memory.agent_protocol", "原生调用使用模型的工具接口，JSON 信封通过结构化正文表达工具调用。"},
         {"memory.agent_max_rounds", "单轮对话允许的记忆补查轮数上限。前台仍受共享补查预算和重复调用限制。"},
         {"memory.agent_timeout_ms", "模型工具的定向检索受此预算约束，概览走独立查询。它不是主模型请求或 HTTP 超时。"},
-        {"memory.agent_max_results", "记忆补查返回的结果数量限制。详细内容可按工具支持的方式进一步核对。"},
+        {"memory.agent_max_results", "普通补查每项最多 8 条，多项合计最多 16 条，受本设置与剩余名额限制。时间概览另按页展开。"},
         {"memory.owner_cross_channel_private", "允许在主人私密会话中使用其他私密渠道的个人记忆。"},
         {"memory.privacy_rules", "管理员配置的内容规则。exact 使用字面子字符串匹配，pattern 使用正则。规则作用于可见资料及相应读写阶段。"},
         {"memory.blind_zones", "逐行填写渠道和会话标识。桌宠会话使用 default，QQ 使用目标账号或群号。"},

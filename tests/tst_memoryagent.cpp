@@ -782,6 +782,78 @@ private slots:
         QCOMPARE(model.lastEvidenceDirectory()["item:1"].toObject()["action_ref"].toString(),QString("chat/1"));
     }
 
+    void experienceAcrossSessions()
+    {
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("experience.db"));
+        RequestMeta m;
+        MemoryAgentScope scope;
+        scope.channel=m.channel;
+        scope.sessionId=m.sessionId;
+        scope.viewerIsOwner=true;
+        scope.ownerCrossChannelPrivate=true;
+        scope.recentQueryTemplate.viewerIds.append("111222333");
+        m.receivedAtUtc=QDateTime::currentDateTimeUtc().addDays(-10);
+        m.eventId="before";
+        QVERIFY(db.saveQATurn("画展本来在东馆","{}",{},m));
+        m.channel=Channel::kQQPrivate;
+        m.sessionId=m.actorId="111222333";
+        m.receivedAtUtc=m.receivedAtUtc.addDays(5);
+        m.eventId="after";
+        QVERIFY(db.saveQATurn("画展改到西馆","{}",{},m));
+        QVERIFY(db.rebuildSearchIndex());
+        QVERIFY(!memoryCues("那辆车后来怎么样").contains("后来"));
+        auto rows=recallExperience(&db,scope,"画展");
+        QCOMPARE(rows.size(),2);
+        QCOMPARE(rows.last().toObject()["text"].toString(),QString("画展改到西馆"));
+        scope.ownerCrossChannelPrivate=false;
+        QCOMPARE(recallExperience(&db,scope,"画展").size(),1);
+        scope.viewerIsOwner=false;
+        QVERIFY(recallExperience(&db,scope,"画展").isEmpty());
+    }
+
+    void profileOriginalAndRevisions()
+    {
+        QTemporaryDir dir;
+        const auto file=dir.filePath("profile-source.db");
+        RequestMeta m;
+        m.eventId="test";
+        QJsonObject row{{"subject","user"},{"key","杯子"},{"value","我喜欢蓝杯"},
+                        {"original","我喜欢蓝杯"},{"previous",""}};
+        {
+            MemoryManager db(file);
+            const auto id=db.recordInput("我喜欢蓝杯",m,false);
+            QVERIFY(id>0);
+            row["source_turn"]=id;
+            auto fragment=row;
+            fragment["value"]="蓝杯";
+            QVERIFY(!db.applyProfileUpdate(fragment,m));
+            QVERIFY(db.applyProfileUpdate(row,m));
+            QVERIFY(!db.applyProfileUpdate(row,m));
+            m.eventId="test2";
+            const auto next=db.recordInput("我喜欢白杯",m,false);
+            auto change=row;
+            change["source_turn"]=next;
+            change["value"]="我喜欢白杯";
+            change["original"]="我喜欢白杯";
+            QVERIFY(!db.applyProfileUpdate(change,m));
+            change["previous"]="我喜欢蓝杯";
+            change["value"]="他喜欢红杯";
+            QVERIFY(!db.applyProfileUpdate(change,m));
+            change["value"]="我喜欢白杯";
+            QVERIFY(db.applyProfileUpdate(change,m));
+            row["previous"]="我喜欢白杯";
+            QVERIFY(!db.applyProfileUpdate(row,m));
+        }
+        MemoryManager reopened(file);
+        const auto profiles=reopened.getCharacterProfiles("user");
+        QCOMPARE(profiles.size(),1);
+        QCOMPARE(profiles.first().value,QString("我喜欢白杯"));
+        QSqlQuery q(QSqlDatabase::database("memory_db_connection"));
+        QVERIFY(q.exec("DELETE FROM chat_history"));
+        QVERIFY(reopened.getCharacterProfiles("user").isEmpty());
+    }
+
     void privateAssociationWindow_data()
     {
         QTest::addColumn<QByteArray>("mode");
@@ -1359,7 +1431,7 @@ private slots:
                  QStringLiteral("auto"));
         QVERIFY(!QJsonDocument(toolBody).toJson().contains(oldFact.toUtf8()));
         QCOMPARE(toolModel.lastRetrievalResult().backend,
-                 QStringLiteral("unknown"));
+                 QStringLiteral("deferred_to_tool"));
 
         QVERIFY(writeMode(false));
         LLMService fallbackModel(QStringLiteral("test"), nullptr, endpoint);

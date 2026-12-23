@@ -2417,6 +2417,54 @@ QList<HistoryTurn> MemoryManager::getUnsummarizedTurns(qlonglong &outLastEndId, 
 
 // ============== v4: 角色档案 CRUD ==============
 
+// Only a first-hand, still-readable user turn can change a stable profile.
+// The expected value belongs to the extraction snapshot, never to model output.
+bool MemoryManager::applyProfileUpdate(const QJsonObject &update, const RequestMeta &meta)
+{
+    const auto key=update["key"].toString().trimmed();
+    const auto value=update["value"].toString().trimmed();
+    const auto source=update["source_turn"].toInteger(-1);
+    const auto expected=update["previous"].toString();
+    if (source<=0 || !update.contains("previous") || key.isEmpty() || value.isEmpty()
+        || meta.sensitive || !meta.longTermMemoryEnabled || meta.subject.isEmpty()
+        || meta.channel==Channel::kQQGroup || update["subject"].toString()!=meta.subject
+        || meta.subject.compare("mako",Qt::CaseInsensitive)==0
+        || !ConfigManager::instance().getMemoryPolicyConfig().longTermMemoryEnabled) return false;
+    QSqlQuery q(m_db);
+    if (!q.exec("BEGIN IMMEDIATE")) return false;
+    auto fail=[&](){ q.finish(); m_db.rollback(); return false; };
+    q.prepare("SELECT user_input FROM chat_history WHERE id=? AND subject=? AND channel=? "
+              "AND session_id=? AND sensitive=0 AND turn_kind='reply'");
+    for (const QVariant &x : QVariantList{source,meta.subject,meta.channel,meta.sessionId}) q.addBindValue(x);
+    if (!q.exec() || !q.next()) return fail();
+    const auto original=q.value(0).toString();
+    q.finish();
+    const MemoryReadPolicy policy;
+    const auto clauses=original.split(QRegularExpression("[。！？；\\n]+"),Qt::SkipEmptyParts);
+    const bool whole=original.trimmed()==value || std::any_of(clauses.cbegin(),clauses.cend(),
+        [&](const QString &part){return part.trimmed()==value;});
+    if (original!=update["original"].toString() || !whole
+        || !policy.allows(meta.channel,meta.sessionId,original)
+        || !policy.allows(meta.channel,meta.sessionId,key+"\n"+value)) return fail();
+    q.prepare("SELECT p.value,s.turn FROM character_profile p LEFT JOIN profile_source s ON s.profile=p.id "
+              "WHERE p.subject=? AND p.key=?");
+    q.addBindValue(meta.subject);
+    q.addBindValue(key);
+    if (!q.exec()) return fail();
+    if (q.next()) {
+        if (q.value(0).toString()!=expected || q.value(1).toLongLong()>=source) return fail();
+    } else if (!expected.isEmpty() || q.lastError().isValid()) return fail();
+    q.finish();
+    if (!upsertCharacterProfile(meta.subject,key,value)) return fail();
+    q.prepare("INSERT OR REPLACE INTO profile_source(profile,turn) "
+              "SELECT id,? FROM character_profile WHERE subject=? AND key=?");
+    q.addBindValue(source);
+    q.addBindValue(meta.subject);
+    q.addBindValue(key);
+    if (!q.exec() || q.numRowsAffected()!=1 || !m_db.commit()) return fail();
+    return true;
+}
+
 bool MemoryManager::upsertCharacterProfile(const QString &subject, const QString &key, const QString &value)
 {
     if (subject.trimmed().compare(QStringLiteral("mako"), Qt::CaseInsensitive) == 0)
@@ -2446,18 +2494,27 @@ QList<CharacterProfile> MemoryManager::getCharacterProfiles(const QString &subje
         qDebug() << "[MemoryManager]数据库打开失败:" << m_db.lastError();
         return profiles;
     }
+    const MemoryReadPolicy policy;
     QSqlQuery query(m_db);
-    if (subject.isEmpty()) {
-        query.prepare("SELECT id, subject, key, value, updated_at FROM character_profile ORDER BY subject, key");
-    } else {
-        query.prepare("SELECT id, subject, key, value, updated_at FROM character_profile WHERE subject=? ORDER BY key");
-        query.addBindValue(subject);
-    }
+    QString sql = "SELECT p.id,p.subject,p.key,p.value,p.updated_at,s.turn,h.user_input,h.channel,h.session_id "
+                  "FROM character_profile p LEFT JOIN profile_source s ON s.profile=p.id "
+                  "LEFT JOIN chat_history h ON h.id=s.turn AND h.subject=p.subject "
+                  "AND h.sensitive=0 AND h.turn_kind='reply' ";
+    if (!subject.isEmpty()) sql += "WHERE p.subject=? ";
+    query.prepare(sql+"ORDER BY p.subject,p.key");
+    if (!subject.isEmpty()) query.addBindValue(subject);
     if (!query.exec()) {
         qDebug() << "[MemoryManager]查询角色档案失败:" << query.lastError();
         return profiles;
     }
     while (query.next()) {
+        if (!query.value(5).isNull()) {
+            const auto channel=query.value(7).toString();
+            const auto session=query.value(8).toString();
+            if (query.value(6).isNull() || !policy.allows(channel,session,query.value(6).toString())
+                || (channel==Channel::kQQPrivate && query.value(1).toString()=="user"
+                    && !ConfigManager::instance().isMasterQQ(session))) continue;
+        }
         CharacterProfile p;
         p.id = query.value(0).toLongLong();
         p.subject = query.value(1).toString();
@@ -4628,21 +4685,6 @@ void MemoryManager::initDatabase(const QString &dbFilePath, const QString &conne
             query.exec("CREATE INDEX IF NOT EXISTS idx_summary_covered_end ON long_term_summary(covered_turn_end_id);");
             query.exec("CREATE INDEX IF NOT EXISTS idx_summary_is_dirty ON long_term_summary(is_dirty);");
 
-            // 3. 角色档案表（取代已废弃的 user_profile）
-            QString createCharProfileSql = R"(
-                CREATE TABLE IF NOT EXISTS character_profile (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    subject TEXT NOT NULL,
-                    key TEXT NOT NULL,
-                    value TEXT NOT NULL,
-                    updated_at DATETIME DEFAULT (datetime('now', 'localtime')),
-                    UNIQUE(subject, key)
-                );
-            )";
-            if (!query.exec(createCharProfileSql)) {
-                qDebug()<<"[MemoryManager]创建character_profile异常:"<<query.lastError();
-            }
-
             // 4. 情景记忆表
             QString createEpisodicSql = R"(
                 CREATE TABLE IF NOT EXISTS episodic_memory (
@@ -5808,6 +5850,39 @@ void MemoryManager::initDatabase(const QString &dbFilePath, const QString &conne
             || !query.exec("CREATE INDEX IF NOT EXISTS concern_resolution_turn ON concern_resolution(turn)")
             || !query.exec("CREATE TRIGGER IF NOT EXISTS forget_concern_resolution AFTER DELETE ON private_reflection "
                            "BEGIN DELETE FROM concern_resolution WHERE prior_turn=OLD.turn_id; END"))
+            throw query.lastError();
+        // Some pre-versioned imports skipped the fresh-install profile table.
+        const QString createCharProfileSql = R"(
+            CREATE TABLE IF NOT EXISTS character_profile (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at DATETIME DEFAULT (datetime('now', 'localtime')),
+                UNIQUE(subject, key)
+            );
+        )";
+        if (!query.exec(createCharProfileSql)) throw query.lastError();
+        // Optional provenance for new extractions. Legacy profiles have no invented origin.
+        if (!query.exec("CREATE TABLE IF NOT EXISTS profile_source(profile INTEGER PRIMARY KEY,turn INTEGER NOT NULL)")
+            || !query.exec("CREATE INDEX IF NOT EXISTS profile_turn ON profile_source(turn)"))
+            throw query.lastError();
+        // Action-only databases have no chat source to invalidate.
+        if (m_db.tables().contains("chat_history", Qt::CaseInsensitive)
+            && (!query.exec("CREATE TRIGGER IF NOT EXISTS forget_profile AFTER DELETE ON chat_history "
+                           "BEGIN DELETE FROM character_profile WHERE id IN "
+                           "(SELECT profile FROM profile_source WHERE turn=OLD.id); END")
+            || !query.exec("CREATE TRIGGER IF NOT EXISTS invalidate_profile AFTER UPDATE OF user_input,sensitive,subject,channel,session_id,turn_kind ON chat_history "
+                           "WHEN OLD.user_input IS NOT NEW.user_input OR OLD.sensitive IS NOT NEW.sensitive OR "
+                           "OLD.subject IS NOT NEW.subject OR OLD.channel IS NOT NEW.channel OR "
+                           "OLD.session_id IS NOT NEW.session_id OR OLD.turn_kind IS NOT NEW.turn_kind "
+                           "BEGIN DELETE FROM character_profile WHERE id IN "
+                           "(SELECT profile FROM profile_source WHERE turn=OLD.id); END")))
+            throw query.lastError();
+        if (!query.exec("CREATE TRIGGER IF NOT EXISTS forget_profile_source AFTER DELETE ON character_profile "
+                           "BEGIN DELETE FROM profile_source WHERE profile=OLD.id; END")
+            || !query.exec("CREATE TRIGGER IF NOT EXISTS detach_profile_source AFTER UPDATE OF value ON character_profile "
+                           "BEGIN DELETE FROM profile_source WHERE profile=OLD.id; END"))
             throw query.lastError();
         if (!m_db.commit()) throw m_db.lastError();
         m_thoughtSchema = currentVersion == 34;

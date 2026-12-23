@@ -1,3 +1,5 @@
+#include "recentcontext.h"
+#include "configmanager.h"
 #include "memoryoverview.h"
 
 #include <QDateTime>
@@ -407,4 +409,166 @@ MemoryOverviewResult buildMemoryOverview(MemoryManager *manager,
     payload.insert(QStringLiteral("buckets"), bucketArray);
     result.payload = payload;
     return result;
+}
+
+QStringList memoryCues(const QString &text)
+{
+    const QString query = text.size() > 96 ? text.left(48)+" "+text.right(48) : text;
+    // Temporal connectors can link turns, but cannot identify an object by themselves.
+    static const QSet<QString> transitions{"后来","然后","之前","之后","当时","现在","最近","上次","那次"};
+    QStringList terms;
+    for (int i=0; i<query.size() && terms.size()<32; i+=5) {
+        const auto words = RecentContextPlanner::extractTerms(query.mid(i,6));
+        for (const auto &word : words)
+            if (word.size() == 2 && query.contains(word) && !transitions.contains(word)
+                && !terms.contains(word)) terms.append(word);
+    }
+    return terms;
+}
+
+
+namespace {
+// Rank literal phrases above a shared suffix. A weak match is a search lead,
+// never a reason to attach another object's outcome to this one.
+QString sharedPhrase(const QString &query, const QString &text, const QStringList &terms)
+{
+    QString best;
+    for (const auto &term : terms) {
+        if (term.isEmpty() || !text.contains(term)) continue;
+        int start = query.indexOf(term);
+        if (start < 0) continue;
+        int end = start + term.size();
+        while (start > 0 && end-start<24 && text.contains(query.mid(start-1,end-start+1))) --start;
+        while (end < query.size() && end-start<24 && text.contains(query.mid(start,end-start+1))) ++end;
+        if (end-start > best.size()) best=query.mid(start,end-start);
+    }
+    return best;
+}
+}
+
+QList<MemoryEvidence> reviewChatEvidence(const QList<MemoryEvidence> &ranked,
+                                         const QString &query, int limit)
+{
+    if (ranked.size() < 2 || limit < 2) return ranked.mid(0,limit);
+    const auto terms=memoryCues(query);
+    QString phrase;
+    for (const auto &item : ranked) {
+        if (item.speakerRole=="assistant") continue;
+        auto match=sharedPhrase(query,item.text,terms);
+        if (match.size()>phrase.size()) phrase=match;
+    }
+    if (phrase.size()<2) return ranked.mid(0,limit);
+    QList<MemoryEvidence> anchors;
+    for (const auto &item : ranked) {
+        if (item.speakerRole!="assistant" && item.text.contains(phrase)) anchors.append(item);
+    }
+    if (anchors.size()<2) return ranked.mid(0,limit);
+    const auto byTime=[](const auto &a,const auto &b){return a.speechAt<b.speechAt;};
+    std::stable_sort(anchors.begin(),anchors.end(),byTime);
+    // Reserve both the beginning and the most recent turn, then fill by rank.
+    QList<MemoryEvidence> chosen{anchors.first(),anchors.last()};
+    for (const auto &item : ranked) {
+        if (chosen.size()>=limit) break;
+        if (std::none_of(chosen.cbegin(),chosen.cend(),[&](const auto &e){return e.sourceRef==item.sourceRef;}))
+            chosen.append(item);
+    }
+    std::stable_sort(chosen.begin(),chosen.end(),byTime);
+    return chosen;
+}
+
+QJsonArray recallExperience(MemoryManager *db,const MemoryAgentScope &scope,
+                            const QString &input,const QSet<qint64> &recent)
+{
+    const auto mode=qEnvironmentVariable("MAKO_MEMORY_ASSOCIATION");
+    if (!db || mode=="0" || !MemorySourcePolicy::isOwnerPrivate(scope)
+        || !ConfigManager::instance().getMemoryPolicyConfig().longTermMemoryEnabled) return {};
+    const auto terms=memoryCues(input);
+    const auto sources=MemorySourcePolicy::chatSources(scope);
+    if (terms.isEmpty() || sources.isEmpty()) return {};
+    struct Hit { qint64 id; QString channel,session,text; QDateTime at; };
+    QList<Hit> hits;
+    const MemoryReadPolicy policy;
+    QString phrase;
+    const auto now=scope.now();
+    const auto candidates=db->searchMemoryChunks(terms,16,{},sources);
+    for (const auto &v:candidates) {
+        const auto r=v.toObject();
+        const auto id=r["source_ref"].toString().section('/',1).section(':',0,0).toLongLong();
+        const auto ch=r["channel"].toString(), sid=r["session"].toString(), text=r["text"].toString();
+        const auto at=QDateTime::fromString(r["speech_at"].toString(),"yyyy-MM-dd HH:mm:ss");
+        if (!id || recent.contains(id) || !at.isValid() || at.secsTo(now)<1800
+            || r["chunk_kind"]!="turn_user" || !MemorySourcePolicy::canReadChatHistory(scope,ch,sid)
+            || !policy.allows(ch,sid,text)) continue;
+        const auto match=sharedPhrase(input,text,terms);
+        if (match.size()<2) continue;
+        if (match.size()>phrase.size()) phrase=match;
+        hits.append({id,ch,sid,text,at});
+    }
+    // SQL returns newest first. Require a distinctive cue when many objects match.
+    // An exact recent title can hide the older event it refers to.
+    // Only follow a repeated leading stem when the full match is unique.
+    if (phrase.size()>=4 && std::count_if(hits.cbegin(),hits.cend(),
+            [&](const Hit &h){return h.text.contains(phrase);})==1) {
+        for (int n=phrase.size()-1;n>=2;--n) {
+            const auto stem=phrase.left(n);
+            if (std::count_if(hits.cbegin(),hits.cend(),[&](const Hit &h){
+                    return h.text.startsWith(stem);})>=2) {
+                phrase=stem;
+                break;
+            }
+        }
+    }
+    hits.removeIf([&](const Hit &h){return !h.text.contains(phrase);});
+    QJsonArray out;
+    int remaining=320;
+    bool partial=false;
+    const bool weak = phrase.size()==2 && (hits.size()>3 ||
+        (input.size()>6 && std::none_of(hits.cbegin(),hits.cend(),[&](const Hit &h){
+            return h.text.startsWith(phrase);
+        })));
+    if (!hits.isEmpty() && !weak) {
+        const auto &latest=hits.first();
+        bool clipped=false;
+        const auto turns=db->privateConversation(scope,latest.channel,latest.session,latest.at,
+                                                 qMin(now,latest.at.addSecs(601)),40,clipped);
+        partial=clipped;
+        const auto append=[&](const HistoryTurn &t){
+            if (t.userInput.isEmpty() || recent.contains(t.id)) return false;
+            if (t.userInput.size()>remaining) {partial=true;return false;}
+            remaining-=t.userInput.size();
+            out.append(QJsonObject{{"kind","past_conversation"},{"time",t.timestamp.toString(Qt::ISODate)},
+                {"text",t.userInput},{"speaker_role","user"},{"evidence_ref","chat/"+QString::number(t.id)}});
+            return true;
+        };
+        for (int i=0;i<turns.size();++i) {
+            if (turns[i].id!=latest.id || !turns[i].userInput.contains(phrase)) continue;
+            if (!append(turns[i]) || mode=="anchor") break;
+            if (hits.size()>1) {
+                // Include an intermediate turn so a later casual mention cannot erase a change.
+                const int last=int(hits.size())-1;
+                const QList<int> positions=last==1 ? QList<int>{1} : QList<int>{1,last};
+                for (const int pos : positions) {
+                    const auto &prior=hits[pos];
+                    const auto earlier=db->privateConversation(scope,prior.channel,prior.session,prior.at,
+                                                              prior.at.addSecs(1),12,clipped);
+                    partial|=clipped;
+                    const auto it=std::find_if(earlier.cbegin(),earlier.cend(),
+                        [&](const HistoryTurn &t){return t.id==prior.id;});
+                    if (it==earlier.cend() || !it->userInput.contains(phrase) || !append(*it)) break;
+                    out.prepend(out.takeAt(out.size()-1));
+                }
+            } else if (!partial) {
+                // Preserve short local follow-ups as separate utterances, not a merged conclusion.
+                for (int j=i+1;j<turns.size() && j<=i+2;++j) {
+                    const auto &t=turns[j];
+                    if (t.id!=turns[j-1].id+1 || turns[j-1].timestamp.secsTo(t.timestamp)>90
+                        || t.userInput.size()>16 || !append(t)) break;
+                }
+            }
+            break;
+        }
+    }
+    qInfo() << "[Cognition] stage=association candidates=" << candidates.size()
+            << "association_items=" << out.size() << "budget_truncated=" << partial;
+    return out;
 }

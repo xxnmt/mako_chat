@@ -1,3 +1,4 @@
+#include "memoryoverview.h"
 #include "contactclaimbinding.h"
 #include "projectiondiagnostics.h"
 #include "evidenceaudit.h"
@@ -107,19 +108,6 @@ void traceModelResponse(QNetworkReply *reply,const QJsonObject &envelope)
         {"content_chars",message["content"].toString().size()},{"tool_count",message["tool_calls"].toArray().size()}},data);
 }
 
-// Preserve short cues even when a longer sentence exhausts the normal term budget.
-QStringList memoryCues(const QString &text)
-{
-    const QString query = text.left(96);
-    QStringList terms;
-    for (int i=0; i<query.size() && terms.size()<32; i+=5) {
-        const auto words = RecentContextPlanner::extractTerms(query.mid(i,6));
-        for (const auto &word : words)
-            if (word.size() == 2 && query.contains(word) && !terms.contains(word)) terms.append(word);
-    }
-    return terms;
-}
-
 bool ownerConversation(const RequestMeta &meta)
 {
     auto &config = ConfigManager::instance();
@@ -163,7 +151,7 @@ PromptAssembler::MemoryContext familiarContext(MemoryManager *db, const RequestM
 // The previous question is a search cue only. Re-read authorized current revisions,
 // never copy the premise of the question into external evidence.
 QJsonArray reviewUnderstanding(MemoryManager *db, const RequestMeta &meta, const QString &topic,
-                               const QJsonArray &notes, QStringList &keys)
+                               const QJsonArray &notes, QStringList &keys, QString &cue)
 {
     const bool local = db->localMatterScope(meta);
     const auto recent = db->currentUnderstanding(meta, topic, &keys, {}, true, local);
@@ -175,6 +163,7 @@ QJsonArray reviewUnderstanding(MemoryManager *db, const RequestMeta &meta, const
         question = row["open_question"].toString().trimmed();
         if (!question.isEmpty()) break;
     }
+    cue = question;
     const auto terms = memoryCues(question);
     if (terms.isEmpty()) return recent;
     QStringList related;
@@ -199,70 +188,7 @@ QJsonArray reviewUnderstanding(MemoryManager *db, const RequestMeta &meta, const
 }
 
 // One local, lexical lookup. No extra model request or vector service on the reply path.
-QJsonArray pastConversation(MemoryManager *db, const MemoryAgentScope &scope,
-                            const QString &input, const QList<HistoryTurn> &recent)
-{
-    const QString mode = qEnvironmentVariable("MAKO_MEMORY_ASSOCIATION");
-    if (mode == "0" || !MemorySourcePolicy::isOwnerPrivate(scope)) return {};
-    auto cues = memoryCues(input);
-    if (cues.isEmpty()) return {};
-    const MemoryReadPolicy policy;
-    QSet<qlonglong> seen;
-    for (const auto &turn : recent) seen.insert(turn.id);
-    const auto now = scope.now();
-    int best = 0;
-    qlonglong anchor = 0;
-    QString channel, session;
-    QDateTime at;
-    int matches = 0;
-    const auto sources = MemorySourcePolicy::chatSources(scope);
-    if (sources.isEmpty()) return {};
-    const auto candidates = db->searchMemoryChunks(cues,16,{},sources);
-    for (const auto &value : candidates) {
-        const auto r = value.toObject();
-        if (r["source_type"]!="chat" || r["chunk_kind"]!="turn_user") continue;
-        const auto id = r["source_ref"].toString().section('/',1).section(':',0,0).toLongLong();
-        const auto time = QDateTime::fromString(r["speech_at"].toString(),"yyyy-MM-dd HH:mm:ss");
-        if (!id || seen.contains(id) || !time.isValid() || time.secsTo(now)<1800) continue;
-        const auto ch=r["channel"].toString(), sid=r["session"].toString(), text=r["text"].toString();
-        if (!MemorySourcePolicy::canReadChatHistory(scope,ch,sid) || !policy.allows(ch,sid,text)) continue;
-        int score = 0;
-        for (const auto &cue : cues)
-            if (text.contains(cue)) ++score;
-        if (score < best || !score) continue;
-        if (score == best) { ++matches; continue; }
-        matches=1;
-        best=score;
-        anchor=id;
-        at=time;
-        channel=ch;
-        session=sid;
-    }
-    if (!anchor || (best==1 && matches>3)) return {};
-    bool partial = false;
-    const auto turns = db->privateConversation(scope,channel,session,at.addSecs(-600),
-                                               qMin(at.addSecs(601),now),40,partial);
-    int index = -1;
-    for (int i=0; i<turns.size(); ++i)
-        if (turns[i].id == anchor) index=i;
-    if (index < 0) return {};
-    QJsonArray items;
-    const int first = mode=="anchor" ? index : qMax(0,index-1);
-    const int last = mode=="anchor" ? index : qMin(int(turns.size())-1,index+2);
-    for (int i=first; i<=last; ++i) {
-        const auto &turn = turns[i];
-        if (seen.contains(turn.id)) continue;
-        const auto append = [&](const QString &role, const QString &prefix, QString text) {
-            if (text.isEmpty()) return;
-            if (text.size()>160) text=text.left(72)+"…〔中段省略〕…"+text.right(72);
-            items.append(QJsonObject{{"kind","past_conversation"},{"time",turn.timestamp.toString(Qt::ISODate)},
-                {"text",text},{"speaker_role",role},{"evidence_ref",prefix+QString::number(turn.id)}});
-        };
-        append("user","chat/",turn.userInput);
-        append("assistant","reply/",expressionText(turn.rawReply));
-    }
-    return items;
-}
+
 
 QJsonObject conversationReceipts(MemoryManager *memory, const RequestMeta &meta)
 {
@@ -814,7 +740,9 @@ void LLMService::askDeepSeek(const QString &userInput, const QList<HistoryTurn> 
             qInfo() << "[Cognition] automatic_retrieval=deferred_to_tool run="
                     << meta.runId << "channel=" << meta.channel
                     << "session=" << meta.sessionId;
-            finishRetrieval(RetrievalResult{});
+            RetrievalResult deferred;
+            deferred.backend = "deferred_to_tool";
+            finishRetrieval(deferred);
             return;
         }
         RetrievalRequest request;
@@ -1266,8 +1194,9 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
     viewerIds.removeDuplicates();
     if (toolMode && memoryPolicy.retrieval.indexEnabled && m_memoryManager && !m_benchmarkChatOnly && ownerConversation(meta)) {
         const auto scope = conversationMemoryScope(meta,{},viewerIds,memoryPolicy,m_run.situation.currentTime,meta.runId);
-        context.pastConversation = pastConversation(m_memoryManager,scope,userInput,historyQA);
-        qInfo() << "[Cognition] association_items=" << context.pastConversation.size();
+        QSet<qint64> seen;
+        for (const auto &turn : historyQA) seen.insert(turn.id);
+        context.pastConversation = recallExperience(m_memoryManager,scope,userInput,seen);
     }
 
     QString viewerPersonId;
@@ -1696,6 +1625,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
     // 不要声称没有被授予的能力；清单为空时不注入。放在 CURRENT_UNDERSTANDING
     // 这组只读资料附近，但不改变 avoid_unprompted_followup / concern_updates 契约。
     const QJsonObject capabilities = capabilityManifest(m_run.meta);
+    const int capabilitySlot = int(messagesArray.size());
     if (!capabilities.isEmpty()) {
         const QString manifestJson =
             QString::fromUtf8(QJsonDocument(capabilities).toJson(QJsonDocument::Compact));
@@ -1941,6 +1871,21 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
             int resolved = 0;
             for (const QString &ref : refs) if (resolves(ref)) ++resolved;
             if (shadowSnapshotMsgIndex >= 0 && shadowSnapshotMsgIndex < messagesArray.size()) {
+                // Remove a directory only if its complete rows survive actual projection.
+                const auto results = capabilities.value("recent_activity_results").toArray();
+                const auto projected = projection.snapshotJson.value("recent_activity_results").toArray();
+                if (!results.isEmpty() && results == projected && capabilitySlot < shadowSnapshotMsgIndex) {
+                    auto reduced = capabilities;
+                    reduced.remove("recent_activity_results");
+                    auto manifest = messagesArray.at(capabilitySlot).toObject();
+                    auto body = manifest["content"].toString();
+                    const auto offset = body.indexOf('{');
+                    if (offset >= 0) {
+                        manifest["content"] = body.left(offset)
+                            + QString::fromUtf8(QJsonDocument(reduced).toJson(QJsonDocument::Compact));
+                        messagesArray[capabilitySlot] = manifest;
+                    }
+                }
                 QJsonObject message = messagesArray.at(shadowSnapshotMsgIndex).toObject();
                 message.insert(QStringLiteral("content"),
                                CognitiveSnapshotBuilder::promptPrefix() + QLatin1Char('\n')
@@ -2310,7 +2255,10 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
     const bool privateMemory = ownerSurface && meta.longTermMemoryEnabled
         && !config.isBlindZone(meta.channel, meta.sessionId);
     if (privateMemory && config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
-        context = familiarContext(m_memoryManager,meta,intent.value("topic").toString());
+        const auto topic = intent.value("topic").toString();
+        context = familiarContext(m_memoryManager,meta,topic);
+        if (config.getMemoryPolicyConfig().retrieval.indexEnabled && ownerConversation(meta))
+            context.pastConversation = recallExperience(m_memoryManager,scope,topic);
     }
     messages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("system")},
@@ -3648,6 +3596,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         reviewMeta.channel = Channel::kPet;
         reviewMeta.sessionId = Channel::kDefaultSession;
     }
+    QString recallCue;
     if (actualEnabled && m_memoryManager && modelThread.value("matter").toObject().isEmpty()) {
         RequestMeta audience = reviewMeta;
         if (audience.channel.isEmpty()) {
@@ -3658,8 +3607,9 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         QString topic = modelThread.value("owner_statement").toString();
         if (topic.isEmpty()) topic = modelThread.value("concern").toObject().value("topic").toString();
         QStringList matterKeys;
+        recallCue = topic;
         const auto visible = reviewUnderstanding(m_memoryManager,audience,topic,
-            thoughtEnabled ? modelThread.value("recent_open_wake_notes").toArray() : QJsonArray{},matterKeys);
+            thoughtEnabled ? modelThread.value("recent_open_wake_notes").toArray() : QJsonArray{},matterKeys,recallCue);
         QJsonArray current;
         for (const auto &item : visible) {
             if (current.size() == 4) break;
@@ -3725,6 +3675,12 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     if (ownerConversation(privateAudience) && ConfigManager::instance().getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
         background = familiarContext(m_memoryManager,privateAudience,modelThread["owner_statement"].toString()
             + " " + modelThread["concern"].toObject()["topic"].toString());
+        const auto policy = ConfigManager::instance().getMemoryPolicyConfig();
+        if (policy.retrieval.indexEnabled && !recallCue.isEmpty()) {
+            const auto scope = conversationMemoryScope(privateAudience,{},ConfigManager::instance().getMasterQQAccounts(),
+                                                      policy,QDateTime::currentDateTime(),privateAudience.runId);
+            background.pastConversation = recallExperience(m_memoryManager,scope,recallCue);
+        }
         const auto data = PromptAssembler::buildMemoryDataMessage(privateAudience,background);
         if (!data.isEmpty()) messages.append(data);
     }
@@ -5986,7 +5942,8 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
   - 维度区分说明（避免误并）：
     - 性格: 当前的心理与行为状态（可随互动演变）
     - 基本性格: 长期稳定的人格特质（跨月不变）
-- value: 该维度更新后的完整内容，保留未改变的信息。本人明确更正优先，临时状态、你的推测和重复旧印象不写入。
+- source_turn: 本人直接明确的稳定自述所在的 turn 编号。群聊不更新档案。
+- value: 复制该轮完整自述原句（以句号等为界，不省略主语），保留否定和条件。本人明确更正优先。临时状态、推测、转述、旧档案拼接和缺依据的内容不写入。
 
 ## 2. episodic_memories（情景记忆）
 带时间戳的共同事件。
@@ -6036,7 +5993,7 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
 严格输出合法 JSON，不要包含 markdown 代码块包裹标记（如 ```json），格式如下：
 {
   "character_updates": [
-    {"subject": "user", "key": "occupation", "value": "AI开发者"}
+    {"subject": "user", "key": "occupation", "value": "我是AI开发者", "source_turn": 1}
   ],
     "episodic_memories": [
     {"subject": "qq:10001", "content": "答应下周完成TTS修复", "type": "promise", "importance": 0.9, "time_turn": 1, "time_expression": "下周"},
@@ -6048,6 +6005,7 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
     {"dimension": "trust", "delta": 1.5}
   ]
 })").arg(existingProfilesText).arg(existingMemoriesText).arg(existingRelationshipText);
+
 
     // 本轮元数据：让模型知道“谁在哪个渠道说的”，才能正确归属 subject 与判断跨群复用
     extractionPrompt.prepend(QString(
@@ -6129,7 +6087,7 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
 
     QPointer<LLMService> self(this);
 
-    connect(reply, &QNetworkReply::finished, this, [this,self, reply, lastEndId, sourceIdsJson, meta, turns, sourceIds]() {
+    connect(reply, &QNetworkReply::finished, this, [this,self, reply, lastEndId, sourceIdsJson, meta, turns, sourceIds, existingProfiles]() {
         if(self.isNull()) {
             reply->deleteLater();
             qDebug()<<"[LLM]摘要捕获异常";
@@ -6158,8 +6116,25 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
                 for (const auto &value : result.value("character_updates").toArray()) {
                     if (value.toObject().value("subject").toString().trimmed().compare("mako", Qt::CaseInsensitive) == 0)
                         qInfo() << "[Persona] update_rejected reason=protected_persona";
-                    else
-                        accepted.append(value);
+                    else {
+                        auto row=value.toObject();
+                        row.remove("original");
+                        row.remove("previous");
+                        const auto key=row["key"].toString().trimmed();
+                        const auto id=row["source_turn"].toInteger(-1);
+                        QString previous;
+                        for (const auto &p : existingProfiles)
+                            if (p.subject==meta.subject && p.key==key) previous=p.value;
+                        for (const auto &turn : turns) {
+                            if (turn.id!=id || !sourceIds.contains(id) || turn.turnKind!="reply"
+                                || turn.subject!=meta.subject || turn.userInput.isEmpty()) continue;
+                            row["previous"]=previous;
+                            row["original"]=turn.userInput;
+                            if (!row.contains("subject")) row["subject"]=meta.subject;
+                            break;
+                        }
+                        accepted.append(row);
+                    }
                 }
                 result.insert("character_updates", accepted);
                 // Both benchmark and application receive only server-resolved event times.

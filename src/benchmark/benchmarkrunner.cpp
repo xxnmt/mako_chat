@@ -131,7 +131,7 @@ void saveExtraction(MemoryManager &memory, const QJsonObject &extraction,
         const QString key = object.value(QStringLiteral("key")).toString();
         const QString text = object.value(QStringLiteral("value")).toString();
         if (subject != QStringLiteral("mako") && !subject.isEmpty() && !key.isEmpty() && !text.isEmpty())
-            memory.upsertCharacterProfile(subject, key, text);
+            memory.applyProfileUpdate(object, meta);
     }
 
     const QString visibility = meta.channel == Channel::kPet

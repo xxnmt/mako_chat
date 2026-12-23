@@ -1,3 +1,4 @@
+#include "memoryoverview.h"
 #include "memoryagent.h"
 
 #include "memoryexecutor.h"
@@ -384,7 +385,9 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
                 request.until = timeRange.to;
             }
 
-            request.limit = chatLimit;
+            const bool experience = MemorySourcePolicy::isOwnerPrivate(m_scope)
+                && !timeRange.valid && chatLimit >= 2;
+            request.limit = experience ? qMin(16,2*chatLimit) : chatLimit;
             request.includeAuxiliarySources = false;
             request.accept = [&](const MemoryEvidence &entry) {
                 return MemorySourcePolicy::canReadChatHistory(m_scope, entry.channel, entry.session);
@@ -401,7 +404,9 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
             retrievalReport.remove("evidence");
             retrievalReport.insert("purpose", request.purpose);
             retrievals.append(retrievalReport);
-            for (const auto &evidence : unified.evidence) {
+            const auto selected = experience
+                ? reviewChatEvidence(unified.evidence,query,chatLimit) : unified.evidence;
+            for (const auto &evidence : selected) {
                 if (resultItems.size() >= chatLimit)
                     break;
                 if (evidence.sourceType != QStringLiteral("chat"))
