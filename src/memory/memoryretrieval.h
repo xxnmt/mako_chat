@@ -1,6 +1,7 @@
 #ifndef MEMORYRETRIEVAL_H
 #define MEMORYRETRIEVAL_H
 
+#include <cmath>
 #include <memory>
 
 #include "memoryevidence.h"
@@ -37,6 +38,16 @@ public:
                                   const QList<MemoryEvidence> &candidates,
                                   int limit, QString *error = nullptr) const override;
 };
+
+inline double memoryTermScore(int tf, int df, int docs, int length, double average)
+{
+    const double idf = std::log(1.0 + (docs - df + 0.5) / (df + 0.5));
+    return idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length / average));
+}
+
+inline double memoryRankWeight(int rank) { return 1.0 / (61.0 + rank); }
+double memoryCosine(const QVector<float> &query, const QByteArray &blob);
+QStringList memoryIndexTokens(const QString &text);
 
 class MemoryRetrievalService
 {

@@ -41,8 +41,9 @@ bool sourceAllowed(const RetrievalRequest &request, const MemoryEvidence &item)
     return false;
 }
 
-QByteArray normalizedEvidenceText(const MemoryEvidence &item)
+QByteArray normalizedEvidenceText(const MemoryEvidence &item, bool preserveTurns)
 {
+    if (preserveTurns && item.sourceRef.startsWith("chat/")) return item.sourceRef.toUtf8();
     QByteArray key = item.text.toUtf8();
     key = key.simplified();
     return key;
@@ -243,6 +244,17 @@ qlonglong chunkId(const QString &handle)
 
 } // namespace
 
+double memoryCosine(const QVector<float> &query, const QByteArray &blob)
+{
+    if (blob.size()!=query.size()*qsizetype(sizeof(float))) return -1;
+    return cosine(query, blobToVector(blob));
+}
+
+QStringList memoryIndexTokens(const QString &text)
+{
+    return bm25Tokens(text);
+}
+
 QList<MemoryEvidence> IdentityMemoryReranker::rerank(const QString &,
                                                      const QList<MemoryEvidence> &candidates,
                                                      int limit, QString *) const
@@ -373,7 +385,9 @@ QList<MemoryEvidence> MemoryRetrievalService::retrieveIndexed(const RetrievalReq
     result->backend = QStringLiteral("index");
     result->truncated = false;
 
-    QStringList queryTokens = bm25Tokens(request.query);
+    const bool focused = request.purpose=="tool.chat_experience" && request.requireTermMatch
+        && request.viewerIsOwner && !request.terms.isEmpty();
+    QStringList queryTokens = focused ? request.terms : bm25Tokens(request.query);
     if (queryTokens.isEmpty())
         queryTokens = request.terms;
     QSet<QString> queryTokenSet;
@@ -425,18 +439,14 @@ QList<MemoryEvidence> MemoryRetrievalService::retrieveIndexed(const RetrievalReq
             totalLength += doc.length;
         averageLength = totalLength / docs.size();
     }
-    const double k1 = 1.2;
-    const double b = 0.75;
     for (auto &doc : docs) {
-        const double lengthNorm = 1.0 - b + b * (doc.length / averageLength);
         double score = 0.0;
         for (const auto &token : uniqueQueryTokens) {
             const int tf = doc.tf.value(token);
             if (tf <= 0)
                 continue;
             const int df = documentFrequency.value(token);
-            const double idf = qLn(1.0 + (docs.size() - df + 0.5) / (df + 0.5));
-            score += idf * (tf * (k1 + 1.0)) / (tf + k1 * lengthNorm);
+            score += memoryTermScore(tf,df,docs.size(),doc.length,averageLength);
         }
         doc.score = score;
         if (score > 0.0)
@@ -472,18 +482,21 @@ QList<MemoryEvidence> MemoryRetrievalService::retrieveIndexed(const RetrievalReq
             for (const auto &row : allRows) {
                 const auto value = row.toObject();
                 const auto id = value.value(QStringLiteral("id")).toInteger();
-                const auto blob = m_manager->chunkEmbedding(id, m_embedding->modelId());
-                const auto stored = blobToVector(blob);
-                if (stored.size() != query.size())
-                    continue;
                 const auto evidence = MemoryEvidence::fromChunk(
                     value, request.viewerPersonId, request.viewerIsOwner);
                 if (evidence.handle.isEmpty())
                     continue;
                 if (!sourceAllowed(request, evidence))
                     continue;
+                if (request.excludeCurrent && evidence.channel == request.currentChannel
+                    && evidence.session == request.currentSession)
+                    continue;
+                const auto blob = m_manager->chunkEmbedding(id, m_embedding->modelId());
+                const auto stored = blobToVector(blob);
+                if (stored.size() != query.size())
+                    continue;
                 const double score = cosine(query, stored);
-                if (score < 0.0)
+                if (!qIsFinite(score) || score <= 0.0)
                     continue;
                 vectorScore.insert(evidence.handle, score);
                 ++result->vectorCount;
@@ -509,14 +522,13 @@ QList<MemoryEvidence> MemoryRetrievalService::retrieveIndexed(const RetrievalReq
     vectorHandles = vectorHandles.mid(0, qMax(1, request.candidateLimit));
 
     QHash<QString, double> rrf;
-    const double k = 60.0;
     for (int rank = 0; rank < lexicalHandles.size(); ++rank) {
         if (lexicalScore.value(lexicalHandles.at(rank)) > 0.0)
-            rrf[lexicalHandles.at(rank)] += 1.0 / (k + rank + 1.0);
+            rrf[lexicalHandles.at(rank)] += memoryRankWeight(rank);
     }
     if (vectorUsed) {
         for (int rank = 0; rank < vectorHandles.size(); ++rank)
-            rrf[vectorHandles.at(rank)] += 1.0 / (k + rank + 1.0);
+            rrf[vectorHandles.at(rank)] += memoryRankWeight(rank);
     }
 
     QList<int> finalOrder;
@@ -565,7 +577,7 @@ QList<MemoryEvidence> MemoryRetrievalService::retrieveIndexed(const RetrievalReq
                     break;
                 }
             }
-            const QByteArray textKey = normalizedEvidenceText(representative);
+            const QByteArray textKey = normalizedEvidenceText(representative,request.purpose.startsWith("tool.chat_"));
             if (textKey.isEmpty() || seenText.contains(textKey))
                 continue;
             seenText.insert(textKey);
@@ -575,7 +587,7 @@ QList<MemoryEvidence> MemoryRetrievalService::retrieveIndexed(const RetrievalReq
         }
     } else {
         for (const auto &item : ranked) {
-            const QByteArray textKey = normalizedEvidenceText(item);
+            const QByteArray textKey = normalizedEvidenceText(item,request.purpose.startsWith("tool.chat_"));
             if (textKey.isEmpty() || seenText.contains(textKey))
                 continue;
             seenText.insert(textKey);
@@ -591,7 +603,11 @@ QList<MemoryEvidence> MemoryRetrievalService::retrieveIndexed(const RetrievalReq
 
     if (m_reranker && !rerankInput.isEmpty()) {
         QString rerankError;
-        const auto reranked = m_reranker->rerank(request.query, rerankInput,
+        // The local heuristic must not reintroduce time fillers discarded by BM25.
+        // External semantic rerankers still receive the actual question.
+        const auto rerankQuery = focused && dynamic_cast<HeuristicMemoryReranker *>(m_reranker.get())
+            ? request.terms.join(' ') : request.query;
+        const auto reranked = m_reranker->rerank(rerankQuery, rerankInput,
                                                  request.rerankLimit, &rerankError);
         if (!rerankError.isEmpty() || reranked.isEmpty()) {
             result->status = QStringLiteral("degraded");

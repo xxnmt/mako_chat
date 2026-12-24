@@ -1,6 +1,8 @@
 #ifndef LLMSERVICE_H
 #define LLMSERVICE_H
 
+#include <atomic>
+
 #include "personasnapshot.h"
 
 #include <QObject>
@@ -325,6 +327,8 @@ private:
         qint64 retrievalLatencyMs = 0;
         bool retrievalTruncated = false;
         QStringList retrievalTerms;
+        QJsonArray association;
+        std::shared_ptr<std::atomic_bool> cancelAssociation;
         QStringList catalogKeys;
         QStringList consultedKeys;
         QJsonObject consultedRecords;

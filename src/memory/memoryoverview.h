@@ -2,6 +2,9 @@
 #define MEMORYOVERVIEW_H
 
 #include <QHash>
+#include <atomic>
+#include <memory>
+#include "memoryreadpolicy.h"
 #include <QJsonArray>
 #include <QJsonObject>
 
@@ -11,7 +14,25 @@
 
 class MemoryManager;
 
+// A request owns a policy snapshot, never a live connection or service pointer.
+struct ExperienceQuery {
+    QString path;
+    QList<QPair<QString,QString>> sources;
+    MemoryReadPolicy policy;
+    QDateTime before;
+    QStringList terms;
+    QSet<qint64> recent;
+    int limit = 40;
+    bool anchorOnly = false;
+    // Isolated comparisons may supply an authorized query vector. No implicit egress.
+    QString model;
+    QVector<float> embedding;
+};
+ExperienceQuery experienceQuery(MemoryManager *db, const MemoryAgentScope &scope,
+                                const QString &input, const QSet<qint64> &recent = {});
+QJsonArray readExperience(const ExperienceQuery &query, const std::atomic_bool *cancel = nullptr);
 // Re-read authorized originals before exposing a reminder of a past exchange.
+QStringList experienceTerms(const QString &input);
 QStringList memoryCues(const QString &text);
 QJsonArray recallExperience(MemoryManager *db, const MemoryAgentScope &scope,
                             const QString &input, const QSet<qint64> &recent = {});

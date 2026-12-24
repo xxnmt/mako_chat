@@ -387,6 +387,11 @@ QJsonObject MemoryAgentTools::search(const QJsonObject &args, QString *error)
 
             const bool experience = MemorySourcePolicy::isOwnerPrivate(m_scope)
                 && !timeRange.valid && chatLimit >= 2;
+            if (experience) {
+                request.terms = experienceTerms(query);
+                request.purpose = "tool.chat_experience";
+            }
+            request.requireTermMatch = !timeRange.valid && !query.trimmed().isEmpty();
             request.limit = experience ? qMin(16,2*chatLimit) : chatLimit;
             request.includeAuxiliarySources = false;
             request.accept = [&](const MemoryEvidence &entry) {

@@ -812,6 +812,80 @@ private slots:
         QVERIFY(recallExperience(&db,scope,"画展").isEmpty());
     }
 
+    void associationRelevanceAndBoundaries()
+    {
+        QTemporaryDir dir;
+        MemoryManager db(dir.filePath("bounded.db"));
+        RequestMeta m;
+        MemoryAgentScope scope;
+        scope.channel=m.channel;
+        scope.sessionId=m.sessionId;
+        scope.viewerIsOwner=true;
+        int n=0;
+        auto save=[&](const QString &text){
+            m.eventId=QString::number(++n);
+            m.receivedAtUtc=QDateTime::currentDateTimeUtc().addDays(-7).addSecs(30*n);
+            return db.saveQATurn(text,"{}",{},m);
+        };
+        QVERIFY(save("手工课原定在东楼"));
+        QVERIFY(save("手工课取消了，没去"));
+        QVERIFY(save("相机不用退了"));
+        QVERIFY(save("相机包已经退了"));
+        QVERIFY(save("球拍和球拍套都想退"));
+        QVERIFY(save("球拍已经退了"));
+        QVERIFY(save("球拍套不退了"));
+        QVERIFY(save("吉他和吉他包都想退"));
+        QVERIFY(save("吉他已经预约退货"));
+        QVERIFY(save("吉他确定要退"));
+        QVERIFY(save("吉他包不退了"));
+        QVERIFY(save("车票我买好了"));
+        m.sensitive=true;
+        QVERIFY(save("私下谈的另一件事"));
+        m.sensitive=false;
+        QVERIFY(save("后来改成周三了"));
+        for (int i=0;i<72;++i) QVERIFY(save("周末出发去公园散步"+QString::number(i)));
+        QVERIFY(db.rebuildSearchIndex());
+        const auto items=recallExperience(&db,scope,"手工课周末出发去哪个教室");
+        QCOMPARE(items.size(),2);
+        QCOMPARE(items.last().toObject()["text"].toString(),QString("手工课取消了，没去"));
+        MemoryAgentTools tools(&db,scope);
+        QString error;
+        const auto search=tools.execute("memory_search",{{"query","手工课周末出发去哪个教室"},
+            {"kinds",QJsonArray{"chat_history"}},{"limit",4}},&error);
+        QVERIFY2(error.isEmpty(),qPrintable(error));
+        QVERIFY(QJsonDocument(search).toJson().contains(QString("手工课取消了").toUtf8()));
+        QCOMPARE(recallExperience(&db,scope,"相机").size(),1);
+        QCOMPARE(recallExperience(&db,scope,"车票").size(),1);
+        const auto joint=recallExperience(&db,scope,"球拍");
+        QCOMPARE(joint.size(),3);
+        QCOMPARE(joint.last().toObject()["text"].toString(),QString("球拍套不退了"));
+        const auto crowded=recallExperience(&db,scope,"吉他");
+        const auto projected=QJsonDocument(crowded).toJson();
+        QVERIFY(projected.contains(QString("吉他确定要退").toUtf8()));
+        QVERIFY(!projected.contains(QString("都想退").toUtf8())
+                || projected.contains(QString("吉他包不退了").toUtf8()));
+        QVERIFY(recallExperience(&db,scope,"就是今天呀").isEmpty());
+        QVERIFY(recallExperience(&db,scope,"鲸鱼").isEmpty());
+        auto query=experienceQuery(&db,scope,"火车");
+        query.model="synthetic";
+        query.embedding={1,0};
+        for (const auto &value : db.memoryChunksForEmbedding(0)) {
+            const auto row=value.toObject();
+            if (row["text"]!="车票我买好了") continue;
+            const float v[]={1,0};
+            QVERIFY(db.storeChunkEmbedding(row["id"].toInteger(),query.model,2,
+                QByteArray(reinterpret_cast<const char *>(v),sizeof(v)),row["content_hash"].toString()));
+        }
+        QCOMPARE(readExperience(query).size(),1);
+        std::atomic_bool stop=true;
+        QVERIFY(readExperience(query,&stop).isEmpty());
+        query.embedding.append(0);
+        QVERIFY(readExperience(query).isEmpty());
+        query.embedding.removeLast();
+        query.model="other";
+        QVERIFY(readExperience(query).isEmpty());
+    }
+
     void profileOriginalAndRevisions()
     {
         QTemporaryDir dir;

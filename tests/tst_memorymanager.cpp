@@ -3100,6 +3100,12 @@ private slots:
         QCOMPARE(texts.size(), recorder->seen.size());
         QVERIFY(!result.evidence.isEmpty());
 
+        auto history=request;
+        history.purpose="tool.chat_history";
+        const auto originals=service.retrieve(history);
+        QCOMPARE(originals.evidence.size(),2);
+        QVERIFY(originals.evidence.first().sourceRef!=originals.evidence.last().sourceRef);
+
         recorder->fail = true;
         const auto degraded = service.retrieve(request);
         QVERIFY(!degraded.evidence.isEmpty());

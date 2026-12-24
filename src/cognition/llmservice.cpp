@@ -710,6 +710,7 @@ LLMService::LLMService(const QString &apiKey,QObject *parent, QUrl endpoint)
 
 void LLMService::askDeepSeek(const QString &userInput, const QList<HistoryTurn> &historyQA, const RequestMeta &meta)
 {
+    if (m_run.cancelAssociation) m_run.cancelAssociation->store(true);
     ++m_agentGeneration;
     m_consultationReply.clear();
     m_run = {};
@@ -742,6 +743,35 @@ void LLMService::askDeepSeek(const QString &userInput, const QList<HistoryTurn> 
                     << "session=" << meta.sessionId;
             RetrievalResult deferred;
             deferred.backend = "deferred_to_tool";
+            if (ownerConversation(meta) && !m_benchmarkChatOnly && meta.replyToMessageId.isEmpty()) {
+                auto viewers=accounts;
+                if (meta.channel==Channel::kQQPrivate) viewers.append(meta.sessionId);
+                viewers.removeDuplicates();
+                const auto scope=conversationMemoryScope(meta,{},viewers,config.getMemoryPolicyConfig(),
+                                                         m_run.situation.currentTime,meta.runId);
+                QSet<qint64> seen;
+                for (const auto &turn : historyQA) seen.insert(turn.id);
+                auto query=experienceQuery(m_memoryManager,scope,userInput,seen);
+                if (!query.sources.isEmpty() && !query.terms.isEmpty()) {
+                    const auto cancel=std::make_shared<std::atomic_bool>(false);
+                    m_run.cancelAssociation=cancel;
+                    const auto finish=[this,cancel,deferred,generation=m_agentGeneration](QJsonArray hits){
+                        if (cancel->exchange(true) || generation!=m_agentGeneration) return;
+                        if (conversationAccessCurrent()) m_run.association=hits;
+                        finishRetrieval(deferred);
+                    };
+                    auto result=std::make_shared<QJsonArray>();
+                    auto *worker=QThread::create([query,cancel,result]{
+                        *result=readExperience(query,cancel.get());
+                    });
+                    worker->setParent(this);
+                    connect(worker,&QThread::finished,worker,&QObject::deleteLater);
+                    connect(worker,&QThread::finished,this,[finish,result]{ finish(*result); });
+                    QTimer::singleShot(250,this,[finish]{finish({});});
+                    worker->start();
+                    return;
+                }
+            }
             finishRetrieval(deferred);
             return;
         }
@@ -786,6 +816,7 @@ void LLMService::askDeepSeek(const QString &userInput, const QList<HistoryTurn> 
 
 LLMService::~LLMService()
 {
+    if (m_run.cancelAssociation) m_run.cancelAssociation->store(true);
     // Workers own independent database connections. Let active reads finish before
     // Qt destroys their threads, even when the UI event loop has already stopped.
     for (auto *thread : findChildren<QThread *>(QString(),Qt::FindDirectChildrenOnly))
@@ -1193,10 +1224,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
     }
     viewerIds.removeDuplicates();
     if (toolMode && memoryPolicy.retrieval.indexEnabled && m_memoryManager && !m_benchmarkChatOnly && ownerConversation(meta)) {
-        const auto scope = conversationMemoryScope(meta,{},viewerIds,memoryPolicy,m_run.situation.currentTime,meta.runId);
-        QSet<qint64> seen;
-        for (const auto &turn : historyQA) seen.insert(turn.id);
-        context.pastConversation = recallExperience(m_memoryManager,scope,userInput,seen);
+        context.pastConversation = m_run.association;
     }
 
     QString viewerPersonId;
@@ -6811,6 +6839,7 @@ bool LLMService::refreshConsultation()
     if (current == m_run.consultedRecords) return false;
     auto *obsolete = m_consultationReply.data();
     m_consultationReply.clear();
+    if (m_run.cancelAssociation) m_run.cancelAssociation->store(true);
     ++m_agentGeneration;
     if (!obsolete->isFinished()) obsolete->abort();
     obsolete->deleteLater();
