@@ -1,4 +1,5 @@
 #include "imageperception.h"
+#include "modelusage.h"
 #include "wakeobservation.h"
 #include "configmanager.h"
 #include <QBuffer>
@@ -105,10 +106,12 @@ void ImagePerception::observe(const RequestMeta &meta,std::function<void(QJsonAr
     request.setHeader(QNetworkRequest::ContentTypeHeader,"application/json");
     request.setRawHeader("Authorization","Bearer "+config.getDashScopeApiKey().toUtf8());
     auto *reply=network.post(request,QJsonDocument(body).toJson(QJsonDocument::Compact));
+    ModelUsage::begin(reply,"vision",body["model"].toString(),{{"batch_size",observations.size()}},meta.runId);
     QObject::connect(reply,&QNetworkReply::finished,&network,
         [reply,meta,done=std::move(done),observations]() mutable {
         reply->deleteLater();
         const auto response=reply->isReadable() ? QJsonDocument::fromJson(reply->readAll()).object() : QJsonObject{};
+        ModelUsage::finish(reply,response);
         const auto choices=response["choices"].toArray();
         const auto choice=choices.isEmpty() ? QJsonObject{} : choices.first().toObject();
         auto &cfg=ConfigManager::instance();

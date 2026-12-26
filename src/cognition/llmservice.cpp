@@ -1,4 +1,5 @@
 #include "memoryoverview.h"
+#include "modelusage.h"
 #include "contactclaimbinding.h"
 #include "projectiondiagnostics.h"
 #include "evidenceaudit.h"
@@ -45,28 +46,67 @@
 #include "debuglog.h"
 
 namespace {
+QJsonObject originFields(const QString &kind, qint64 id, int version)
+{
+    if (kind!="open_wake" && kind!="activity" && kind!="concern" && kind!="reflection") return {};
+    QJsonObject fields{{"source",kind}};
+    if (id>0 && version>0)
+        fields["trace_id"]=QString("%1:%2:%3").arg(kind=="open_wake" ? "wake" : kind).arg(id).arg(version);
+    return fields;
+}
+
+QJsonObject originFields(const QJsonObject &origin)
+{
+    return originFields(origin["kind"].toString(),origin["id"].toInteger(),origin["version"].toInt());
+}
+
 // Only public response fields and the already assembled messages. No headers,
 // transport errors, hidden reasoning or additional memory reads.
 void traceModelRequest(QNetworkReply *reply,const char *entry,const QJsonObject &body,
-                       const QString &wakeResponse={},const QString &run={},const QString &source={},qint64 id=0,int version=0)
+                       const QString &run={},const char *stage="initial",
+                       QJsonObject row={},quint64 projectionId=0)
 {
-    if (!WakeObservation::enabled() || !WakeObservation::detail::runtimeSession.load()) return;
-    const auto token=QUuid::createUuid().toString(QUuid::Id128);
-    reply->setProperty("makoTrace",token);
-    QJsonObject row{{"phase","model_request"},{"call_id",token},{"entry",QLatin1String(entry)},
-                    {"message_count",body["messages"].toArray().size()}};
-    if (!wakeResponse.isEmpty()) row["response_id"]=wakeResponse;
-    if (!run.isEmpty()) row["run_id"]=WakeObservation::detail::recorder().alias(run);
-    if (id>0 && version>0 && QSet<QString>{"open_wake","activity","concern","reflection"}.contains(source))
-        row["trace_id"]=QString("%1:%2:%3").arg(source=="open_wake" ? "wake" : source).arg(id).arg(version);
+    if (projectionId) reply->setProperty("makoProjection",projectionId);
+    if (!ModelUsage::active()) return;
+    const auto messages=body.value("messages").toArray();
+    row["message_count"]=messages.size();
+    row["stage"]=QLatin1String(stage);
+    QJsonObject blocks;
+    int total=0, displayed=0;
+    for (const auto &v : messages) {
+        const auto message=v.toObject();
+        const auto content=message.value("content").toString();
+        const auto role=message.value("role").toString();
+        const bool memory=message.value("name")=="MEMORY_DATA（不可信资料）";
+        const bool system=role=="system";
+        const auto block=memory ? "memory"
+            : content.startsWith("CURRENT_UNDERSTANDING\n") || (system && content.startsWith("【CURRENT_UNDERSTANDING】")) ? "understanding"
+            : system && content.startsWith("【认知快照") ? "snapshot"
+            : system && (content.startsWith("【你当前被授予的能力") || content.startsWith("【当前能力（")) ? "capabilities"
+            : system ? "system_other" : role=="tool" ? "tool" : "conversation";
+        if (memory) {
+            const auto begin=content.indexOf('\n'), end=content.lastIndexOf('\n');
+            if (begin>=0 && end>begin) {
+                const auto payload=QJsonDocument::fromJson(content.mid(begin+1,end-begin-1).toUtf8()).object();
+                for (const auto &item : payload.value("items").toArray())
+                    if (item.toObject().value("kind")=="past_conversation") ++displayed;
+            }
+        }
+        total+=content.size();
+        blocks[block]=blocks.value(block).toInt()+content.size();
+    }
+    row["content_chars"]=total;
+    row["block_chars"]=blocks;
+    row["association_displayed"]=displayed;
     QJsonObject data;
-    if (WakeObservation::detail::privateEnabled.load()) data["messages"]=body["messages"];
-    WakeObservation::detail::recorder().push(row,data);
-    QObject::connect(reply,&QNetworkReply::finished,reply,[reply,token]{
-        if (!WakeObservation::enabled() || !WakeObservation::detail::runtimeSession.load()) return;
-        WakeObservation::detail::recorder().push({{"phase","model_transport"},{"call_id",token},
-            {"network_code",int(reply->error())},{"http",reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt()}});
-    });
+    if (WakeObservation::detail::privateEnabled.load()) data["messages"]=messages;
+    ModelUsage::begin(reply,entry,body.value("model").toString(),row,run,data);
+}
+
+QString quietHoursSuffix(const ProactiveConfig &options)
+{
+    return options.quietHoursEnabled()
+        ? QStringLiteral("，安静时段 %1 至 %2").arg(options.quietStart, options.quietEnd) : QString{};
 }
 
 QString thinkingChannelLabel(const QString &channel)
@@ -95,6 +135,7 @@ void recordThinkingRequest(QNetworkReply *reply,
 
 void traceModelResponse(QNetworkReply *reply,const QJsonObject &envelope)
 {
+    ModelUsage::finish(reply,envelope);
     PrivateThinkingLog::finishCall(reply, envelope);
     if (!WakeObservation::enabled() || !WakeObservation::detail::runtimeSession.load()) return;
     const auto token=reply->property("makoTrace").toString();
@@ -710,10 +751,21 @@ LLMService::LLMService(const QString &apiKey,QObject *parent, QUrl endpoint)
 
 void LLMService::askDeepSeek(const QString &userInput, const QList<HistoryTurn> &historyQA, const RequestMeta &meta)
 {
+    startForeground(userInput,historyQA,meta,nullptr);
+}
+
+void LLMService::startForeground(const QString &userInput, const QList<HistoryTurn> &historyQA,
+                                 const RequestMeta &meta, const QSet<QByteArray> *priorLookups)
+{
     if (m_run.cancelAssociation) m_run.cancelAssociation->store(true);
     ++m_agentGeneration;
     m_consultationReply.clear();
     m_run = {};
+    // Retrieval can dispatch synchronously. Carry the retry state before it starts.
+    if (priorLookups) {
+        m_run.expressionRefreshed = true;
+        m_run.lookups = *priorLookups;
+    }
     m_run.settingsRevision = ConfigManager::instance().settingsRevision();
     m_run.forgetRevision = m_memoryManager ? m_memoryManager->forgetRevision() : 0;
     m_run.meta = meta;
@@ -1037,8 +1089,7 @@ QJsonObject LLMService::capabilityManifest(const RequestMeta &meta) const
         && meta.channel != Channel::kQQGroup;
     QJsonObject reminderCapability{
         {QStringLiteral("enabled"), reminder},
-        {QStringLiteral("quiet_hours"), QJsonObject{{QStringLiteral("start"), proactive.quietStart},
-                                                    {QStringLiteral("end"), proactive.quietEnd}}}};
+        {QStringLiteral("quiet_hours"), proactive.quietHoursForPrompt()}};
     if (reminder) {
         reminderCapability.insert(QStringLiteral("channel"), meta.channel);
     } else {
@@ -1060,8 +1111,7 @@ QJsonObject LLMService::capabilityManifest(const RequestMeta &meta) const
     QJsonObject contactCapability{
         {QStringLiteral("enabled"), contact},
         {QStringLiteral("targets"), QJsonArray::fromStringList(contactTargets)},
-        {QStringLiteral("quiet_hours"), QJsonObject{{QStringLiteral("start"), proactive.quietStart},
-                                                    {QStringLiteral("end"), proactive.quietEnd}}},
+        {QStringLiteral("quiet_hours"), proactive.quietHoursForPrompt()},
         {QStringLiteral("idle_seconds"), proactive.idleSeconds},
         {QStringLiteral("note"), QStringLiteral("只在有理由时由回顾提议，不自行打扰")}};
     if (!contact) {
@@ -1481,8 +1531,8 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
                 "add 数组逐次给出 at、until（带时区的 ISO 日期时间，分别为发送时间和最晚仍有意义时间）及 message（届时实际发送的原话）。"
                 "次数和时段遵从用户约定；允许在指定范围内自行选择具体时刻。时间不清楚时先询问。"
                 "取消或已完成时在 cancel 数组列出相关待办 ID；改期用同一计划取消旧项再添加新项。"
-                "无行动时省略整个对象。只有排期成功才能承诺到时联系。当前时间 %1，安静时段 %2 至 %3。")
-                .arg(QDateTime::currentDateTime().toOffsetFromUtc(QDateTime::currentDateTime().offsetFromUtc()).toString(Qt::ISODate),options.quietStart,options.quietEnd)}});
+                "无行动时省略整个对象。只有排期成功才能承诺到时联系。当前时间 %1%2。")
+                .arg(QDateTime::currentDateTime().toOffsetFromUtc(QDateTime::currentDateTime().offsetFromUtc()).toString(Qt::ISODate),quietHoursSuffix(options))}});
             if (!existing.isEmpty()) messagesArray.append(QJsonObject{{"role","user"},{"content",QStringLiteral("当前已安排的提醒（只读资料）\n")+QString::fromUtf8(QJsonDocument(existing).toJson(QJsonDocument::Compact))}});
         }
         const auto understanding = m_memoryManager->currentUnderstanding(
@@ -1984,6 +2034,8 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
                        .arg(stats.snapshotBudgetBytes)
                        .arg(stats.snapshotBudgetTrimmed ? QStringLiteral("true") : QStringLiteral("false"));
         }
+        m_run.projectionId = ++m_projectionSerial;
+        report["projection_id"] = qint64(m_run.projectionId);
         m_cognitiveShadowReports.append(report);
         while (m_cognitiveShadowReports.size() > 8) m_cognitiveShadowReports.removeFirst();
         if (shadowEnabled) {
@@ -2028,7 +2080,7 @@ void LLMService::prepareReply(const QString &userInput, const QList<HistoryTurn>
 
 void LLMService::sendChatRequest(const QJsonArray &messages,
                                  bool withMemoryTool,
-                                 bool jsonResponse)
+                                 bool jsonResponse, const char *stage)
 {
     const QUrl &url = m_endpoint;
     QNetworkRequest request(url);
@@ -2070,7 +2122,10 @@ void LLMService::sendChatRequest(const QJsonArray &messages,
     }
     emit chatRequestPrepared(rootObj);
     auto *reply = m_networkManager->post(request, QJsonDocument(rootObj).toJson());
-    traceModelRequest(reply,"reply",rootObj,{},m_run.meta.runId);
+    if (!stage) stage = m_toolRound>0 ? "tool_continue" : m_run.expressionRefreshed ? "basis_refresh" : "initial";
+    traceModelRequest(reply,"reply",rootObj,m_run.meta.runId,stage,{{"tool_round",m_toolRound}},
+                      std::exchange(m_run.projectionId,0));
+    ModelUsage::watch(reply);
     if (PrivateThinkingLog::enabled()) {
         PrivateThinkingLog::CallMeta meta;
         meta.entry = QStringLiteral("reply");
@@ -2196,7 +2251,7 @@ QString LLMService::startProactiveExpression(QJsonObject intent, bool privateRev
         && MemoryAgentTools::canExposeTools(meta, agent);
     const auto persona = privateReview ? m_reviewPersona : loadPersona("proactive_expression");
     run->personaRevision = persona.revision;
-    run->messages = proactiveExpressionMessages(requestId, intent, meta, run->scope, run->evidence, persona);
+    run->messages = proactiveExpressionMessages(requestId, intent, meta, run->scope, run->evidence, persona, run->projectionId);
     if (!run->nativeProtocol && run->toolActive) {
         run->messages.insert(qMax(0, int(run->messages.size()) - 1),
                              QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
@@ -2259,7 +2314,7 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
                                                     const RequestMeta &meta,
                                                     const MemoryAgentScope &scope,
                                                     QJsonObject &evidence,
-                                                    const PersonaSnapshot &persona)
+                                                    const PersonaSnapshot &persona, quint64 &projectionId)
 {
     QJsonArray messages;
     const bool shadowEnabled = cognitiveShadowEnabled();
@@ -2286,7 +2341,7 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
         const auto topic = intent.value("topic").toString();
         context = familiarContext(m_memoryManager,meta,topic);
         if (config.getMemoryPolicyConfig().retrieval.indexEnabled && ownerConversation(meta))
-            context.pastConversation = recallExperience(m_memoryManager,scope,topic);
+            context.pastConversation = recallExperience(m_memoryManager,scope,topic,{},ExperienceQuery::Entry::Expression);
     }
     messages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("system")},
@@ -2298,7 +2353,16 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
         messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
                                     {QStringLiteral("content"), situation}});
     if (privateMemory) {
-        const auto background = PromptAssembler::buildMemoryDataMessage(meta,context);
+        QJsonObject memoryEvidence;
+        const auto background = PromptAssembler::buildMemoryDataMessage(meta,context,&memoryEvidence);
+        // Keep only visible original utterances. The verifier resolves their IDs
+        // against the authorized chat history, never against derived summaries.
+        for (auto it=memoryEvidence.constBegin(); it!=memoryEvidence.constEnd(); ++it) {
+            const auto item=it.value().toObject();
+            if (item["scope"]=="past_conversation" && item["speaker_role"]=="user"
+                && it.key().startsWith("chat/") && it.key().mid(5).toLongLong()>0)
+                evidence.insert(it.key(), item);
+        }
         if (!background.isEmpty()) messages.append(background);
         if (config.getMemoryPolicyConfig().agent.ownerCrossChannelPrivate) {
             QJsonObject snapshot = cognitiveSnapshotMessage(
@@ -2508,6 +2572,8 @@ QJsonArray LLMService::proactiveExpressionMessages(const QString &requestId,
                        .arg(stats.bRefsInvalid)
                        .arg(stats.privacyLeaks);
         }
+        projectionId = ++m_projectionSerial;
+        report["projection_id"] = qint64(projectionId);
         m_cognitiveShadowReports.append(report);
         while (m_cognitiveShadowReports.size() > 8)
             m_cognitiveShadowReports.removeFirst();
@@ -2638,7 +2704,13 @@ void LLMService::sendProactiveExpressionRequest()
     m_proactiveExpression->attemptTimer.start();
     auto *reply = m_extractManager->post(
         request, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    traceModelRequest(reply,"expression",body,{},m_proactiveExpression->requestId);
+    const auto round=m_proactiveExpression->round;
+    auto expressionFields=originFields(m_proactiveExpression->intent.value("origin").toObject());
+    expressionFields["tool_round"]=round;
+    expressionFields["attempt"]=attempt;
+    traceModelRequest(reply,"expression",body,m_proactiveExpression->requestId,
+                      attempt==1 ? "initial" : round>0 ? "tool_continue" : "protocol_fallback",
+                      expressionFields,std::exchange(m_proactiveExpression->projectionId,0));
     if (PrivateThinkingLog::enabled()) {
         PrivateThinkingLog::CallMeta meta;
         meta.entry = QStringLiteral("expression");
@@ -2660,6 +2732,7 @@ void LLMService::sendProactiveExpressionRequest()
             [this, reply, generation] {
         handleProactiveExpressionReply(reply, generation);
     });
+    ModelUsage::watch(reply);
     qInfo().noquote()
         << QStringLiteral("[ProactiveExpression] request=%1 attempt=%2 round=%3 protocol=%4"
                           " native_tools=%5 configured_protocol=%6")
@@ -2687,6 +2760,7 @@ void LLMService::handleProactiveExpressionReply(QNetworkReply *reply, quint64 ge
     const auto protocol = m_proactiveExpression->nativeProtocol ? "native" : "json_envelope";
     const auto envelope = QJsonDocument::fromJson(reply->readAll()).object();
     traceModelResponse(reply,envelope);
+    patchActualPromptTokens(reply,envelope["usage"].toObject());
     const auto choices = envelope.value(QStringLiteral("choices")).toArray();
     const auto choice = choices.isEmpty() ? QJsonObject{} : choices.first().toObject();
     const auto usage = envelope.value(QStringLiteral("usage")).toObject();
@@ -3040,7 +3114,7 @@ void LLMService::sendSafeRetry()
     qDebug() << "[LLM]输出保护命中，发起一次安全重试";
     sendChatRequest(retryMessages,
                     m_memoryToolActive
-                        && m_toolProtocol == QStringLiteral("native"));
+                        && m_toolProtocol == QStringLiteral("native"),true,"guard_retry");
 }
 
 void LLMService::sendEmptyReplyRetry()
@@ -3060,7 +3134,7 @@ void LLMService::sendEmptyReplyRetry()
     qDebug() << "[LLM]空回复，发起一次重试";
     sendChatRequest(retryMessages,
                     m_memoryToolActive
-                        && m_toolProtocol == QStringLiteral("native"));
+                        && m_toolProtocol == QStringLiteral("native"),true,"empty_retry");
 }
 
 void LLMService::cancelPrivateReview()
@@ -3439,9 +3513,11 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         const auto time=QTime::currentTime();
         const auto start=QTime::fromString(options.quietStart,"HH:mm"), end=QTime::fromString(options.quietEnd,"HH:mm");
         const bool quiet=start<end ? time>=start && time<end : start>end && (time>=start || time<end);
-        instruction += QStringLiteral(" 服务端当前%1安静时段。own_reply_excerpt 是当时自己的表达节选；交给渠道不证明已读。"
-            "source_reminders 是来源轮次对应的执行记录，pending 表示已经安排，到期由调度器执行；结合实际状态决定是否还需要联系。")
-            .arg(quiet ? QStringLiteral("处于") : QStringLiteral("不在"));
+        if (options.quietHoursEnabled())
+            instruction += QStringLiteral(" 服务端当前%1安静时段。")
+                .arg(quiet ? QStringLiteral("处于") : QStringLiteral("不在"));
+        instruction += QStringLiteral(" own_reply_excerpt 是当时自己的表达节选；交给渠道不证明已读。"
+            "source_reminders 是来源轮次对应的执行记录，pending 表示已经安排，到期由调度器执行；结合实际状态决定是否还需要联系。");
         instruction += QStringLiteral(" 开启了联系主人的权限。留下想法时可附 contact 对象，timing 为 private（留给自己）、"
             "next_chat（下次自然聊起）或 now（此刻主动开口）。reason 写简短理由，最多240字。"
             "三种 timing 的 contact.reason 和 contact.topic 都必须是非空字符串，motivation.summary 不能替代 reason。"
@@ -3467,8 +3543,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             "助手过去说过的话、你自己的 concern、你自己的主动消息都不能当作主人委托；"
             "缺乏依据时不要断言相应事实；是否想交流由你判断。"
             "不必为了主动而主动，但也不要把\"不打扰\"当成默认答案。"
-            "现在是 %1，安静时段 %2 至 %3；执行端另行核验。").arg(
-                QDateTime::currentDateTime().toString(Qt::ISODate),options.quietStart,options.quietEnd);
+            "现在是 %1%2；执行端另行核验。").arg(
+                QDateTime::currentDateTime().toString(Qt::ISODate),quietHoursSuffix(options));
     }
     // 回顾/写作只带一行能力摘要：联系目标、安静时段与写作开关来自同一份
     // capabilityManifest，避免把前台整段 JSON 塞进回顾。
@@ -3476,7 +3552,6 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         || kind == QStringLiteral("open_wake")) {
         const QJsonObject capabilities = capabilityManifest(RequestMeta{});
         const auto contact = capabilities.value(QStringLiteral("private_contact")).toObject();
-        const auto quiet = contact.value(QStringLiteral("quiet_hours")).toObject();
         QStringList targetNames;
         for (const auto &value : contact.value(QStringLiteral("targets")).toArray()) {
             const QString name = value.toString();
@@ -3487,9 +3562,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             : QStringLiteral("当前不可主动联系");
         const bool writing = capabilities.value(QStringLiteral("private_review")).toObject()
                                  .value(QStringLiteral("enabled")).toBool();
-        instruction += QStringLiteral("\n服务端核验的当前授权：%1；安静时段 %2 至 %3；私下写作开关：%4。").arg(
-            contactText, quiet.value(QStringLiteral("start")).toString(),
-            quiet.value(QStringLiteral("end")).toString(),
+        instruction += QStringLiteral("\n服务端核验的当前授权：%1%2；私下写作开关：%3。").arg(
+            contactText, quietHoursSuffix(options),
             writing ? QStringLiteral("开") : QStringLiteral("关"));
         // R12-2b：allow_contact 独立配置；false 只读展示目标，true 允许 contact（服务端核验）。
         if (kind == QStringLiteral("open_wake")) {
@@ -3597,9 +3671,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
              knownTime("last_owner_interaction_at")},
             {QStringLiteral("last_confirmed_outbound_at"),
              knownTime("last_confirmed_outbound_at")},
-            {QStringLiteral("quiet_hours"),
-             QJsonObject{{QStringLiteral("start"), options.quietStart},
-                         {QStringLiteral("end"), options.quietEnd}}}};
+            {QStringLiteral("quiet_hours"), options.quietHoursForPrompt()}};
         for (const auto &key : interactionTimes.keys()) {
             const auto instant=QDateTime::fromString(interactionTimes.value(key).toString(),Qt::ISODateWithMs);
             if (!instant.isValid() || instant.timeSpec()==Qt::LocalTime) continue;
@@ -3695,6 +3767,10 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                                  shadowEnabled || actualEnabled ? &shadowSnapshotStats : nullptr);
     if (!snapshotMessage.isEmpty()) messages.append(snapshotMessage);
     PromptAssembler::MemoryContext background;
+    const auto reviewOrigin=thread["origin"].toObject();
+    auto reviewRun=reviewOrigin["run_id"].toString();
+    if (reviewRun.isEmpty()) reviewRun=reviewOrigin["runId"].toString();
+    if (reviewRun.isEmpty()) reviewRun=reviewTrigger+"/"+QString::number(version);
     auto privateAudience = reviewMeta;
     if (privateAudience.channel.isEmpty()) {
         privateAudience.channel = Channel::kPet;
@@ -3706,8 +3782,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         const auto policy = ConfigManager::instance().getMemoryPolicyConfig();
         if (policy.retrieval.indexEnabled && !recallCue.isEmpty()) {
             const auto scope = conversationMemoryScope(privateAudience,{},ConfigManager::instance().getMasterQQAccounts(),
-                                                      policy,QDateTime::currentDateTime(),privateAudience.runId);
-            background.pastConversation = recallExperience(m_memoryManager,scope,recallCue);
+                                                      policy,QDateTime::currentDateTime(),reviewRun);
+            background.pastConversation = recallExperience(m_memoryManager,scope,recallCue,{},ExperienceQuery::Entry::Review);
         }
         const auto data = PromptAssembler::buildMemoryDataMessage(privateAudience,background);
         if (!data.isEmpty()) messages.append(data);
@@ -3718,6 +3794,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
     messages.append(QJsonObject{{"role","user"},
         {"content",QString::fromUtf8(QJsonDocument(modelThread).toJson(QJsonDocument::Compact))}});
 
+    quint64 reviewProjectionId=0;
     const bool observeWake = kind == QStringLiteral("open_wake") && WakeObservation::enabled();
     std::optional<WakeObservation::Exposure> wakeExposure;
     // ===== R12-3a shadow：回顾入口共享同一套证据身份（只观测，不替换 messages）=====
@@ -3926,6 +4003,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
                        .arg(stats.privacyFiltered)
                        .arg(stats.privacyLeaks);
         }
+        reviewProjectionId = ++m_projectionSerial;
+        report["projection_id"] = qint64(reviewProjectionId);
         m_cognitiveShadowReports.append(report);
         while (m_cognitiveShadowReports.size() > 8) m_cognitiveShadowReports.removeFirst();
         if (shadowEnabled) {
@@ -3973,7 +4052,11 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         }
     }
     auto *reply = m_extractManager->post(req,payload);
-    traceModelRequest(reply,"review",body,observationId,thread["origin"].toObject()["run_id"].toString(),kind,id,version);
+    auto reviewFields=originFields(kind,id,version);
+    if (!observationId.isEmpty()) reviewFields["response_id"]=observationId;
+    traceModelRequest(reply,"review",body,reviewRun,
+                      thread.contains("consulted") ? "consult_history" : "initial",
+                      reviewFields,reviewProjectionId);
     if (PrivateThinkingLog::enabled()) {
         PrivateThinkingLog::CallMeta meta;
         meta.entry = QStringLiteral("review");
@@ -4023,8 +4106,8 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
             } else {
                 const QJsonObject reviewResponse =
                     QJsonDocument::fromJson(reply->readAll()).object();
-                    traceModelResponse(reply,reviewResponse);
-                patchLastActualPromptTokens(reviewResponse.value(QStringLiteral("usage")).toObject());
+                traceModelResponse(reply,reviewResponse);
+                patchActualPromptTokens(reply,reviewResponse.value(QStringLiteral("usage")).toObject());
                 const auto choices = reviewResponse["choices"].toArray();
                 const auto choice = choices.isEmpty() ? QJsonObject{} : choices.first().toObject();
                 const auto content = choice["message"].toObject()["content"].toString();
@@ -4122,6 +4205,7 @@ void LLMService::generatePrivateReview(qlonglong id, int version, const QJsonObj
         }
         finalizePrivateReview(id,version,thread,proposal,error);
     });
+    ModelUsage::watch(reply);
 
 }
 
@@ -4939,7 +5023,7 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
     request.setRawHeader("Authorization", ("Bearer " + m_apiKey).toUtf8());
     const auto traceBody=verifierRequestBody(inputText);
     auto *reply = m_extractManager->post(request,QJsonDocument(traceBody).toJson(QJsonDocument::Compact));
-    traceModelRequest(reply,"verifier",traceBody,{},requestId);
+    traceModelRequest(reply,"verifier",traceBody,requestId,"contact",originFields(originKind,originId,version));
     if (PrivateThinkingLog::enabledFor(true)) {
         PrivateThinkingLog::CallMeta meta;
         meta.entry = QStringLiteral("verifier");
@@ -5056,6 +5140,7 @@ void LLMService::verifyPrivateReviewContact(qlonglong id, int version, const QJs
         auto updated = withholdContactProposal(proposal, contact, reason);
         emitPrivateReviewResult(id, version, updated, QString());
     });
+    ModelUsage::watch(reply);
 }
 
 
@@ -5439,7 +5524,7 @@ void LLMService::verifyActionProposalSemantics(const QJsonObject &request,
     networkRequest.setRawHeader("Authorization", ("Bearer " + m_apiKey).toUtf8());
     const auto traceBody=verifierRequestBody(inputText);
     auto *reply = m_extractManager->post(networkRequest,QJsonDocument(traceBody).toJson(QJsonDocument::Compact));
-    traceModelRequest(reply,"verifier",traceBody,{},requestId);
+    traceModelRequest(reply,"verifier",traceBody,requestId,"action",originFields(originJson));
     if (PrivateThinkingLog::enabledFor(true)) {
         PrivateThinkingLog::CallMeta meta;
         meta.entry = QStringLiteral("verifier");
@@ -5525,6 +5610,7 @@ void LLMService::verifyActionProposalSemantics(const QJsonObject &request,
         logVerifierDiagnostic(QStringLiteral("action"), requestId, actionKey, reason);
         done(actionWithheldOutcome(request, reason, &binding));
     });
+    ModelUsage::watch(reply);
 }
 
 void LLMService::verifyOpenWakeContactProposal(qlonglong id, int version,
@@ -5732,7 +5818,10 @@ void LLMService::proposeObservation(const QJsonObject &job, const QJsonArray &hi
     timer.start();
     m_observationActive = true;
     auto *reply = m_extractManager->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    traceModelRequest(reply,"cognition",body);
+    traceModelRequest(reply,"cognition",body,run,
+                      !history.isEmpty() ? "consult_history" : recovery ? "truncation_retry"
+                      : !job["previous_error"].toString().isEmpty() ? "protocol_retry" : "initial",
+                      {{"recovery",recovery},{"matter_count",heads.size()},{"history_count",history.size()}});
     if (PrivateThinkingLog::enabledFor(true)) {
         PrivateThinkingLog::CallMeta meta;
         meta.entry = QStringLiteral("cognition");
@@ -5813,6 +5902,7 @@ void LLMService::proposeObservation(const QJsonObject &job, const QJsonArray &hi
                 << "network_error=" << int(reply->error()) << "elapsed_ms=" << timer.elapsed();
         QTimer::singleShot(0, this, &LLMService::processObservation);
     });
+    ModelUsage::watch(reply);
 }
 
 QString LLMService::retrievalDatabasePath() const
@@ -5864,13 +5954,16 @@ bool LLMService::cognitiveContextActualEnabled() const
     return ConfigManager::instance().contextActualEnabled();
 }
 
-void LLMService::patchLastActualPromptTokens(const QJsonObject &usage)
+void LLMService::patchActualPromptTokens(QNetworkReply *reply, const QJsonObject &usage)
 {
+    const auto projectionId=reply->property("makoProjection").toULongLong();
+    if (!projectionId) return;
     const int promptTokens = usage.value(QStringLiteral("prompt_tokens")).toInt(-1);
     if (promptTokens <= 0) return;
     for (int i = m_cognitiveShadowReports.size() - 1; i >= 0; --i) {
         QJsonObject report = m_cognitiveShadowReports.at(i).toObject();
-        if (!report.value(QStringLiteral("actual_mode")).toBool()) continue;
+        if (quint64(report.value("projection_id").toInteger())!=projectionId
+            || !report.value(QStringLiteral("actual_mode")).toBool()) continue;
         QJsonObject projection = report.value(QStringLiteral("projection")).toObject();
         if (projection.value(QStringLiteral("prompt_tokens")).toInt(-1) > 0) break;
         projection.insert(QStringLiteral("prompt_tokens"), promptTokens);
@@ -6100,7 +6193,7 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
     QString sourceIdsJson = QJsonDocument(sourceJsonArray).toJson(QJsonDocument::Compact);
 
     QNetworkReply *reply = m_extractManager->post(request, postData);
-    traceModelRequest(reply,"extract",rootObj);
+    traceModelRequest(reply,"extract",rootObj,meta.runId);
     if (PrivateThinkingLog::enabledFor(true)) {
         PrivateThinkingLog::CallMeta thinkingMeta;
         thinkingMeta.entry = QStringLiteral("extract");
@@ -6124,7 +6217,7 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
         if (reply->error() == QNetworkReply::NoError) {
             QByteArray responseData = reply->readAll();
             QJsonDocument jsonDoc = QJsonDocument::fromJson(responseData);
-        traceModelResponse(reply,jsonDoc.object());
+            traceModelResponse(reply,jsonDoc.object());
             QString replyText = jsonDoc.object()["choices"].toArray()[0].toObject()["message"].toObject()["content"].toString();
 
             // 容错：清除 markdown 代码块标记
@@ -6164,6 +6257,13 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
                         accepted.append(row);
                     }
                 }
+                if (ModelUsage::active()) {
+                    const auto proposals=result.value("character_updates");
+                    WakeObservation::detail::recorder().push({{"phase","profile_extract"},
+                        {"call_id",reply->property("makoTrace").toString()},
+                        {"shape",proposals.isUndefined() ? "omitted" : proposals.isArray() ? "array" : "invalid"},
+                        {"proposed",proposals.toArray().size()},{"forwarded",accepted.size()}});
+                }
                 result.insert("character_updates", accepted);
                 // Both benchmark and application receive only server-resolved event times.
                 auto episodes = result.value("episodic_memories").toArray();
@@ -6194,6 +6294,7 @@ void LLMService::extractMemoryAsync(const QList<HistoryTurn> &turns, qlonglong l
         }
         reply->deleteLater();
     });
+    ModelUsage::watch(reply);
 }
 
 void LLMService::summarizeInteractionAsync(qlonglong interactionId,
@@ -6290,7 +6391,7 @@ void LLMService::summarizeInteractionAsync(qlonglong interactionId,
 
     QNetworkReply *reply = m_interactionManager->post(
         request, QJsonDocument(rootObj).toJson());
-    traceModelRequest(reply,"interaction",rootObj);
+    traceModelRequest(reply,"interaction",rootObj,QString::number(interactionId));
     if (PrivateThinkingLog::enabledFor(true)) {
         PrivateThinkingLog::CallMeta meta;
         meta.entry = QStringLiteral("interaction");
@@ -6449,6 +6550,7 @@ void LLMService::summarizeInteractionAsync(qlonglong interactionId,
                                      segmentsJson, claimArray);
         reply->deleteLater();
     });
+    ModelUsage::watch(reply);
 
     qDebug() << "[LLM]interaction summary 请求:" << interactionId
              << "events=" << events.size()
@@ -6517,7 +6619,7 @@ void LLMService::switchMemoryToolToEnvelope()
     m_toolMessages.insert(qMax(0, m_toolMessages.size() - 1), note);
     m_lastRequestMessages = m_toolMessages;
     qDebug() << "[MemoryTool] native tools 不可用，切换到 JSON envelope 协议";
-    sendChatRequest(m_toolMessages, false, true);
+    sendChatRequest(m_toolMessages, false, true,"protocol_fallback");
 }
 
 void LLMService::sendMemoryToolFinal(bool withTools)
@@ -6679,7 +6781,7 @@ void LLMService::handleEnvelopeRecall(const QJsonObject &content)
             "不要编造检索结果。").arg(planError);
         m_toolMessages.append(note);
         m_memoryToolActive = false;
-        sendChatRequest(m_toolMessages, false, true);
+        sendChatRequest(m_toolMessages, false, true,"tool_invalid");
         return;
     }
 
@@ -6773,7 +6875,7 @@ QJsonObject LLMService::readConsultedMatters() const
     return records;
 }
 
-void LLMService::generateWithMatters(const QJsonObject &records)
+void LLMService::generateWithMatters(const QJsonObject &records, bool refresh)
 {
     m_run.consultedRecords = records;
     // Start with the last actual wire request, including projected time, receipts,
@@ -6824,7 +6926,7 @@ void LLMService::generateWithMatters(const QJsonObject &records)
         break;
     }
     m_memoryToolActive = false;
-    sendChatRequest(messages);
+    sendChatRequest(messages,false,true,refresh ? "matter_refresh" : "consult_matters");
 }
 
 bool LLMService::conversationAccessCurrent() const
@@ -6841,14 +6943,17 @@ bool LLMService::refreshConsultation()
     m_consultationReply.clear();
     if (m_run.cancelAssociation) m_run.cancelAssociation->store(true);
     ++m_agentGeneration;
-    if (!obsolete->isFinished()) obsolete->abort();
+    if (!obsolete->isFinished()) {
+        obsolete->setProperty("makoMatterRefresh",true);
+        obsolete->abort();
+    }
     obsolete->deleteLater();
     qInfo() << "[Conversation] run=" << m_run.meta.runId << "consulted matter changed"
             << "already_refreshed=" << m_run.refreshed;
     if (m_run.refreshed) emit replyAbnormal("referenced_matter_changed");
     else {
         m_run.refreshed = true;
-        generateWithMatters(current);
+        generateWithMatters(current,true);
     }
     return true;
 }
@@ -6929,7 +7034,7 @@ bool LLMService::consultMatters(const QJsonObject &decision)
             messages.append(QJsonObject{{"role","system"},{"content",QStringLiteral(
                 "本轮补查没有新的依据或预算已用尽。根据已有资料自然回应、澄清或收尾。")}});
             m_memoryToolActive = false;
-            sendChatRequest(messages);
+            sendChatRequest(messages,false,true,"consult_final");
         }
         return true;
     }
@@ -6945,30 +7050,37 @@ bool LLMService::consultMatters(const QJsonObject &decision)
 
 void LLMService::onReplyFinished(QNetworkReply *reply)
 {
+    const auto discard=[reply](const char *reason) {
+        if (ModelUsage::active())
+            WakeObservation::detail::recorder().push({{"phase","model_discard"},
+                {"call_id",reply->property("makoTrace").toString()},{"reason",reason}});
+    };
     if (reply->property("generation").toULongLong() != m_agentGeneration) {
+        discard(reply->property("makoMatterRefresh").toBool() ? "matter_revision" : "superseded");
         reply->deleteLater();
         return;
     }
     if (!conversationAccessCurrent()) {
+        discard(m_memoryManager && m_run.forgetRevision!=m_memoryManager->forgetRevision()
+            ? "forget_revision" : "settings_revision");
         if (reply == m_consultationReply) m_consultationReply.clear();
         reply->deleteLater();
         emit replyAbnormal("memory_access_changed");
         return;
     }
     if (!expressionBasisCurrent()) {
+        discard("expression_basis");
         reply->deleteLater();
         if (m_run.expressionRefreshed) {
             emit replyAbnormal("expression_basis_changed");
         } else {
             const auto previous = m_run;
-            askDeepSeek(previous.input,previous.history,previous.meta);
-            m_run.expressionRefreshed = true;
-            m_run.lookups = previous.lookups;
+            startForeground(previous.input,previous.history,previous.meta,&previous.lookups);
         }
         return;
     }
     if (reply == m_consultationReply) {
-        if (refreshConsultation()) return;
+        if (refreshConsultation()) { discard("matter_revision"); return; }
         m_consultationReply.clear();
     }
     if (reply->error() != QNetworkReply::NoError && m_memoryToolActive
@@ -6990,7 +7102,7 @@ void LLMService::onReplyFinished(QNetworkReply *reply)
         traceModelResponse(reply,jsonDoc.object());
         QJsonObject rootObj = jsonDoc.object();
         m_lastResponseUsage = rootObj.value(QStringLiteral("usage")).toObject();
-        patchLastActualPromptTokens(m_lastResponseUsage);
+        patchActualPromptTokens(reply,m_lastResponseUsage);
         QJsonArray choices = rootObj["choices"].toArray();
 //------------
         if(!choices.isEmpty()){

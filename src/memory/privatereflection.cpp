@@ -1,4 +1,5 @@
 #include "replyprojection.h"
+#include "wakeobservation.h"
 #include "memorymanager.h"
 #include "reviewtransaction.h"
 #include "memoryreadpolicy.h"
@@ -1239,6 +1240,18 @@ MemoryManager::ReflectionCommitResult MemoryManager::finishConcernReview(qlonglo
     if (!persistedContactOutcome.isEmpty())
         qInfo() << "[Contact] saved kind=concern turn=" << turn << "version=" << version
                 << "timing=" << contactTiming << "outcome=" << persistedContactOutcome;
+    if (WakeObservation::enabled() && WakeObservation::detail::runtimeSession.load()) {
+        const auto changed=[&](const char *key,int limit,const QString &before) {
+            const auto value=proposal.value(key).toString().trimmed().left(limit);
+            return !value.isEmpty() && value!=before;
+        };
+        const bool revised=revisionAction=="revise" && (changed("note",240,beforeNote)
+            || changed("topic",60,beforeTopic) || changed("watch",200,beforeWatch));
+        WakeObservation::detail::recorder().push({{"phase","concern_commit"},
+            {"trace_id",QString("concern:%1:%2").arg(turn).arg(version)},
+            {"action",revisionAction},{"content_changed",revised},
+            {"resolved",revisionAction=="resolve" || revisionAction=="drop"}});
+    }
     qInfo()<<"[Concern] review committed turn="<<turn<<"version="<<version<<"action="<<revisionAction;
     return {{}, contactRejection};
 }

@@ -35,6 +35,17 @@ struct ProactiveConfig {
     int cooldownSeconds = 900;               // 两次主动的最小间隔
     QString quietStart = "23:00";            // 免打扰时段
     QString quietEnd = "08:00";
+
+    bool quietHoursEnabled() const {
+        const auto start = QTime::fromString(quietStart, "HH:mm");
+        const auto end = QTime::fromString(quietEnd, "HH:mm");
+        return start.isValid() && end.isValid() && start != end;
+    }
+
+    QJsonValue quietHoursForPrompt() const {
+        if (!quietHoursEnabled()) return QJsonValue::Undefined;
+        return QJsonObject{{"start", quietStart}, {"end", quietEnd}};
+    }
     int idleSeconds = 1800;                  // 闲聊冷却（自上次对话起）
     // 执行端约束：主动联系额度与关注（concern）的到期策略。
     int contactDailyLimit = 3;               // 每日"现在联系"投递上限；0=不限制

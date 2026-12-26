@@ -196,9 +196,7 @@ QJsonObject openWakeTimeContext(MemoryManager &store, const ProactiveConfig &opt
          known(QStringLiteral("last_owner_interaction_at"))},
         {QStringLiteral("last_confirmed_outbound_at"),
          known(QStringLiteral("last_confirmed_outbound_at"))},
-        {QStringLiteral("quiet_hours"),
-         QJsonObject{{QStringLiteral("start"), options.quietStart},
-                     {QStringLiteral("end"), options.quietEnd}}}};
+        {QStringLiteral("quiet_hours"), options.quietHoursForPrompt()}};
 }
 
 // R12-2b：OpenWake contact 的模型输出结构校验（只检查形状/长度；事实由服务端再核验）。

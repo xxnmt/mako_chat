@@ -6,6 +6,7 @@
 #include "recentcontext.h"
 #include "configmanager.h"
 #include "memoryoverview.h"
+#include "wakeobservation.h"
 
 #include <QDateTime>
 #include <QTimeZone>
@@ -523,6 +524,7 @@ ExperienceQuery experienceQuery(MemoryManager *db,const MemoryAgentScope &scope,
                                 const QString &input,const QSet<qint64> &recent)
 {
     ExperienceQuery q;
+    q.requestId=scope.requestId;
     const auto mode=qEnvironmentVariable("MAKO_MEMORY_ASSOCIATION");
     const auto config=ConfigManager::instance().getMemoryPolicyConfig();
     if (!db || mode=="0" || !config.longTermMemoryEnabled || !config.retrieval.indexEnabled
@@ -551,13 +553,25 @@ QJsonArray readExperience(const ExperienceQuery &q,const std::atomic_bool *cance
     QList<Turn> lexical, semantic;
     QJsonArray out;
     bool failed=true, truncated=false;
+    const char *budget="none";
     int scanned=0, emitted=0;
     const auto cleanup=qScopeGuard([&]{
         QSqlDatabase::removeDatabase(name);
+        const auto ms=clock.elapsed();
+        const bool cancelled=cancel && cancel->load();
+        if (WakeObservation::enabled() && WakeObservation::detail::runtimeSession.load()) {
+            auto &rec=WakeObservation::detail::recorder();
+            const auto entry=q.entry==ExperienceQuery::Entry::Expression ? "expression"
+                : q.entry==ExperienceQuery::Entry::Review ? "review" : "reply";
+            rec.push({{"phase","association"},{"entry",entry},{"run_id",rec.alias(q.requestId)},
+                      {"elapsed_ms",ms},{"cancelled",cancelled},{"deadline_reached",ms>=250},
+                      {"failed",failed && !stopped()},{"scanned",scanned},{"lexical",lexical.size()},
+                      {"semantic",semantic.size()},{"returned",emitted},{"budget_reason",budget}});
+        }
         qInfo() << "[Cognition] stage=association scan_rows=" << scanned
                 << "lexical_count=" << lexical.size() << "semantic_count=" << semantic.size()
                 << "association_items=" << emitted << "budget_truncated=" << int(truncated)
-                << "association_timeout=" << int(stopped()) << "association_failed=" << int(failed && !stopped())
+                << "association_timeout=" << int(ms>=250) << "association_cancelled=" << int(cancelled) << "association_failed=" << int(failed && !stopped())
                 << "elapsed_ms=" << clock.elapsed();
     });
     auto db=QSqlDatabase::addDatabase("QSQLITE",name);
@@ -675,8 +689,14 @@ QJsonArray readExperience(const ExperienceQuery &q,const std::atomic_bool *cance
     for (const auto &item : std::as_const(ranked))
         if (onlyAccessory(item)) accessories.append(item);
     ranked.removeIf(onlyAccessory);
-    if (ranked.isEmpty()) return {};
-    const auto anchor=ranked.first();
+    constexpr int charBudget=320;
+    // Never excerpt an utterance. Keep skipped hits in the change check below.
+    const auto first=std::find_if(ranked.cbegin(),ranked.cend(),[](const Turn &item){
+        return item.text.size()<=charBudget;
+    });
+    if (first!=ranked.cbegin()) { truncated=true; budget="oversize_anchor"; }
+    if (first==ranked.cend()) return {};
+    const auto anchor=*first;
     // A frequent suffix or a recent accessory must not define the subject alone.
     QStringList focus;
     for (const auto &term : q.terms)
@@ -684,13 +704,17 @@ QJsonArray readExperience(const ExperienceQuery &q,const std::atomic_bool *cance
     if (q.terms.size()>1 && semantic.isEmpty() && focus.size()==1 && df.value(focus.first())>3
         && df.value(focus.first())*2>scanned) return {};
     QList<Turn> selected;
-    int remaining=320;
+    int remaining=charBudget;
     const auto add=[&](const Turn &hit){
-        if (selected.size()>=3) return;
-        for (const auto &item : selected) if (item.id==hit.id) return;
-        if (hit.text.size()>remaining) { truncated=true; return; }
+        for (const auto &item : selected) if (item.id==hit.id) return true;
+        if (selected.size()>=3 || hit.text.size()>remaining) {
+            truncated=true;
+            budget=selected.size()>=3 ? "item_limit" : "char_limit";
+            return false;
+        }
         remaining-=hit.text.size();
         selected.append(hit);
+        return true;
     };
     add(anchor);
     if (selected.isEmpty()) return {};
@@ -709,34 +733,60 @@ QJsonArray readExperience(const ExperienceQuery &q,const std::atomic_bool *cance
             return earlier(b,a);
         });
         for (const auto &hit : std::as_const(related)) {
-            if (transition(hit.text)) { add(hit); if (truncated) return {}; break; }
+            if (!transition(hit.text)) continue;
+            if (!add(hit) && !(earlier(hit,anchor) && transition(anchor.text))) {
+                // Keep a later correction alone only if it names the same subject
+                // in full. A pronoun, or an oversized correction, needs its anchor.
+                if (!earlier(anchor,hit) || hit.text.size()>charBudget || focus.isEmpty()
+                    || !std::all_of(focus.cbegin(),focus.cend(),[&](const QString &term){
+                        return hit.text.contains(term,Qt::CaseInsensitive);
+                    })) {
+                    budget="unsafe_change";
+                    return {};
+                }
+                selected.clear();
+                remaining=charBudget;
+                add(hit);
+                budget="change_only";
+            }
+            break;
         }
         // Inspect the actual next turns in this session, including barriers.
         QSqlQuery next(db);
         next.prepare("SELECT id,timestamp,user_input,sensitive,subject,turn_kind FROM chat_history "
                      "WHERE channel=? AND session_id=? AND (timestamp,id)>(?,?) AND timestamp<=? "
                      "ORDER BY timestamp,id LIMIT 2");
-        next.addBindValue(anchor.channel);
-        next.addBindValue(anchor.session);
-        next.addBindValue(anchor.time.toString("yyyy-MM-dd HH:mm:ss"));
-        next.addBindValue(anchor.id);
+        const auto startTurn=selected.first();
+        next.addBindValue(startTurn.channel);
+        next.addBindValue(startTurn.session);
+        next.addBindValue(startTurn.time.toString("yyyy-MM-dd HH:mm:ss"));
+        next.addBindValue(startTurn.id);
         next.addBindValue(cutoff);
         if (!next.exec()) {failed=true;return {};}
-        auto last=anchor.time;
-        while (next.next() && selected.size()<3) {
-            Turn hit{next.value(0).toLongLong(),anchor.channel,anchor.session,
+        auto last=startTurn.time;
+        const bool keptAnchor=startTurn.id==anchor.id;
+        while (next.next()) {
+            Turn hit{next.value(0).toLongLong(),startTurn.channel,startTurn.session,
                      next.value(2).toString(),next.value(1).toDateTime()};
             if (next.value(3).toBool() || next.value(4)!="user" || next.value(5)!="reply"
                 || q.recent.contains(hit.id) || !hit.time.isValid() || last.secsTo(hit.time)>90
-                || !continuation(hit.text) || !q.policy.allows(hit.channel,hit.session,hit.text)) break;
-            add(hit);
+                || !q.policy.allows(hit.channel,hit.session,hit.text)) break;
+            // Only short bridges or a change at the start of a longer follow-up
+            // belong here. Always add the whole utterance or drop the group.
+            const auto lead=hit.text.left(32);
+            if (!continuation(lead) || (hit.text.size()>32 && !transition(lead))) break;
+            if (!add(hit)) {
+                // A dependent continuation can negate the whole plan.
+                budget="unsafe_continuation";
+                return {};
+            }
             last=hit.time;
         }
         for (const auto &hit : std::as_const(related)) {
-            if (selected.size()>=3) break;
+            if (!keptAnchor || selected.size()>=3) break;
             if (transition(hit.text)) add(hit);
         }
-        if (!related.isEmpty()) add(related.last());
+        if (keptAnchor && !related.isEmpty()) add(related.last());
         // Do not leave an old joint plan unqualified if the accessory changed separately.
         std::sort(accessories.begin(),accessories.end(),[](const Turn &a,const Turn &b){
             return earlier(b,a);
@@ -757,6 +807,7 @@ QJsonArray readExperience(const ExperienceQuery &q,const std::atomic_bool *cance
             add(part);
             if (std::none_of(selected.cbegin(),selected.cend(),[&](const Turn &t){return t.id==part.id;})) {
                 truncated=true;
+                budget="accessory_change";
                 selected.removeIf(joint);
             }
             break;
@@ -772,7 +823,9 @@ QJsonArray readExperience(const ExperienceQuery &q,const std::atomic_bool *cance
 }
 
 QJsonArray recallExperience(MemoryManager *db,const MemoryAgentScope &scope,
-                            const QString &input,const QSet<qint64> &recent)
+                            const QString &input,const QSet<qint64> &recent,ExperienceQuery::Entry entry)
 {
-    return readExperience(experienceQuery(db,scope,input,recent));
+    auto query=experienceQuery(db,scope,input,recent);
+    query.entry=entry;
+    return readExperience(query);
 }

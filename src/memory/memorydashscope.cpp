@@ -1,4 +1,5 @@
 #include "memorydashscope.h"
+#include "modelusage.h"
 
 #include <QEventLoop>
 #include <QJsonArray>
@@ -14,19 +15,22 @@
 namespace {
 
 QJsonObject postJson(const QUrl &endpoint, const QString &apiKey,
-                     const QJsonObject &body, QString *error, int timeoutMs = 15000)
+                     const QJsonObject &body, QString *error, const char *entry, int count, int timeoutMs = 15000)
 {
     QNetworkAccessManager manager;
     QNetworkRequest request(endpoint);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     request.setRawHeader("Authorization", ("Bearer " + apiKey).toUtf8());
     auto *reply = manager.post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    ModelUsage::begin(reply,entry,body["model"].toString(),{{"batch_size",count}});
     QEventLoop loop;
     QTimer timer;
     timer.setSingleShot(true);
     QObject::connect(&timer, &QTimer::timeout, &loop, [&] {
-        if (reply->isRunning())
+        if (reply->isRunning()) {
+            reply->setProperty("makoTimedOut",true);
             reply->abort();
+        }
         loop.quit();
     });
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
@@ -36,12 +40,13 @@ QJsonObject postJson(const QUrl &endpoint, const QString &apiKey,
     const auto networkError = reply->error();
     const auto networkText = reply->errorString();
     reply->deleteLater();
+    QJsonParseError parseError;
+    const auto document = QJsonDocument::fromJson(payload, &parseError);
+    ModelUsage::finish(reply,document.object());
     if (networkError != QNetworkReply::NoError) {
         if (error) *error = networkText;
         return {};
     }
-    QJsonParseError parseError;
-    const auto document = QJsonDocument::fromJson(payload, &parseError);
     if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
         if (error) *error = parseError.errorString();
         return {};
@@ -74,7 +79,7 @@ bool DashScopeEmbeddingProvider::embed(const QString &text, QVector<float> *vect
                                        QString *error) const
 {
     QVector<QVector<float>> vectors;
-    if (!embedBatch(QStringList{text}, &vectors, error) || vectors.isEmpty())
+    if (!postEmbeddings(QStringList{text}, &vectors, error, "embedding_query") || vectors.isEmpty())
         return false;
     if (vector)
         *vector = vectors.first();
@@ -84,6 +89,13 @@ bool DashScopeEmbeddingProvider::embed(const QString &text, QVector<float> *vect
 bool DashScopeEmbeddingProvider::embedBatch(const QStringList &texts,
                                              QVector<QVector<float>> *vectors,
                                              QString *error) const
+{
+    return postEmbeddings(texts, vectors, error, "embedding_index");
+}
+
+bool DashScopeEmbeddingProvider::postEmbeddings(const QStringList &texts,
+                                                QVector<QVector<float>> *vectors,
+                                                QString *error, const char *entry) const
 {
     if (!vectors || texts.isEmpty()) {
         if (error) *error = QStringLiteral("empty embedding input");
@@ -105,7 +117,7 @@ bool DashScopeEmbeddingProvider::embedBatch(const QStringList &texts,
         QJsonObject{{"model", m_model},
                     {"input", input},
                     {"dimensions", m_dimension},
-                    {"encoding_format", QStringLiteral("float")}}, error);
+                    {"encoding_format", QStringLiteral("float")}}, error, entry, input.size());
     const auto data = response.value(QStringLiteral("data")).toArray();
     if (data.size() != texts.size()) {
         if (error && error->isEmpty())
@@ -165,7 +177,7 @@ QList<MemoryEvidence> DashScopeReranker::rerank(const QString &query,
         QJsonObject{{"model", m_model},
                     {"input", QJsonObject{{"query", query}, {"documents", documents}}},
                     {"parameters", QJsonObject{{"top_n", limit},
-                                                {"return_documents", false}}}}, error);
+                                                {"return_documents", false}}}}, error, "rerank", documents.size());
     const auto results = response.value(QStringLiteral("output")).toObject()
                              .value(QStringLiteral("results")).toArray();
     QList<MemoryEvidence> reranked;

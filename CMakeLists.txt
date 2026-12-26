@@ -49,7 +49,7 @@ qt_add_executable(Windows_AI
     src/cognition/cognitiveprojection.cpp
     src/cognition/actionpolicy.h src/cognition/actionpolicy.cpp
     src/cognition/actioncommitter.h src/cognition/actioncommitter.cpp
-    src/cognition/llmservice.h src/cognition/llmservice.cpp
+    src/cognition/llmservice.h src/cognition/llmservice.cpp src/cognition/modelusage.h
     src/cognition/promptassembler.h src/cognition/promptassembler.cpp
     src/benchmark/benchmarkrunner.h src/benchmark/benchmarkrunner.cpp src/benchmark/benchmarksnapshot.h src/benchmark/benchmarksnapshot.cpp
     src/app/appcontroller.h src/app/appcontroller.cpp

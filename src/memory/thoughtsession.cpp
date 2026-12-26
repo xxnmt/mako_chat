@@ -299,6 +299,10 @@ bool MemoryManager::appendWakeThought(qlonglong wake,int version,const QString &
     auto disposition=spec["disposition"].toString();
     const auto prior=spec["previous"].toString();
     const auto relation=spec["relation"].toString(), reason=spec["reason"].toString().trimmed();
+    // Only an omitted disposition on a new retained thought is unambiguous.
+    const bool inferredOpen=spec["retain"].toBool() && prior.isEmpty() && relation.isEmpty()
+        && !spec.contains("disposition");
+    if (inferredOpen) disposition="open";
     if (!prior.isEmpty() && !spec.contains("disposition")) {
         if (relation=="pause") disposition="paused";
         else if (relation=="close") disposition="closed";
@@ -385,7 +389,7 @@ bool MemoryManager::appendWakeThought(qlonglong wake,int version,const QString &
     if (!audit(m_db,"thought_append",run,id,disposition)) return false;
     // Export only checked enums and server-side ids. The caller publishes after commit.
     if (trace) {
-        *trace={{"event","append"},{"session_id",id},{"disposition",disposition}};
+        *trace={{"event","append"},{"session_id",id},{"disposition",disposition},{"inferred_open",inferredOpen}};
         if (!prior.isEmpty()) {
             trace->insert("previous_session_id",visible[prior].toObject()["id"].toInteger());
             trace->insert("relation",relation);

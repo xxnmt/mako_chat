@@ -862,7 +862,7 @@ QList<Page> pages()
                 field("proactive.targets", "允许联系的会话", QJsonArray{}, "targets"),
                 field("proactive.contact_daily_limit", "每日主动联系上限（0 表示不限）", 3, "num:0:99"),
                 field("proactive.quiet_hours.start", "安静开始", "23:00", "time"),
-                field("proactive.quiet_hours.end", "安静结束", "08:00", "time"),
+                field("proactive.quiet_hours.end", "安静结束（与开始相同表示关闭）", "08:00", "time"),
             }},
         }},
         {"QQ 渠道", "设置 OneBot 连接、回应范围和群聊记忆。", "setting.json", {

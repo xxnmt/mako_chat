@@ -218,6 +218,10 @@ add_phase0_test(tst_memoryagent
     ${PROJECT_SOURCE_DIR}/src/channels/qq/qqmessageparser.cpp
 )
 target_compile_definitions(tst_memoryagent PRIVATE MAKO_WAKE_TEST_SWITCH)
+# The combined QtTest fixtures exceed the COFF section limit in MinGW Debug.
+if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set_property(SOURCE tst_memoryagent.cpp APPEND PROPERTY COMPILE_OPTIONS "-Wa,-mbig-obj")
+endif()
 target_link_libraries(tst_memoryagent PRIVATE Qt6::Network Qt6::Gui)
 set_target_properties(tst_memoryagent PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/memory-agent")

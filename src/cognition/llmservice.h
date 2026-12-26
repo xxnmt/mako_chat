@@ -173,14 +173,16 @@ private:
     PersonaSnapshot loadPersona(const char *entry) const;
     void sendChatRequest(const QJsonArray &messages,
                          bool withMemoryTool = false,
-                         bool jsonResponse = true);
+                         bool jsonResponse = true, const char *stage = nullptr);
     bool refreshConsultation();
     bool conversationAccessCurrent() const;
     QPointer<QNetworkReply> m_consultationReply;
     void auditToolTime(const QJsonObject &payload, const QJsonObject &arguments);
     bool consultMatters(const QJsonObject &decision);
     QJsonObject readConsultedMatters() const;
-    void generateWithMatters(const QJsonObject &records);
+    void startForeground(const QString &userInput, const QList<HistoryTurn> &historyQA,
+                         const RequestMeta &meta, const QSet<QByteArray> *priorLookups);
+    void generateWithMatters(const QJsonObject &records, bool refresh = false);
     void sendSafeRetry();
     void sendEmptyReplyRetry();
     quint64 m_reviewGeneration = 0;
@@ -219,7 +221,7 @@ private:
                                            const QJsonObject &intent,
                                            const RequestMeta &meta,
                                            const MemoryAgentScope &scope, QJsonObject &evidence,
-                                           const PersonaSnapshot &persona);
+                                           const PersonaSnapshot &persona, quint64 &projectionId);
     void verifyActionProposal(const QJsonObject &request, ActionVerificationCallback done);
     void verifyActionProposalSemantics(const QJsonObject &request,
                                        const QJsonObject &deterministic,
@@ -265,6 +267,7 @@ private:
         QJsonArray messages;
         QScopedPointer<MemoryRecallTool> recallTool;
         QElapsedTimer attemptTimer;
+        quint64 projectionId = 0;
         int attempt = 0;
         int round = 0;
         bool toolActive = false;
@@ -316,6 +319,7 @@ private:
     MemoryManager *m_memoryManager = nullptr;
     std::unique_ptr<MemoryRetrievalService> m_retrievalService;
     struct ForegroundRun : ConversationLookups {
+        quint64 projectionId = 0;
         RequestMeta meta;
         QString input;
         MemorySituation situation;
@@ -349,7 +353,8 @@ private:
     bool m_cognitiveContextActualOverrideSet = false;
     bool m_cognitiveContextActualOverride = false;
     int m_modelRequestCount = 0;
-    void patchLastActualPromptTokens(const QJsonObject &usage);
+    quint64 m_projectionSerial = 0;
+    void patchActualPromptTokens(QNetworkReply *reply, const QJsonObject &usage);
     quint64 m_agentGeneration = 0;
 
     // tool 模式：同一个主模型、同一份消息历史，工具结果只追加到会话。

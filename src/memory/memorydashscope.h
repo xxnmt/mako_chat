@@ -25,6 +25,8 @@ public:
                     QString *error = nullptr) const override;
 
 private:
+    bool postEmbeddings(const QStringList &texts, QVector<QVector<float>> *vectors,
+                        QString *error, const char *entry) const;
     QUrl m_endpoint;
     QString m_apiKey;
     QString m_model;

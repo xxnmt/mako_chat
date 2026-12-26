@@ -908,6 +908,7 @@ void AppController::initConnections()
 
         // 1. 角色档案更新（subject 由模型给出：user/mako/qq:<uin>/group:<群号>）
         QJsonArray charUpdates = extractionResult["character_updates"].toArray();
+        int attempted=0, written=0;
         for (const QJsonValue &val : charUpdates) {
             QJsonObject obj = val.toObject();
             QString subject = obj["subject"].toString(meta.subject);
@@ -922,8 +923,15 @@ void AppController::initConnections()
                 continue;
             }
             if (!subject.isEmpty() && !key.isEmpty() && !value.isEmpty()) {
-                m_memoryManager->applyProfileUpdate(obj, meta);
+                ++attempted;
+                if (m_memoryManager->applyProfileUpdate(obj, meta)) ++written;
             }
+        }
+        if (WakeObservation::enabled() && WakeObservation::detail::runtimeSession.load()) {
+            auto &rec=WakeObservation::detail::recorder();
+            rec.push({{"phase","profile_commit"},{"run_id",rec.alias(meta.runId)},
+                      {"filtered",charUpdates.size()-attempted},{"attempted",attempted},
+                      {"written",written},{"not_written",attempted-written}});
         }
 
         // 2. 情景记忆写入（带 origin/session/subject/visibility）

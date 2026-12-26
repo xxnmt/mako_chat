@@ -16,6 +16,9 @@ class MemoryManager;
 
 // A request owns a policy snapshot, never a live connection or service pointer.
 struct ExperienceQuery {
+    enum class Entry { Reply, Expression, Review };
+    Entry entry = Entry::Reply;
+    QString requestId;
     QString path;
     QList<QPair<QString,QString>> sources;
     MemoryReadPolicy policy;
@@ -35,7 +38,8 @@ QJsonArray readExperience(const ExperienceQuery &query, const std::atomic_bool *
 QStringList experienceTerms(const QString &input);
 QStringList memoryCues(const QString &text);
 QJsonArray recallExperience(MemoryManager *db, const MemoryAgentScope &scope,
-                            const QString &input, const QSet<qint64> &recent = {});
+                            const QString &input, const QSet<qint64> &recent = {},
+                            ExperienceQuery::Entry entry = ExperienceQuery::Entry::Reply);
 QList<MemoryEvidence> reviewChatEvidence(const QList<MemoryEvidence> &ranked,
                                          const QString &query, int limit);
 
